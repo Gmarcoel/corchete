@@ -1,0 +1,10 @@
+lector.bf
+lector.c
+lector.c.tmp
+lector.bf.tmp
+bf2c
+dividir
+build_cache/
+lector_fast
+lector-fast
+.DS_Store
