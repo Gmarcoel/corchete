@@ -1,27 +1,39 @@
 # Corchete
 
-Lector de PDF escrito en Brainfuck puro de ocho órdenes que dibuja páginas en PPM. El host le pasa el PDF por la entrada estándar y el motor, traducido a C, saca la página. Es la primera versión pública y todavía le quedan cosas por pulir.
+Lector de PDF escrito en Brainfuck puro de ocho órdenes que dibuja páginas en PPM. El host le pasa el PDF original al motor; el análisis del PDF y el dibujo los hace Brainfuck. Es la primera versión pública y todavía le quedan cosas por pulir.
 
 ## Archivos
 
-- `lector.bf.xz`: el programa Brainfuck comprimido. Pesa 3,2 MB; descomprimido ocupa 2,5 GB.
-- `construir.sh`: compila todo.
-- `host.c`: el host y la línea de órdenes. Lanza el motor, le pasa el PDF y guarda el PPM.
-- `host_pdf.c`: lo incluye `host.c`. Prepara un PDF mínimo cuando el original es enorme o usa object streams.
+- `lector.bf.d/`: el programa Brainfuck completo, 2,3 GiB, partido en 48 trozos de unos 49 MiB. Los trozos no son programas independientes: solo la concatenación forma el lector válido. `partes.sha256` guarda el SHA-256 y el tamaño de cada trozo; `lector.bf.sha256` guarda el del fichero completo.
+- `generador/`: los 59 módulos Python que emiten `lector.bf` (solo biblioteca estándar de Python 3.11 o posterior). Es el sitio para auditar la lógica: el `.bf` es el resultado de ejecutar `generador/lector.py`.
+- `reproducir.sh`: regenera `lector.bf` desde `generador/` y comprueba su tamaño y SHA-256.
+- `construir.sh`: monta y verifica `lector.bf`, lo traduce a C y compila todo.
+- `host.c`: el host y la línea de órdenes. Lanza el motor y guarda el PPM; no analiza ni reescribe el PDF. Para PDFs que no caben en la cinta usa el protocolo de rangos sobre el fichero original.
 - `c/bf2c.c`: traduce `lector.bf` a `lector.c`. Es una herramienta de compilación.
 - `c/dividir.c`: trocea `lector.c` en 2048 cubos para compilar en paralelo. También es una herramienta de compilación.
+- `c/pruebas.sh` y `c/pruebas/`: pruebas pequeñas de las dos herramientas C.
 
-`host.c` y `host_pdf.c` acaban en el ejecutable `lector-fast`. `bf2c.c` y `dividir.c` solo se usan durante la compilación.
+`host.c` acaba en el ejecutable `lector-fast`. `bf2c.c` y `dividir.c` solo se usan durante la compilación.
 
 ## Compilar
 
-Hacen falta `cc`, `make` y `sh`, y `xz` o `python3` para descomprimir. La primera build tarda unos 5 minutos y deja varios GB de intermedios (`lector.bf`, `lector.c` y `build_cache/`). Al final quedan `lector-fast` (host) y `lector_fast` (motor).
+Hacen falta `cc`, `make`, `sh` y `sha256sum` o `shasum`. La primera build tarda unos 5 minutos y ocupa varios GB entre `lector.bf`, `lector.c` y `build_cache/`. Al final quedan `lector-fast` (host) y `lector_fast` (motor).
 
 ```sh
 ./construir.sh
 ```
 
 Se puede cambiar el compilador con `CC=clang ./construir.sh` o los hilos con `JOBS=8 ./construir.sh`. Las builds siguientes reutilizan lo que no ha cambiado.
+
+## Regenerar el Brainfuck
+
+Si quieres comprobar que `generador/` produce exactamente `lector.bf`:
+
+```sh
+./reproducir.sh
+```
+
+Tarda varios minutos, escribe 2,3 GiB en `lector.bf` (más un temporal mientras lo genera) y necesita varios GB de RAM. Usa `PYTHONHASHSEED=0` y comprueba el SHA-256 global contra `lector.bf.sha256`. Para que `reproducir.sh` deje un fichero con otro nombre, pásalo como argumento.
 
 ## Uso
 
@@ -31,15 +43,17 @@ Se puede cambiar el compilador con `CC=clang ./construir.sh` o los hilos con `JO
 
 Argumentos: PDF, lado mayor en píxeles, prefijo de salida y páginas. Escribe `salida_p1.ppm`, `salida_p2.ppm`, etc., y saca por stdout líneas JSON con tiempos y estado. El host busca `lector_fast` en su misma carpeta.
 
+El host no preprocesa ni analiza el PDF. Por defecto usa el protocolo de rangos sobre el fichero original; si el lector no lo entiende, solo puede usar la vía clásica para PDFs de hasta 3.730.000 bytes y, si el PDF es mayor, da error en vez de recortarlo.
+
 ## Limpiar
 
 ```sh
-rm -rf lector.bf lector.c bf2c dividir build_cache lector_fast lector-fast
+rm -rf lector.bf lector.bf.tmp* lector.c bf2c dividir build_cache lector_fast lector-fast
 ```
 
 ## Licencia
 
-MITNC-1.0 (MIT + NO CLAUDE).
+MITNC-1.0 (MIT + NO CLAUDE). Todo el código de este repositorio, incluido `generador/`, se distribuye bajo esta licencia.
 
 <details>
 <summary>Texto completo de la licencia</summary>

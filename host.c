@@ -1,27 +1,23 @@
 /*
- * host.c: adaptador de la arena para el lector de PDF en Brainfuck.
+ * host.c: interfaz de línea de órdenes para el lector de PDF en Brainfuck.
  *
- * Hace de interfaz de línea de comandos, entrada/salida y JSON. El análisis
- * (xref, árbol de páginas, contenido, rasterizado) lo hace el programa
- * Brainfuck (`lector`) en un proceso hijo por paso. Excepción: si el PDF no
- * cabe en la cinta BF o usa una xref stream/ObjStm gigantes, host_pdf.c
- * prepara un PDF virtual mínimo con las páginas pedidas (árbol equilibrado,
- * herencia incorporada y grafo de contenido copiado) y el lector BF sigue
- * interpretando y pintando ese PDF virtual.
+ * Hace de interfaz, entrada/salida, JSON y tiempos. El análisis (xref, árbol
+ * de páginas, contenido, rasterizado) lo hace íntegramente el programa
+ * Brainfuck (`lector`) en un proceso hijo por paso. El host no analiza ni
+ * reescribe el PDF: se limita a pasar el fichero original.
  *
  * Uso:
- *   brainfuck FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
+ *   lector-fast FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
  *
- * Protocolo de salida (ver ../comun.h), una línea JSON por paso:
+ * Protocolo de salida, una línea JSON por paso:
  *
- *   {"paso":"motor","nombre":"Corchete","version":"0.13"}
+ *   {"paso":"motor","nombre":"Corchete","version":"0.14"}
  *
  *   {"paso":"abrir","s":T,"paginas":N}
  *     T = tiempo real de una pasada de apertura del lector Brainfuck en un
- *         proceso hijo nuevo: fork+exec, lectura de todo el PDF por stdin
- *         hasta la cinta, tabla xref, trailer, /Root, /Pages y /Count. Usa el
- *         modo consulta del lector (cabecera "LADO 0\n") y no dibuja ni
- *         escribe PPM. Es el tiempo hasta saber cuántas páginas tiene el
+ *         proceso hijo nuevo: arranque, lectura del PDF, tabla xref, trailer,
+ *         /Root, /Pages y /Count. Usa el modo consulta del lector y no dibuja
+ *         ni escribe PPM. Es el tiempo hasta saber cuántas páginas tiene el
  *         documento, como el `pdfinfo` de Xpdf.
  *     N = número de páginas que el lector devuelve en esa pasada
  *         ("BFPAG N\n"): el /Count del nodo raíz /Pages (o 1 si el nodo raíz
@@ -29,14 +25,11 @@
  *         se puede leer /Count, N = 0 (desconocido): nunca se inventa 1.
  *
  *   {"paso":"pagina","n":P,"s":T,"pt":[w,h],"px":[W,H]}
- *     T = tiempo real del proceso hijo que dibuja la página P: fork+exec,
- *         releer y analizar el PDF entero en la cinta, localizar la página,
- *         interpretar el contenido y rasterizar hasta cerrar stdout. El PPM
- *         que escupe el hijo se captura en memoria y se valida ANTES de
- *         parar el reloj; escribir el PPM final en disco queda fuera de T.
- *         Cada página se dibuja en un proceso nuevo que vuelve a abrir el
- *         PDF, así que T incluye esa reapertura (como en Xpdf, que lanza
- *         `pdftoppm` por página). El host no calcula ni falsea este tiempo.
+ *     T = tiempo real del proceso hijo que dibuja la página P: arranque,
+ *         lectura y análisis del PDF, localización de la página, interpretación
+ *         del contenido y rasterizado hasta cerrar stdout. El PPM que escupe
+ *         el hijo se captura en memoria y se valida antes de parar el reloj;
+ *         escribir el PPM final en disco queda fuera de T.
  *
  *   {"paso":"abrir"|"pagina",[n],"error":mensaje}
  *     Error del lector o de E/S. Si falla la apertura no se intentan páginas.
@@ -44,16 +37,11 @@
  * Códigos de salida: 0 si todo fue bien; 1 si falló la apertura o alguna
  * página; 2 si los argumentos de línea de órdenes no son válidos.
  *
- * El host prepara una sola vez un fichero temporal con la cabecera fija y el
- * PDF, y lo reutiliza para todos los hijos; esa preparación (y la escritura
- * final del PPM) queda fuera de los tiempos medidos. Los tiempos miden el
- * proceso lector completo, no solo el `fork`.
- *
- * Entrada del lector (stdin del hijo): "LADO PAGINA\n" seguido de los bytes
- * del PDF (la cabecera va con ceros a la izquierda para que siempre ocupe lo
- * mismo y se pueda reescribir sin copiar el PDF). Salida del lector:
- *   - página:  "BFPTS wpt hpt wpx hpx\n" y a continuación un PPM P6;
- *   - consulta: "BFPAG N\n".
+ * Entrada del lector por la vía clásica (PDFs de hasta CORCHETE_MAX_PDF):
+ * cabecera "LADO PAGINA LEN\n" seguida del PDF original. Para PDFs mayores,
+ * o cuando el lector acepta el protocolo interactivo, el host mantiene el
+ * PDF abierto y sirve los rangos "BFRANG off len" con pread; tampoco en ese
+ * caso analiza ni transforma el fichero.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -73,83 +61,6 @@
 #include <unistd.h>
 
 #define CABECERA_LEN 33 /* "%010d %010d %010lu\n": LADO PAGINA LEN */
-
-/* Extraccion de paginas en C para PDFs que no caben en la cinta BF. */
-#include "host_pdf.c"
-
-static char *g_virtual_tmp = NULL;
-static void limpiar_virtual_tmp(void) {
-    if (g_virtual_tmp) { unlink(g_virtual_tmp); free(g_virtual_tmp); g_virtual_tmp = NULL; }
-}
-
-/* Detecta de forma barata si el startxref apunta a una xref stream. */
-static int pdf_es_xref_stream(const char *fichero, long long tam) {
-    int fd = open(fichero, O_RDONLY);
-    if (fd < 0) return 0;
-    size_t n = tam > 4096 ? 4096 : (size_t)tam;
-    unsigned char *buf = (unsigned char *)malloc(n ? n : 1);
-    int si = 0;
-    if (buf && n && pread(fd, buf, n, (off_t)(tam - (long long)n)) == (ssize_t)n) {
-        for (size_t i = n; i >= 9 && !si; i--) {
-            if (memcmp(buf + i - 9, "startxref", 9) == 0) {
-                size_t j = i;
-                while (j < n && (buf[j] == ' ' || buf[j] == '	' || buf[j] == '\r' || buf[j] == '\n')) j++;
-                long long off = 0;
-                int hay = 0;
-                while (j < n && buf[j] >= '0' && buf[j] <= '9') {
-                    off = off * 10 + (buf[j] - '0'); j++; hay = 1;
-                }
-                if (hay && off >= 0 && off < tam) {
-                    unsigned char cab[512];
-                    ssize_t r = pread(fd, cab, sizeof cab, (off_t)off);
-                    if (r > 0) {
-                        for (ssize_t k = 0; k + 5 < r; k++) {
-                            if (memcmp(cab + k, "/XRef", 5) == 0) { si = 1; break; }
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-    free(buf);
-    close(fd);
-    return si;
-}
-
-/* Construye un PDF virtual con las paginas pedidas y lo deja en un fichero
- * temporal cuyo nombre devuelve (malloc), o NULL si no aplica/falla. */
-static char *pdf_virtual_archivo(const char *fichero, const int *pags, int npags) {
-    int fd = open(fichero, O_RDONLY);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return NULL; }
-    unsigned char *datos = NULL;
-    size_t len = 0;
-    if (pdf_virtual_paginas(fd, (long long)st.st_size, pags, npags,
-                            &datos, &len) != 0) {
-        close(fd);
-        return NULL;
-    }
-    close(fd);
-    const char *td = getenv("TMPDIR");
-    char ruta[4096];
-    if (!td || !*td) td = "/tmp";
-    int nc = snprintf(ruta, sizeof ruta, "%s/corchete_virt_XXXXXX", td);
-    if (nc <= 0 || (size_t)nc >= sizeof ruta) { free(datos); return NULL; }
-    int ft = mkstemp(ruta);
-    if (ft < 0) { free(datos); return NULL; }
-    size_t hecho = 0;
-    while (hecho < len) {
-        ssize_t w = write(ft, datos + hecho, len - hecho);
-        if (w < 0) { if (errno == EINTR) continue; break; }
-        if (w == 0) break;
-        hecho += (size_t)w;
-    }
-    free(datos);
-    if (close(ft) != 0 || hecho != len) { unlink(ruta); return NULL; }
-    return strdup(ruta);
-}
 
 static double ahora(void) {
     struct timespec t;
@@ -198,8 +109,10 @@ static struct opciones leer_opciones(void) {
     op.timeout_ms = env_entero("CORCHETE_TIMEOUT_MS", 300000, 1, 3600000);
     op.memoria_mb = env_entero("CORCHETE_MEMORIA_MB", 1024, 16, 262144);
     long salida = env_entero("CORCHETE_MAX_SALIDA", 256L * 1024L * 1024L, 1024, 0);
-    /* El lector BF tiene PDF_MAX = 3 730 000 bytes en su reparto de cinta:
-       no se permite configurar un tope mayor que pise xref/contenido. */
+    /* La vía clásica carga el PDF entero en una copia temporal. El lector BF
+       tiene PDF_MAX = 3 730 000 bytes en su reparto de cinta: no se permite
+       configurar un tope mayor. Los PDFs más grandes solo pueden ir por el
+       modo rangos, que lee el original sin copiarlo. */
     long pdf = env_entero("CORCHETE_MAX_PDF", 3730000L, 1, 3730000L);
     op.max_salida = (size_t)salida;
     op.max_pdf = (size_t)pdf;
@@ -327,9 +240,10 @@ static int buffer_anadir(struct buffer *b, const void *p, size_t n) {
 
 /*
  * Crea un fichero temporal con la cabecera fija (33 bytes, se reescribe en
- * cada invocación con pwrite) seguida de una copia del PDF truncada a
- * `max_pdf` bytes. Devuelve un fd propio (dup del tmpfile, que se cierra) o
- * -1 con errno puesto; en *tam_out deja el tamaño del PDF copiado.
+ * cada invocación con pwrite) seguida del PDF completo. Si el PDF supera
+ * `max_pdf` bytes falla con EFBIG: no se trunca nunca. Devuelve un fd propio
+ * (dup del tmpfile, que se cierra) o -1 con errno puesto; en *tam_out deja el
+ * tamaño del PDF copiado.
  */
 static int preparar_entrada(const char *fichero, size_t max_pdf, size_t *tam_out) {
     FILE *in = fopen(fichero, "rb");
@@ -345,10 +259,9 @@ static int preparar_entrada(const char *fichero, size_t max_pdf, size_t *tam_out
     if (fwrite(relleno, 1, CABECERA_LEN, tmp) != CABECERA_LEN) goto error;
     unsigned char buf[65536];
     size_t copiado = 0;
-    size_t cupo_pdf = max_pdf > CABECERA_LEN ? max_pdf - CABECERA_LEN : 0;
-    while (copiado < cupo_pdf) {
+    while (copiado < max_pdf) {
         size_t quiero = sizeof buf;
-        if (quiero > cupo_pdf - copiado) quiero = cupo_pdf - copiado;
+        if (quiero > max_pdf - copiado) quiero = max_pdf - copiado;
         size_t n = fread(buf, 1, quiero, in);
         if (n > 0) {
             if (fwrite(buf, 1, n, tmp) != n) goto error;
@@ -356,6 +269,11 @@ static int preparar_entrada(const char *fichero, size_t max_pdf, size_t *tam_out
         } else {
             break;
         }
+    }
+    if (ferror(in)) goto error;
+    if (copiado == max_pdf && fgetc(in) != EOF) {
+        errno = EFBIG;
+        goto error;
     }
     if (ferror(in)) goto error;
     if (fflush(tmp) != 0) goto error;
@@ -393,10 +311,9 @@ static int escribir_cabecera(int fd, int lado, int pagina, size_t tam) {
  * Lanza el lector con `fd_entrada` como stdin y captura todo su stdout en `out`.
  * Mide el tiempo real desde justo antes de fork hasta que el hijo termina y su
  * stdout se ha leído (sin contar la escritura posterior del PPM final).
- * Protecciones: el hijo comparte el grupo del host (arena lo mata con
- * killpg al cortar el adaptador), con tope de memoria (rlimit), tiempo límite
- * y tope de bytes de salida; al excederlos se mata el hijo y se devuelve -1
- * con `motivo`.  Devuelve 0 si terminó normalmente.
+ * Protecciones: el hijo comparte el grupo del host, con tope de memoria
+ * (rlimit), tiempo límite y tope de bytes de salida; al excederlos se mata el
+ * hijo y se devuelve -1 con `motivo`.  Devuelve 0 si terminó normalmente.
  */
 static int ejecutar_lector(int fd_entrada, const char *lector, struct buffer *out,
                            double *segundos, int *estado, const struct opciones *op,
@@ -712,7 +629,8 @@ static int flujo_exacto(struct flujo *f, unsigned char *dst, size_t n) {
     return 0;
 }
 
-/* Prepara un tmpfile con "LADO NPAG P1 ... PN\n" + PDF.  Devuelve fd o -1. */
+/* Prepara un tmpfile con "0 LADO NPAG P1 ... PN\n" + PDF completo. Falla
+ * con EFBIG si el PDF supera `max_pdf` bytes, sin truncarlo. Devuelve fd o -1. */
 static int preparar_entrada_sesion(const char *fichero, int lado,
                                    const int *pags, int npag, size_t max_pdf) {
     FILE *in = fopen(fichero, "rb");
@@ -741,6 +659,11 @@ static int preparar_entrada_sesion(const char *fichero, int lado,
             if (fwrite(buf, 1, n, tmp) != n) goto error;
             copiado += n;
         } else break;
+    }
+    if (ferror(in)) goto error;
+    if (copiado == max_pdf && fgetc(in) != EOF) {
+        errno = EFBIG;
+        goto error;
     }
     if (ferror(in)) goto error;
     if (fflush(tmp) != 0) goto error;
@@ -935,7 +858,7 @@ static int sesion_paginas(const char *lector, int fd_entrada,
 
 
 /* ------------------------------------------------------------------------
- * Sesión BF interactiva con lectura por rangos (protocolo v3, opcional)
+ * Sesión BF interactiva con lectura por rangos (protocolo v3)
  *
  * El host NO reenvía el PDF: lo abre una vez y lo sirve a demanda con pread.
  * Activo por defecto; se desactiva con CORCHETE_RANGO=0 o CORCHETE_SESION=0.
@@ -964,6 +887,7 @@ struct sesion_rango {
     int fd_out;
     int fd_pdf;
     long long tam_pdf;
+    double t_inicio;
     struct flujo f;
 };
 
@@ -1078,10 +1002,11 @@ static void prefetch_rango(int fd_pdf, long long tam_pdf, long long off,
 }
 
 /* Sirve una línea "BFRANG off len" del hijo con pread del PDF. Devuelve 1 si
- * la línea era una petición (haya respondido bien o con longitud 0), 0 si no.
- * Soporta streams mayores que la ventana (262 144 B): el lector encadena
- * peticiones por ventanas y este bucle sirve cualquier len hasta 64 MiB en
- * trozos de 64 KiB. */
+ * la línea era una petición y se sirvió bien, -1 si era inválida o falló la
+ * lectura del original, 0 si la línea no era una petición. Nunca inventa
+ * ceros ante un error o un EOF prematuro. Soporta streams mayores que la
+ * ventana (262 144 B): el lector encadena peticiones por ventanas y este
+ * bucle sirve cualquier len hasta 64 MiB en trozos de 64 KiB. */
 static int servir_rango(int fd_in, int fd_pdf, long long tam_pdf,
                         const char *linea) {
     if (strncmp(linea, "BFRANG ", 7) != 0) return 0;
@@ -1100,20 +1025,17 @@ static int servir_rango(int fd_in, int fd_pdf, long long tam_pdf,
             if (errno == 0 && fin && *fin == '\0' && v >= 0) off = v;
         }
     }
-    if (campos != 2 || off < 0 || len < 0) {
-        off = 0;
-        len = 0;
-    }
+    if (campos != 2 || off < 0 || len < 0) return -1;
     if (len > (64LL << 20)) len = 64LL << 20;
     long long actual = 0;
-    if (off >= 0 && off < tam_pdf) {
+    if (off < tam_pdf) {
         actual = len;
         if (actual > tam_pdf - off) actual = tam_pdf - off;
     }
     prefetch_rango(fd_pdf, tam_pdf, off, actual);
     char cab[16];
     snprintf(cab, sizeof cab, "%010lld", actual);
-    if (escribir_todo(fd_in, cab, 10) != 0) return 1;
+    if (escribir_todo(fd_in, cab, 10) != 0) return -1;
     unsigned char buf[65536];
     long long queda = actual;
     off_t pos = (off_t)off;
@@ -1122,13 +1044,10 @@ static int servir_rango(int fd_in, int fd_pdf, long long tam_pdf,
         ssize_t r = pread(fd_pdf, buf, n, pos);
         if (r < 0) {
             if (errno == EINTR) continue;
-            memset(buf, 0, n);
-            r = (ssize_t)n;
-        } else if (r == 0) {
-            memset(buf, 0, n);
-            r = (ssize_t)n;
+            return -1;
         }
-        if (escribir_todo(fd_in, buf, (size_t)r) != 0) return 1;
+        if (r == 0) return -1;
+        if (escribir_todo(fd_in, buf, (size_t)r) != 0) return -1;
         pos += r;
         queda -= r;
     }
@@ -1200,6 +1119,7 @@ static int sesion_rango_abrir(struct sesion_rango *s, const char *lector,
         fprintf(stderr, "brainfuck: no se pudo ejecutar %s: %s\n", lector, strerror(errno));
         _exit(127);
     }
+    s->t_inicio = ahora();
     close(p_in[0]);
     close(p_out[1]);
     s->pid = pid;
@@ -1230,7 +1150,9 @@ static int rango_siguiente_linea(struct sesion_rango *s, char *linea,
         int r = flujo_linea(&s->f, linea, tam);
         if (r != 1) return r;
         if (linea[0] == '\0') continue;
-        if (servir_rango(s->fd_in, s->fd_pdf, s->tam_pdf, linea)) continue;
+        int sr = servir_rango(s->fd_in, s->fd_pdf, s->tam_pdf, linea);
+        if (sr > 0) continue;
+        if (sr < 0) return -1;
         return 1;
     }
 }
@@ -1238,7 +1160,7 @@ static int rango_siguiente_linea(struct sesion_rango *s, char *linea,
 static int sesion_rango_contar(struct sesion_rango *s, int *paginas,
                                double *segundos) {
     static const char cmd[] = "PAGINA 0\n";
-    double t = ahora();
+    double t = s->t_inicio;
     if (escribir_todo(s->fd_in, cmd, sizeof cmd - 1) != 0) return 0;
     char linea[256];
     int r = rango_siguiente_linea(s, linea, sizeof linea);
@@ -1344,7 +1266,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     struct opciones op = leer_opciones();
 
-    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.13\"}\n");
+    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.14\"}\n");
     fflush(stdout);
 
     if (access(lector, X_OK) != 0) {
@@ -1377,39 +1299,19 @@ int main(int argc, char **argv) {
     int abrir_hecho = 0;
     int fd_entrada = -1;
 
-    /* Si el PDF no cabe en la cinta del lector (PDF_MAX) se prepara una
-     * version virtual con las paginas pedidas (arbol equilibrado con los
-     * /Count originales, herencia incorporada y grafo de contenido copiado). */
-    if (pags && todos_validos && nargs >= 1) {
-        struct stat st_v;
-        if (stat(fichero, &st_v) == 0 && st_v.st_size > (long long)op.max_pdf) {
-            /* Cualquier PDF que no quepa en PDF_MAX (clasico o xref stream)
-             * se reduce a las paginas pedidas; si falla, se sigue con el
-             * original. */
-            char *virt = pdf_virtual_archivo(fichero, pags, nargs);
-            if (virt) {
-                g_virtual_tmp = virt;
-                atexit(limpiar_virtual_tmp);
-                fichero = virt;
-            }
-        }
-    }
-
     int sesion_on = 1;
     int sesion_forzar = 0;
     const char *env_ses = getenv("CORCHETE_SESION");
     if (env_ses && strcmp(env_ses, "0") == 0) sesion_on = 0;
     if (env_ses && strcmp(env_ses, "1") == 0) sesion_forzar = 1;
 
-    /* Modo rangos (protocolo interactivo v3): APAGADO por defecto y solo se
-     * intenta si se pide explícitamente con CORCHETE_RANGO=1 (o con el alias
-     * histórico CORCHETE_RANGOS=1). Antes se probaba en cada arranque y el
-     * lector BF actual, cuyo stdout es un buffer completo de 1 MiB (bf2c.py:
-     * setvbuf(stdout, NULL, _IOFBF, 1 << 20)), no vaciaba el saludo "BFSES\n"
-     * durante el handshake: el host esperaba 2 s, mataba al hijo y caía
-     * siempre al camino clásico, sumando 2 s a cada invocación.
-     * CORCHETE_RANGO=0, CORCHETE_RANGOS=0, CORCHETE_SESION=0 (sin sesiones)
-     * y CORCHETE_SESION=1 (fuerza la sesión en lote) lo desactivan. */
+    /* Modo rangos (protocolo interactivo): activo por defecto. El host no
+     * copia ni analiza el PDF: lo abre y sirve las peticiones BFRANG con
+     * pread sobre el original. Si el lector no saluda con BFSES a tiempo
+     * (binario antiguo o sin soporte), se vuelve a la vía clásica para PDFs
+     * que quepan en CORCHETE_MAX_PDF; para los mayores se informa de error,
+     * nunca se truncan. Se desactiva con CORCHETE_RANGO=0,
+     * CORCHETE_RANGOS=0, CORCHETE_SESION=0 o CORCHETE_SESION=1. */
     int rangos_on = 1;
     int bandera_rango = leer_bandera("CORCHETE_RANGO");
     if (bandera_rango < 0) bandera_rango = leer_bandera("CORCHETE_RANGOS");
@@ -1417,10 +1319,7 @@ int main(int argc, char **argv) {
     if (env_ses && strcmp(env_ses, "1") == 0) rangos_on = 0;
     if (env_ses && strcmp(env_ses, "0") == 0) rangos_on = 0;
 
-    /* Camino opcional (v3, solo con CORCHETE_RANGO=1): sesión interactiva
-     * con lectura por rangos. El host sirve BFRANG con pread sin reenviar el
-     * PDF. Si el lector no saluda con BFSES a tiempo (binario antiguo o
-     * stdout con buffer completo), se vuelve al camino clásico sin más. */
+    /* Camino por rangos: sesión interactiva con lectura del PDF original. */
     if (rangos_on && pags && todos_validos && nargs >= 1) {
         int fd_pdf = open(fichero, O_RDONLY);
         struct stat st_pdf;
@@ -1471,7 +1370,11 @@ int main(int argc, char **argv) {
     if (!abrir_hecho) {
         fd_entrada = preparar_entrada(fichero, op.max_pdf, &tam_pdf);
         if (fd_entrada < 0) {
-            evento_error("abrir", 0, strerror(errno));
+            if (errno == EFBIG)
+                evento_error("abrir", 0,
+                             "PDF demasiado grande para la vía clásica y el lector no aceptó el modo rangos");
+            else
+                evento_error("abrir", 0, strerror(errno));
             free(pags);
             free(lector);
             return 1;
@@ -1541,8 +1444,12 @@ int main(int argc, char **argv) {
         /* Fallback proceso-por-página tras una sesión interactiva rota. */
         fd_entrada = preparar_entrada(fichero, op.max_pdf, &tam_pdf);
         if (fd_entrada < 0) {
-            evento_error("pagina", pags && desde < nargs ? pags[desde] : 0,
-                         strerror(errno));
+            int p_actual = pags && desde < nargs ? pags[desde] : 0;
+            if (errno == EFBIG)
+                evento_error("pagina", p_actual,
+                             "PDF demasiado grande para la vía clásica y el lector no aceptó el modo rangos");
+            else
+                evento_error("pagina", p_actual, strerror(errno));
             for (int ji = desde; ji < nargs; ji++) fallos++;
             desde = nargs;
         }

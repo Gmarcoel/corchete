@@ -1,6 +1,6 @@
 #!/bin/sh
-# Construye Corchete: descomprime el Brainfuck, lo traduce a C, lo trocea en
-# cubos y compila el motor rápido y el host de la arena.
+# Construye Corchete: monta el Brainfuck desde los trozos verificados, lo
+# traduce a C, lo trocea en cubos y compila el motor rápido y el host.
 set -eu
 cd "$(dirname "$0")"
 
@@ -13,25 +13,44 @@ BUILD=${BUILD:-build_cache}
 
 log() { printf '==> %s\n' "$*"; }
 
-if [ ! -s lector.bf ] || [ lector.bf.xz -nt lector.bf ]; then
-    log "descomprimiendo lector.bf.xz"
+if command -v sha256sum >/dev/null 2>&1; then
+    hash_de() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+    hash_de() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+    echo "falta sha256sum o shasum" >&2
+    exit 1
+fi
+
+HASH_BF=$(cut -d' ' -f1 lector.bf.sha256)
+TOTAL_BF=$(awk '!/^#/ && NF { s += $2 } END { print s + 0 }' lector.bf.d/partes.sha256)
+necesita_montar=1
+if [ -s lector.bf ] && [ "$(wc -c < lector.bf | tr -d ' ')" = "$TOTAL_BF" ] \
+        && [ "$(hash_de lector.bf)" = "$HASH_BF" ]; then
+    necesita_montar=0
+fi
+if [ "$necesita_montar" -eq 1 ]; then
+    log "montando y verificando lector.bf desde lector.bf.d"
     tmp=lector.bf.tmp
     rm -f "$tmp"
-    if command -v xz >/dev/null 2>&1; then
-        xz -dc lector.bf.xz > "$tmp"
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 - "$tmp" <<'PY'
-import lzma
-import sys
-with lzma.open("lector.bf.xz", "rb") as f, open(sys.argv[1], "wb") as o:
-    while True:
-        trozo = f.read(1 << 20)
-        if not trozo:
-            break
-        o.write(trozo)
-PY
-    else
-        echo "falta xz (o python3) para descomprimir lector.bf.xz" >&2
+    : > "$tmp"
+    suma=0
+    while read -r h bytes ruta; do
+        case "$h" in ''|'#'*) continue ;; esac
+        if [ -z "$bytes" ] || [ -z "$ruta" ] || [ ! -f "$ruta" ] \
+                || [ "$(wc -c < "$ruta" | tr -d ' ')" != "$bytes" ] \
+                || [ "$(hash_de "$ruta")" != "$h" ]; then
+            rm -f "$tmp"
+            echo "trozo inválido en lector.bf.d: $ruta" >&2
+            exit 1
+        fi
+        cat "$ruta" >> "$tmp"
+        suma=$((suma + bytes))
+    done < lector.bf.d/partes.sha256
+    if [ "$TOTAL_BF" -le 0 ] || [ "$suma" -ne "$TOTAL_BF" ] \
+            || [ "$(hash_de "$tmp")" != "$HASH_BF" ]; then
+        rm -f "$tmp"
+        echo "lector.bf ensamblado no coincide con su SHA-256" >&2
         exit 1
     fi
     mv -f "$tmp" lector.bf

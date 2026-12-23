@@ -1,10 +1,14 @@
 lector.bf
+lector.bf.tmp*
 lector.c
 lector.c.tmp
-lector.bf.tmp
 bf2c
 dividir
 build_cache/
 lector_fast
 lector-fast
+*.o
+*.pyc
+__pycache__/
+.pytest_cache/
 .DS_Store
