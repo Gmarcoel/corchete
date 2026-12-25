@@ -26,7 +26,7 @@
 #include <unistd.h>
 #include <time.h>
 
-#define TAPE (38000000u)
+#define TAPE (96000000u)
 #define MASK (~(uint64_t)0)
 #define ITERACIONES_MAX 16
 
@@ -65,7 +65,7 @@ static uint64_t mezcla(uint64_t x) {
 /* --- nodos de parseo ------------------------------------------------------ */
 
 enum {
-    P_ADD, P_MOVE, P_OUT, P_IN, P_IDX, P_DYN, P_ARIT, P_LOOP
+    P_ADD, P_MOVE, P_OUT, P_IN, P_IDX, P_DYN, P_ARIT, P_LOOP, P_CARGA, P_NUC
 };
 
 typedef struct PNodeVec PNodeVec;
@@ -92,7 +92,31 @@ static double ahora_t(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
 }
+static uint32_t *g_exh; static size_t g_exh_cap;
+static uint64_t hash_mem(const void *q, size_t n) {
+    const uint8_t *p = q;
+    uint64_t a = 0x9e3779b97f4a7c15ULL ^ n, x;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        memcpy(&x, p + i, 8);
+        a = (a ^ x) * 0xff51afd7ed558ccdULL; a ^= a >> 32;
+    }
+    return a;
+}
 static uint32_t guardar_extra(const int64_t vals[4]) {
+    if (2 * (g_nextras + 1) > g_exh_cap) {
+        g_exh_cap = g_exh_cap ? g_exh_cap * 2 : 1024;
+        free(g_exh); g_exh = xcalloc(g_exh_cap, sizeof *g_exh);
+        for (size_t i = 0; i < g_nextras; i++) {
+            size_t k = hash_mem(g_extras[i], 32) & (g_exh_cap - 1);
+            while (g_exh[k]) k = (k + 1) & (g_exh_cap - 1);
+            g_exh[k] = (uint32_t)i + 1;
+        }
+    }
+    size_t h = hash_mem(vals, 32) & (g_exh_cap - 1);
+    for (; g_exh[h]; h = (h + 1) & (g_exh_cap - 1))
+        if (memcmp(g_extras[g_exh[h] - 1], vals, 32) == 0) return g_exh[h] - 1;
+    g_exh[h] = (uint32_t)g_nextras + 1;
     if (g_nextras == g_cap_extras) {
         g_cap_extras = g_cap_extras ? g_cap_extras * 2 : 256;
         g_extras = xrealloc(g_extras, g_cap_extras * sizeof *g_extras);
@@ -153,6 +177,34 @@ static void parser_abre(Parser *ps) {
     ps->stack[ps->depth++] = pvec_nuevo();
 }
 
+/* Cuerpos ya vistos. Los PNode van a cero salvo sus campos y los hijos ya
+ * estan unificados, asi que memcmp decide la igualdad de todo el subarbol. */
+static PNodeVec **g_cu; static uint64_t *g_cuh; static size_t g_cu_cap, g_cu_n;
+static PNodeVec *unifica(PNodeVec *b) {
+    if (2 * (g_cu_n + 1) > g_cu_cap) {
+        size_t vc = g_cu_cap; PNodeVec **v = g_cu; uint64_t *vh = g_cuh;
+        g_cu_cap = vc ? vc * 2 : 1 << 16;
+        g_cu = xcalloc(g_cu_cap, sizeof *g_cu); g_cuh = xcalloc(g_cu_cap, 8);
+        for (size_t i = 0; i < vc; i++) if (v[i]) {
+            size_t k = vh[i] & (g_cu_cap - 1);
+            while (g_cu[k]) k = (k + 1) & (g_cu_cap - 1);
+            g_cu[k] = v[i]; g_cuh[k] = vh[i];
+        }
+        free(v); free(vh);
+    }
+    size_t oct = b->n * sizeof *b->nodes;
+    uint64_t h = hash_mem(b->nodes, oct);
+    size_t k = h & (g_cu_cap - 1);
+    for (; g_cu[k]; k = (k + 1) & (g_cu_cap - 1))
+        if (g_cuh[k] == h && g_cu[k]->n == b->n &&
+            (!b->n || memcmp(g_cu[k]->nodes, b->nodes, oct) == 0)) {
+            pvec_liberar(b); return g_cu[k];
+        }
+    if (b->cap > b->n) { b->nodes = xrealloc(b->nodes, oct ? oct : 1); b->cap = b->n; }
+    g_cu[k] = b; g_cuh[k] = h; g_cu_n++;
+    return b;
+}
+
 static void parser_cierra(Parser *ps) {
     if (ps->depth == 1) morir("corchete ] sin pareja");
     PNodeVec *body = ps->stack[--ps->depth];
@@ -169,7 +221,7 @@ static void parser_cierra(Parser *ps) {
     memset(&nd, 0, sizeof nd);
     nd.type = P_LOOP;
     nd.balanced = (uint8_t)(bal && delta == 0);
-    nd.u.body = body;
+    nd.u.body = unifica(body);
     parser_apila(ps, nd);
 }
 
@@ -421,6 +473,25 @@ static void match_lectura_der(MC *m, int64_t K) {
     mc_lit(m, ">");
 }
 
+/* La misma lectura tal como la escribe cobertura.idx_get: los bucles de copia
+ * llevan el '-' al final. */
+static void match_lectura_der_fin(MC *m, int64_t K) {
+    mc_lit(m, WALKER_DER);
+    mc_jump(m, K);
+    mc_lit(m, "[");
+    mc_jump(m, -K);
+    mc_lit(m, "+>+");
+    mc_jump(m, K - 1);
+    mc_lit(m, "-]");
+    mc_jump(m, -(K - 1));
+    mc_lit(m, "[");
+    mc_jump(m, K - 1);
+    mc_lit(m, "+");
+    mc_jump(m, -(K - 1));
+    mc_lit(m, "-]");
+    mc_lit(m, "<<[->[-<+>]<<]>");
+}
+
 static void match_escritura_der(MC *m, int64_t K) {
     mc_lit(m, WALKER_DER);
     mc_jump(m, K);
@@ -463,11 +534,12 @@ static int reconocer_corredor(const uint8_t *data, size_t n, size_t pos,
             if (data[r] == '>') K++;
             else K--;
         }
-        for (int t = 0; t < 2; t++) {
-            int tipo = (t == 0) ? 'L' : 'W';
+        for (int t = 0; t < 3; t++) {
+            int tipo = (t == 2) ? 'W' : 'L';
             MC m = {data, n, pos, 1, (lado == 'I')};
             int64_t kk = (lado == 'I') ? -K : K;
-            if (tipo == 'L') match_lectura_der(&m, kk);
+            if (t == 0) match_lectura_der(&m, kk);
+            else if (t == 1) match_lectura_der_fin(&m, kk);
             else match_escritura_der(&m, kk);
             if (m.ok) {
                 res->tipo = tipo;
@@ -481,12 +553,55 @@ static int reconocer_corredor(const uint8_t *data, size_t n, size_t pos,
     return 0;
 }
 
+/* Núcleos de generador/puro.py.  Son Brainfuck estándar: solo se bajan a una
+ * instrucción si coincide la secuencia ENTERA, y lo que se emite deja todas las
+ * celdas del marco igual que la ejecución literal. */
+enum { NUC_MENOR, NUC_DIV, NUC_MUL, NUC_LEE, NUC_ESCRIBE, N_NUCLEOS };
+static const struct { const char *s; int entra, sale; } NUCLEOS[N_NUCLEOS] = {
+    /* entra: del puntero al principio del marco; sale: puntero final */
+    {"[-]>[-]<<<[->>+<[->-]>[-<<[-]>>>]<<<]>[[-]<+>]<", -2, -2},
+    {"[-]>[-]>[-]>[-]>[-]<<<<<"
+     "<[->->+>>>+<<<<[>->]>[->>>[-<<<<+>>>>]>+<<]<<<<]", -2, -2},
+    {"[-]>[-]<<<[->[->+>+<<]>>[-<<+>>]<<<]", -2, -2},
+    {"[-[->>+<<]+>>]>[-<+>>+<]>[-<+>]<<<<[->>[-<<+>>]<<<<]>>", 0, 0},
+    {"[->>[->>+<<]<<[->>+<<]+>>]>[-]>[-<+>]<<<<[-<<]>>", 0, 0},
+};
+
+#define IDIOMA_CARGA ",[>>,]<<[<<]"
+
+/* Ventana deslizante sobre stdin: solo se empieza un token si quedan
+ * COLCHON octetos por delante (o ya es el final), que sobra para cualquier
+ * patron. Asi no hace falta ni fichero intermedio ni tenerlo entero en RAM. */
+#define VENTANA ((size_t)64 << 20)
+#define COLCHON ((size_t)8 << 20)
+static uint8_t *g_vent; static size_t g_vent_n; static int g_vent_fin;
+static size_t g_entrada;
+static void ventana_llena(size_t *i, size_t *n) {
+    memmove(g_vent, g_vent + *i, *n - *i);
+    *n -= *i; *i = 0;
+    while (*n < VENTANA && !g_vent_fin) {
+        ssize_t r = read(0, g_vent + *n, VENTANA - *n);
+        if (r < 0) { if (errno == EINTR) continue; morir("error leyendo stdin"); }
+        if (r == 0) { g_vent_fin = 1; break; }
+        size_t w = *n;                    /* fuera lo que no sea una orden */
+        for (ssize_t k = 0; k < r; k++) {
+            uint8_t c = g_vent[*n + (size_t)k];
+            if (c == '+' || c == '-' || c == '<' || c == '>' ||
+                c == '[' || c == ']' || c == '.' || c == ',') g_vent[w++] = c;
+        }
+        g_entrada += (size_t)r;
+        *n = w;
+    }
+}
+
 static PNodeVec *tokenizar_con_indice(const uint8_t *data, size_t n) {
     Parser ps;
     parser_init(&ps);
     const size_t ME = sizeof(PREF_MARCA) - 1;
     size_t i = 0;
-    while (i < n) {
+    for (;;) {
+        if (g_vent && !g_vent_fin && i + COLCHON > n) ventana_llena(&i, &n);
+        if (i >= n) break;
         uint8_t c = data[i];
         if (c == '+' || c == '-') {
             int64_t v = 0;
@@ -541,7 +656,14 @@ static PNodeVec *tokenizar_con_indice(const uint8_t *data, size_t n) {
             (void)hecho;
         } else if (c == '[') {
             Corredor r;
-            if (i + 3 <= n && data[i + 1] == '-' && data[i + 2] == '[' &&
+            int nuc = 0;
+            while (nuc < N_NUCLEOS && !prefijo(data, n, i, NUCLEOS[nuc].s)) nuc++;
+            if (nuc < N_NUCLEOS) {
+                int64_t vals[4] = {nuc, NUCLEOS[nuc].entra, 0, 0};
+                parser_extra(&ps, P_NUC, vals);
+                if (NUCLEOS[nuc].sale) parser_token(&ps, P_MOVE, NUCLEOS[nuc].sale);
+                i += strlen(NUCLEOS[nuc].s);
+            } else if (i + 3 <= n && data[i + 1] == '-' && data[i + 2] == '[' &&
                 reconocer_corredor(data, n, i, &r)) {
                 parser_idx(&ps, r.tipo, r.K, r.lado);
                 i += r.largo;
@@ -556,8 +678,15 @@ static PNodeVec *tokenizar_con_indice(const uint8_t *data, size_t n) {
             parser_token(&ps, P_OUT, 0);
             i++;
         } else if (c == ',') {
-            parser_token(&ps, P_IN, 0);
-            i++;
+            /* carga de la entrada en celdas alternas y vuelta al principio */
+            if (prefijo(data, n, i, IDIOMA_CARGA)) {
+                parser_token(&ps, P_CARGA, 0);
+                parser_token(&ps, P_MOVE, -2);
+                i += sizeof(IDIOMA_CARGA) - 1;
+            } else {
+                parser_token(&ps, P_IN, 0);
+                i++;
+            }
         } else {
             i++;
         }
@@ -580,7 +709,7 @@ typedef struct Efecto {
 } Efecto;
 
 enum {
-    N_ADD, N_SET, N_OUT, N_IN, N_IDX, N_DYNOP, N_ARIT, N_LOOP, N_LIN, N_PTR, N_DYN
+    N_ADD, N_SET, N_OUT, N_IN, N_IDX, N_DYNOP, N_ARIT, N_LOOP, N_LIN, N_PTR, N_DYN, N_CARGA, N_NUC
 };
 
 typedef struct Node {
@@ -764,6 +893,33 @@ static uint64_t inverso_mod2_64(uint64_t a) {
 }
 
 static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
+                  int64_t *off_out);
+typedef struct { const PNodeVec *s; int64_t off, fin; NVec *res; } BSlot;
+static BSlot *g_bs; static size_t g_bs_cap, g_bs_n;
+static BSlot *bs_hueco(const PNodeVec *s, int64_t off) {
+    if (2 * (g_bs_n + 1) > g_bs_cap) {
+        size_t vc = g_bs_cap; BSlot *v = g_bs;
+        g_bs_cap = vc ? vc * 2 : 1 << 16;
+        g_bs = xcalloc(g_bs_cap, sizeof *g_bs);
+        for (size_t i = 0; i < vc; i++) if (v[i].s) *bs_hueco(v[i].s, v[i].off) = v[i];
+        free(v);
+    }
+    size_t k = mezcla((uint64_t)(uintptr_t)s ^ mezcla((uint64_t)off)) & (g_bs_cap - 1);
+    while (g_bs[k].s && !(g_bs[k].s == s && g_bs[k].off == off)) k = (k + 1) & (g_bs_cap - 1);
+    return &g_bs[k];
+}
+static void bajar_cuerpo(const PNodeVec *s, int64_t off, NVec **out, int64_t *fin) {
+    BSlot *b = bs_hueco(s, off);
+    if (!b->s) {
+        bajar(s, off, out, fin);
+        b = bs_hueco(s, off);
+        b->s = s; b->off = off; b->fin = *fin; b->res = *out; g_bs_n++;
+        return;
+    }
+    *out = b->res; *fin = b->fin;
+}
+
+static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
                   int64_t *off_out) {
     NVec *nodos = nvec_nuevo();
     int64_t off = off0;
@@ -797,6 +953,12 @@ static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
             n.u.outin.off = off;
             nvec_push(nodos, n);
             break;
+        case P_CARGA:
+            memset(&n, 0, sizeof n);
+            n.type = N_CARGA;
+            n.u.outin.off = off;
+            nvec_push(nodos, n);
+            break;
         case P_IDX:
             memset(&n, 0, sizeof n);
             n.type = N_IDX;
@@ -814,6 +976,15 @@ static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
             n.u.op.io = off + ex[1];
             n.u.op.oo = off + ex[2];
             n.u.op.bo = off + ex[3];
+            nvec_push(nodos, n);
+            break;
+        }
+        case P_NUC: {
+            const int64_t *ex = g_extras[nd->extra];
+            memset(&n, 0, sizeof n);
+            n.type = N_NUC;
+            n.u.op.kind = ex[0];
+            n.u.op.io = off + ex[1];
             nvec_push(nodos, n);
             break;
         }
@@ -875,7 +1046,7 @@ static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
                 } else {
                     NVec *body_nodes;
                     int64_t fin;
-                    bajar(body, off, &body_nodes, &fin);
+                    bajar_cuerpo(body, off, &body_nodes, &fin);
                     memset(&n, 0, sizeof n);
                     n.type = N_LOOP;
                     n.u.loop.off = off;
@@ -892,7 +1063,7 @@ static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
                 }
                 NVec *body_nodes;
                 int64_t fin;
-                bajar(body, 0, &body_nodes, &fin);
+                bajar_cuerpo(body, 0, &body_nodes, &fin);
                 memset(&n, 0, sizeof n);
                 n.type = N_DYN;
                 n.u.dyn.body = body_nodes;
@@ -900,7 +1071,6 @@ static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
                 nvec_push(nodos, n);
                 off = 0;
             }
-            pvec_liberar(body);
             break;
         }
         }
@@ -1211,6 +1381,7 @@ static int igual_ambito(const NVec *a, const NVec *b) {
             break;
         case N_OUT:
         case N_IN:
+        case N_CARGA:
             if (x->u.outin.off != y->u.outin.off) return 0;
             break;
         case N_IDX:
@@ -1220,6 +1391,7 @@ static int igual_ambito(const NVec *a, const NVec *b) {
             break;
         case N_DYNOP:
         case N_ARIT:
+        case N_NUC:
             if (x->u.op.kind != y->u.op.kind || x->u.op.io != y->u.op.io ||
                 x->u.op.oo != y->u.op.oo || x->u.op.bo != y->u.op.bo) return 0;
             break;
@@ -1250,7 +1422,9 @@ static int escritura_dinamica(const NVec *nodos) {
         if (nd->type == N_IDX && nd->u.idx.tipo == 'W') return 1;
         if (nd->type == N_LOOP && escritura_dinamica(nd->u.loop.body)) return 1;
         if (nd->type == N_DYN && escritura_dinamica(nd->u.dyn.body)) return 1;
-        if (nd->type == N_DYNOP || nd->type == N_ARIT) return 1;
+        if (nd->type == N_CARGA) return 1;
+        if (nd->type == N_NUC && nd->u.op.kind == NUC_ESCRIBE) return 1;
+        if (nd->type == N_DYNOP && nd->u.op.kind != 0) return 1;
     }
     return 0;
 }
@@ -1291,6 +1465,12 @@ static void escrituras_rec(const NVec *nodos, IntSet *s) {
             iset_add(s, nd->u.op.oo);
             iset_add(s, nd->u.op.bo);
             break;
+        case N_NUC: {
+            static const int tocadas[N_NUCLEOS] = {4, 7, 4, 1, 3};
+            for (int k = 0; k < tocadas[nd->u.op.kind]; k++)
+                iset_add(s, nd->u.op.io + k);
+            break;
+        }
         default:
             break;
         }
@@ -1353,6 +1533,37 @@ static void emitir_lin(NVec *out, int64_t off, const Efecto *efectos, size_t nef
 
 static NVec *optimizar_ambito(NVec *nodos, int inicial_cero, Memo *memo);
 static NVec *optimizar_segmento_fijo(NVec *seg, int cero_inicial, Memo *memo);
+
+typedef struct { const NVec *v; int dinamica; int64_t *k; size_t n; } WSlot;
+static WSlot *g_ws; static size_t g_ws_cap, g_ws_n;
+static const WSlot *escrituras_de(const NVec *v) {
+    if (2 * (g_ws_n + 1) > g_ws_cap) {
+        size_t vc = g_ws_cap; WSlot *w = g_ws;
+        g_ws_cap = vc ? vc * 2 : 1 << 16;
+        g_ws = xcalloc(g_ws_cap, sizeof *g_ws);
+        for (size_t i = 0; i < vc; i++) if (w[i].v) {
+            size_t k = mezcla((uint64_t)(uintptr_t)w[i].v) & (g_ws_cap - 1);
+            while (g_ws[k].v) k = (k + 1) & (g_ws_cap - 1);
+            g_ws[k] = w[i];
+        }
+        free(w);
+    }
+    size_t k = mezcla((uint64_t)(uintptr_t)v) & (g_ws_cap - 1);
+    while (g_ws[k].v && g_ws[k].v != v) k = (k + 1) & (g_ws_cap - 1);
+    WSlot *w = &g_ws[k];
+    if (w->v) return w;
+    w->v = v; g_ws_n++;
+    w->dinamica = escritura_dinamica(v);
+    if (!w->dinamica) {
+        IntSet wr;
+        iset_init(&wr, 32);
+        escrituras_rec(v, &wr);
+        w->k = xmalloc((wr.count + 1) * sizeof *w->k);
+        for (size_t i = 0; i < wr.cap; i++) if (wr.used[i]) w->k[w->n++] = wr.keys[i];
+        iset_free(&wr);
+    }
+    return w;
+}
 
 static NVec *pasada_segmento(const NVec *nodos, int cero_inicial, Memo *memo) {
     Entorno env;
@@ -1441,11 +1652,51 @@ static NVec *pasada_segmento(const NVec *nodos, int cero_inicial, Memo *memo) {
             }
             break;
         }
-        case N_DYNOP:
-        case N_ARIT:
+        case N_CARGA:
             nvec_push(out, *nd);
             env_invalidar_todo(&env);
             break;
+        case N_DYNOP:
+            nvec_push(out, *nd);
+            if (nd->u.op.kind == 0) env_fijar(&env, nd->u.op.oo, 0, 0);
+            else env_invalidar_todo(&env);
+            break;
+        case N_NUC: {
+            int64_t m = nd->u.op.io;
+            nvec_push(out, *nd);
+            switch (nd->u.op.kind) {
+            case NUC_MENOR:
+                env_fijar(&env, m, 0, 0);
+                for (int k = 1; k < 4; k++) env_fijar(&env, m + k, 1, 0);
+                break;
+            case NUC_DIV:
+                for (int k = 0; k < 7; k++)
+                    env_fijar(&env, m + k, k == 0 || (k > 1 && k < 5), 0);
+                break;
+            case NUC_MUL:
+                env_fijar(&env, m, 1, 0);
+                env_fijar(&env, m + 2, 0, 0);
+                env_fijar(&env, m + 3, 1, 0);
+                break;
+            case NUC_LEE:
+                env_fijar(&env, m, 0, 0);
+                break;
+            default:
+                env_invalidar_todo(&env);
+                env_fijar(&env, m, 1, 0);
+                env_fijar(&env, m + 2, 1, 0);
+                break;
+            }
+            break;
+        }
+        case N_ARIT: {
+            /* solo cambian sus celdas de salida (véase la emisión) */
+            int64_t kd = nd->u.op.kind;
+            nvec_push(out, *nd);
+            if (kd >= 10) env_fijar(&env, nd->u.op.oo, 0, 0);
+            if (kd < 40) env_fijar(&env, nd->u.op.bo, 0, 0);
+            break;
+        }
         case N_LOOP: {
             int64_t off = nd->u.loop.off;
             uint64_t v;
@@ -1458,19 +1709,10 @@ static NVec *pasada_segmento(const NVec *nodos, int cero_inicial, Memo *memo) {
             nn.u.loop.off = off;
             nn.u.loop.body = body_opt;
             nvec_push(out, nn);
-            if (escritura_dinamica(body_opt)) {
-                env_invalidar_todo(&env);
-            } else {
-                IntSet wr;
-                iset_init(&wr, 32);
-                escrituras_rec(body_opt, &wr);
-                for (size_t k = 0; k < wr.cap; k++) {
-                    if (!wr.used[k]) continue;
-                    int64_t o = wr.keys[k];
-                    if (o != off) env_fijar(&env, o, 0, 0);
-                }
-                iset_free(&wr);
-            }
+            const WSlot *wr = escrituras_de(body_opt);
+            if (wr->dinamica) env_invalidar_todo(&env);
+            else for (size_t k = 0; k < wr->n; k++)
+                if (wr->k[k] != off) env_fijar(&env, wr->k[k], 0, 0);
             env_fijar(&env, off, 1, 0);
             break;
         }
@@ -1564,12 +1806,237 @@ typedef struct {
     FILE *f;
 } Emisor;
 
+/* --- regiones: celdas fijas en variables locales ---------------------------
+ * Una región es una racha de nodos de desplazamiento fijo.  Una celda va a una
+ * local si ningún acceso indexado de la región puede alcanzarla; se carga al
+ * entrar y se guarda al salir si alguien la escribe. */
+static size_t g_lim_region = 0;        /* nodos por región; 0 = desactivado */
+static int g_si = 0;                   /* while de una vuelta -> if */
+static const IntSet *g_prom;           /* celdas promovidas de la región abierta */
+
+typedef struct { int64_t lo; int paso; } Alcance;   /* paso 0: hacia abajo */
+typedef struct {
+    IntSet toca, escribe;
+    Alcance *a; size_t na, ca;
+} Region;
+
+static size_t cuenta_nodos(const NVec *v, size_t tope) {
+    /* tope+1 si no cabe o si hay algo que mueve el puntero */
+    size_t t = 0;
+    for (size_t i = 0; i < v->n && t <= tope; i++) {
+        const Node *nd = &v->nodes[i];
+        switch (nd->type) {
+        case N_PTR: case N_DYN: case N_CARGA: case N_DYNOP: case N_ARIT:
+            return tope + 1;
+        case N_LOOP: t += 1 + cuenta_nodos(nd->u.loop.body, tope); break;
+        default: t++;
+        }
+    }
+    return t > tope ? tope + 1 : t;
+}
+
+static void alcance(Region *r, int64_t lo, int paso) {
+    for (size_t i = 0; i < r->na; i++)
+        if (r->a[i].lo == lo && r->a[i].paso == paso) return;
+    if (r->na == r->ca) {
+        r->ca = r->ca ? 2 * r->ca : 8;
+        r->a = xrealloc(r->a, r->ca * sizeof *r->a);
+    }
+    r->a[r->na].lo = lo; r->a[r->na++].paso = paso;
+}
+
+static int alcanzable(const Region *r, int64_t o) {
+    for (size_t i = 0; i < r->na; i++) {
+        const Alcance *a = &r->a[i];
+        if (a->paso == 0) { if (o <= a->lo) return 1; }
+        else if (o >= a->lo && (o - a->lo) % a->paso == 0) return 1;
+    }
+    return 0;
+}
+
+static void mira_region(Region *r, const NVec *v) {
+    static const int marco[N_NUCLEOS] = {4, 7, 4, 0, 0};
+    for (size_t i = 0; i < v->n; i++) {
+        const Node *nd = &v->nodes[i];
+        switch (nd->type) {
+        case N_ADD: case N_SET: case N_IN: case N_OUT:
+            iset_add(&r->toca, nd->u.outin.off); break;
+        case N_LIN:
+            iset_add(&r->toca, nd->u.lin.off);
+            for (size_t k = 0; k < nd->u.lin.nef; k++)
+                iset_add(&r->toca, nd->u.lin.ef[k].dest);
+            break;
+        case N_LOOP:
+            iset_add(&r->toca, nd->u.loop.off);
+            mira_region(r, nd->u.loop.body); break;
+        case N_NUC: {
+            int64_t m = nd->u.op.io;
+            for (int k = 0; k < marco[nd->u.op.kind]; k++) iset_add(&r->toca, m + k);
+            if (!marco[nd->u.op.kind]) {
+                iset_add(&r->toca, m); iset_add(&r->toca, m + 2);
+                alcance(r, m + 1, 2);
+            }
+            break;
+        }
+        case N_IDX: {
+            int izq = nd->u.idx.lado == 'I';
+            int64_t off = nd->u.idx.off, K = nd->u.idx.k;
+            iset_add(&r->toca, off);
+            if (nd->u.idx.tipo == 'W') iset_add(&r->toca, izq ? off - 2 : off + 2);
+            alcance(r, izq ? off + K - 1 : off + 1 + K, izq ? 0 : 1);
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+/* ¿vale 0 la celda c al acabar una vuelta del cuerpo, pase lo que pase? */
+static int acaba_en_cero(const NVec *v, int64_t c) {
+    for (size_t i = v->n; i-- > 0;) {
+        const Node *nd = &v->nodes[i];
+        NVec uno = {(Node *)nd, 1, 1};
+        switch (nd->type) {
+        case N_OUT: continue;
+        case N_SET: if (nd->u.set.off == c) return nd->u.set.v == 0; continue;
+        case N_LIN: if (nd->u.lin.off == c) return 1; break;
+        case N_LOOP: if (nd->u.loop.off == c) return 1; break;
+        case N_ADD: case N_NUC: case N_IDX: case N_IN: break;
+        default: return 0;
+        }
+        if (cuenta_nodos(&uno, SIZE_MAX - 1) == SIZE_MAX) return 0;
+        if (escritura_dinamica(&uno)) {
+            Region r; memset(&r, 0, sizeof r);
+            iset_init(&r.toca, 16); mira_region(&r, &uno);
+            int a = alcanzable(&r, c);
+            iset_free(&r.toca); free(r.a);
+            if (a) return 0;
+        }
+        IntSet w; iset_init(&w, 16); escrituras_rec(&uno, &w);
+        int esc = iset_tiene(&w, c);
+        iset_free(&w);
+        if (esc) return 0;
+    }
+    return 0;
+}
+
 static void acc(Emisor *e, int64_t o) {
+    if (g_prom && iset_tiene(g_prom, o)) {
+        fprintf(e->f, o < 0 ? "rn%lld" : "r%lld", (long long)(o < 0 ? -o : o));
+        return;
+    }
     if (e->absoluto) fprintf(e->f, "tape[%lld]", (long long)o);
     else fprintf(e->f, "p[%lld]", (long long)o);
 }
 
+typedef struct { const NVec *v; char *t; size_t n; uint32_t refs; } TSlot;
+static TSlot *g_ts; static size_t g_ts_cap, g_ts_n;
+static TSlot *ts_de(const NVec *v) {
+    if (2 * (g_ts_n + 1) > g_ts_cap) {
+        size_t vc = g_ts_cap; TSlot *w = g_ts;
+        g_ts_cap = vc ? vc * 2 : 1 << 16;
+        g_ts = xcalloc(g_ts_cap, sizeof *g_ts);
+        for (size_t i = 0; i < vc; i++) if (w[i].v) {
+            size_t k = mezcla((uint64_t)(uintptr_t)w[i].v) & (g_ts_cap - 1);
+            while (g_ts[k].v) k = (k + 1) & (g_ts_cap - 1);
+            g_ts[k] = w[i];
+        }
+        free(w);
+    }
+    size_t k = mezcla((uint64_t)(uintptr_t)v) & (g_ts_cap - 1);
+    while (g_ts[k].v && g_ts[k].v != v) k = (k + 1) & (g_ts_cap - 1);
+    if (!g_ts[k].v) { g_ts[k].v = v; g_ts_n++; }
+    return &g_ts[k];
+}
+static void cuenta_refs(const NVec *v) {
+    for (size_t i = 0; i < v->n; i++) {
+        const Node *nd = &v->nodes[i];
+        const NVec *b = nd->type == N_LOOP ? nd->u.loop.body : nd->type == N_DYN ? nd->u.dyn.body : NULL;
+        if (b && ts_de(b)->refs++ == 0) cuenta_refs(b);
+    }
+}
+static void emitir_rec(Emisor *e, const NVec *nodos);
+static void emitir_cuerpo(Emisor *e, const NVec *v) {
+    /* dentro de una región el texto depende de sus locales: no se comparte */
+    if (g_prom || ts_de(v)->refs < 2) { emitir_rec(e, v); return; }
+    if (!ts_de(v)->t) {
+        char *t; size_t n;
+        Emisor m = *e;
+        m.f = open_memstream(&t, &n);
+        if (!m.f) morir("open_memstream");
+        emitir_rec(&m, v);
+        if (fclose(m.f) != 0) morir("sin memoria");
+        TSlot *s = ts_de(v);
+        s->t = t; s->n = n;
+    }
+    TSlot *s = ts_de(v);
+    fwrite(s->t, 1, s->n, e->f);
+}
+
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void emitir_nodos(Emisor *e, const NVec *nodos);
+
+static void emitir_region(Emisor *e, const NVec *v) {
+    FILE *f = e->f;
+    Region r; memset(&r, 0, sizeof r);
+    iset_init(&r.toca, 64); iset_init(&r.escribe, 64);
+    mira_region(&r, v);
+    escrituras_rec(v, &r.escribe);
+    int64_t *c = xmalloc(r.toca.count * sizeof *c);
+    size_t n = 0;
+    for (size_t k = 0; k < r.toca.cap; k++)
+        if (r.toca.used[k] && !alcanzable(&r, r.toca.keys[k])) c[n++] = r.toca.keys[k];
+    qsort(c, n, sizeof *c, cmp_i64);
+    IntSet prom; iset_init(&prom, 64);
+    for (size_t k = 0; k < n; k++) iset_add(&prom, c[k]);
+    const char *b = e->absoluto ? "tape" : "p";
+    fputs("    {", f);
+    for (size_t k = 0; k < n; k++) {
+        fputs(" uint64_t ", f);
+        g_prom = &prom; acc(e, c[k]); g_prom = NULL;
+        fprintf(f, " = %s[%lld];%s", b, (long long)c[k], k % 6 == 5 ? "\n" : "");
+    }
+    fputs("\n", f);
+    g_prom = &prom;
+    emitir_nodos(e, v);
+    for (size_t k = 0; k < n; k++) {
+        if (!iset_tiene(&r.escribe, c[k])) continue;
+        fprintf(f, "    %s[%lld] = ", b, (long long)c[k]);
+        acc(e, c[k]);
+        fputs(";\n", f);
+    }
+    g_prom = NULL;
+    fputs("    }\n", f);
+    iset_free(&prom); iset_free(&r.toca); iset_free(&r.escribe);
+    free(r.a); free(c);
+}
+
+/* parte la lista en rachas que quepan en una región */
 static void emitir_rec(Emisor *e, const NVec *nodos) {
+    if (g_prom || !g_lim_region) { emitir_nodos(e, nodos); return; }
+    size_t i = 0;
+    while (i < nodos->n) {
+        size_t j = i, t = 0;
+        int bucle = 0;
+        while (j < nodos->n) {
+            NVec uno = {&nodos->nodes[j], 1, 1};
+            size_t k = cuenta_nodos(&uno, g_lim_region);
+            if (t + k > g_lim_region) break;
+            t += k; bucle |= nodos->nodes[j].type == N_LOOP;
+            j++;
+        }
+        NVec racha = {&nodos->nodes[i], j > i ? j - i : 1, 0};
+        if (j > i && (bucle || t > 8)) emitir_region(e, &racha);
+        else emitir_nodos(e, &racha);
+        i += racha.n;
+    }
+}
+
+static void emitir_nodos(Emisor *e, const NVec *nodos) {
     FILE *f = e->f;
     for (size_t i = 0; i < nodos->n; i++) {
         const Node *nd = &nodos->nodes[i];
@@ -1599,7 +2066,7 @@ static void emitir_rec(Emisor *e, const NVec *nodos) {
             break;
         }
         case N_OUT:
-            fputs("    putchar((unsigned char)", f);
+            fputs("    BF_SALE(", f);
             acc(e, nd->u.outin.off);
             fputs(");\n", f);
             break;
@@ -1611,6 +2078,61 @@ static void emitir_rec(Emisor *e, const NVec *nodos) {
             } else {
                 fputs(" = (uint64_t)(c_ == EOF ? 0 : (unsigned char)c_); }\n", f);
             }
+            break;
+        case N_NUC: {
+            int64_t m = nd->u.op.io;
+#define M_(k) (fputc(' ', f), acc(e, m + (k)))
+#define T_(t) fputs(t, f)
+            T_("    {");
+            switch (nd->u.op.kind) {
+            case NUC_MENOR:
+                M_(0); T_(" ="); M_(0); T_(" <"); M_(1); T_(";");
+                M_(1); T_(" ="); M_(2); T_(" ="); M_(3); T_(" = 0;");
+                break;
+            case NUC_DIV:
+                T_(" uint64_t n_ ="); M_(0); T_(", d_ ="); M_(1);
+                T_(", q_ = d_ ? n_ / d_ : 0, r_ = n_ - q_ * d_;");
+                M_(6); T_(" = q_;"); M_(5); T_(" = r_;");
+                M_(1); T_(" = d_ - r_;");
+                M_(0); T_(" ="); M_(2); T_(" ="); M_(3); T_(" ="); M_(4);
+                T_(" = 0;");
+                break;
+            case NUC_MUL:
+                M_(2); T_(" ="); M_(0); T_(" *"); M_(1); T_(";");
+                M_(0); T_(" ="); M_(3); T_(" = 0;");
+                break;
+            default:
+                /* fuera de la cinta se aborta; el carril T va a cero */
+                {
+                const char *b_ = e->absoluto ? "tape" : "p";
+                T_(" uint64_t i_ ="); M_(0);
+                fprintf(f, "; if (i_ >= (uint64_t)(tape + TAPE - (%s + %lld) - 1) / 2)"
+                           " abort();", b_, (long long)m);
+                if (nd->u.op.kind == NUC_LEE) {
+                    T_(" if ("); M_(2); T_(") abort();"); M_(0);
+                    fprintf(f, " = %s[%lld + 2 * i_];", b_, (long long)m + 1);
+                } else {
+                    T_(" uint64_t v_ ="); M_(2); T_(";"); M_(0); T_(" =");
+                    M_(2); T_(" = 0;");
+                    fprintf(f, " %s[%lld + 2 * i_] = v_;", b_, (long long)m + 1);
+                }
+                }
+                break;
+            }
+            T_(" }\n");
+#undef M_
+#undef T_
+            break;
+        }
+        case N_CARGA:
+            fputs("    { uint64_t *q_ = &", f);
+            acc(e, nd->u.outin.off);
+            fputs("; if (q_ < tape + 2 || q_[-2]) abort(); for (;;) { "
+                  "int c_ = in_byte(); if (q_ >= tape + TAPE) abort(); "
+                  "*q_ = (uint64_t)(c_ == EOF ? 0 : ", f);
+            fputs(e->mas_uno ? "((int)(unsigned char)c_ + 1)"
+                             : "(unsigned char)c_", f);
+            fputs("); if (!*q_) break; q_ += 2; } }\n", f);
             break;
         case N_IDX: {
             int64_t off = nd->u.idx.off;
@@ -1705,10 +2227,12 @@ static void emitir_rec(Emisor *e, const NVec *nodos) {
                     uint64_t base = ef[0].base & MASK;
                     char lit[64];
                     char varb[128], mul[256];
-                    if (e->absoluto)
-                        snprintf(varb, sizeof varb, "tape[%lld]", (long long)off);
+                    if (g_prom && iset_tiene(g_prom, off))
+                        snprintf(varb, sizeof varb, off < 0 ? "rn%lld" : "r%lld",
+                                 (long long)(off < 0 ? -off : off));
                     else
-                        snprintf(varb, sizeof varb, "p[%lld]", (long long)off);
+                        snprintf(varb, sizeof varb, "%s[%lld]",
+                                 e->absoluto ? "tape" : "p", (long long)off);
                     if (coeff == 1) {
                         snprintf(mul, sizeof mul, "%s", varb);
                     } else if (coeff == MASK) {
@@ -1856,17 +2380,18 @@ static void emitir_rec(Emisor *e, const NVec *nodos) {
             break;
         }
         case N_LOOP: {
-            fputs("    while (", f);
+            fputs(g_si && acaba_en_cero(nd->u.loop.body, nd->u.loop.off)
+                  ? "    if (" : "    while (", f);
             acc(e, nd->u.loop.off);
             fputs(") {\n", f);
-            emitir_rec(e, nd->u.loop.body);
+            emitir_cuerpo(e, nd->u.loop.body);
             fputs("    }\n", f);
             break;
         }
         case N_DYN: {
             fputs("    if (!BF_P_OK(p)) p = tape;\n", f);
             fputs("    while (p[0]) {\n", f);
-            emitir_rec(e, nd->u.dyn.body);
+            emitir_cuerpo(e, nd->u.dyn.body);
             int64_t fin = nd->u.dyn.fin;
             if (fin) {
                 if (fin > 0) fprintf(f, "        p += %lld;\n", (long long)fin);
@@ -1929,7 +2454,7 @@ int main(int argc, char **argv) {
             mas_uno = 1;
         } else if (strcmp(argv[i], "--solo8") == 0) {
             solo8_forzado = 1;
-        } else if (argv[i][0] != '-' && !ruta) {
+        } else if ((argv[i][0] != '-' || !argv[i][1]) && !ruta) {
             ruta = argv[i];
         } else {
             ruta = NULL;
@@ -1942,9 +2467,14 @@ int main(int argc, char **argv) {
     }
 
     int tiempos = getenv("BF2C_TIEMPOS") != NULL;
+    if (getenv("BF2C_REGION")) g_lim_region = strtoull(getenv("BF2C_REGION"), 0, 10);
+    if (getenv("BF2C_SI")) g_si = atoi(getenv("BF2C_SI"));
     double t0 = ahora_t();
     size_t n;
-    uint8_t *buf = leer_fichero(ruta, &n);
+    uint8_t *buf;
+    if (strcmp(ruta, "-") == 0) {
+        buf = g_vent = xmalloc(VENTANA); n = 0; solo8_forzado = 1;
+    } else buf = leer_fichero(ruta, &n);
     if (tiempos) fprintf(stderr, "bf2c: mmap %.2fs (%zu bytes)\n", ahora_t()-t0, n);
     size_t n_raw = n;
     /* Si ya son solo las 8 ordenes (el generador emite BF puro), no se
@@ -1980,6 +2510,7 @@ int main(int argc, char **argv) {
     PNodeVec *seq = tokenizar_con_indice(buf, n);
     if (tiempos) fprintf(stderr, "bf2c: tokenizar %.2fs\n", ahora_t()-t1);
     if (n_raw) munmap(buf, n_raw); else free(buf);
+    if (tiempos && g_entrada) fprintf(stderr, "bf2c: %zu bytes por la tuberia\n", g_entrada);
     t1 = ahora_t();
     int absoluto = sera_absoluto(seq);
     if (tiempos) fprintf(stderr, "bf2c: sera_absoluto %.2fs\n", ahora_t()-t1);
@@ -1987,7 +2518,6 @@ int main(int argc, char **argv) {
     int64_t fin_off;
     t1 = ahora_t();
     bajar(seq, 0, &nodos, &fin_off);
-    pvec_liberar(seq);
     if (tiempos) fprintf(stderr, "bf2c: bajar %.2fs\n", ahora_t()-t1);
     Memo memo;
     memo_init(&memo);
@@ -2008,11 +2538,31 @@ int main(int argc, char **argv) {
     fputs("#define BF_P_OK(q) ((uintptr_t)(q) >= (uintptr_t)tape && "
           "(uintptr_t)(q) < (uintptr_t)(tape + TAPE))\n", f);
     fputs("static uint64_t tape[TAPE];\n", f);
+    /* Salida con buffer propio: putchar cuesta una llamada (y un cerrojo) por
+     * byte. Se vuelca al llenarse, antes de esperar
+     * entrada y al acabar. */
+    fputs("#define BF_SALE(c) do { extern unsigned char bf_sal[1 << 16]; "
+          "extern size_t bf_nsal; extern void bf_vuelca(void); "
+          "unsigned char o_ = (unsigned char)(c); bf_sal[bf_nsal++] = o_; "
+          "if (bf_nsal == (1 << 16)) bf_vuelca(); } while (0)\n", f);
+    fputs("unsigned char bf_sal[1 << 16];\n", f);
+    fputs("size_t bf_nsal;\n", f);
+    fputs("void bf_vuelca(void) {\n", f);
+    fputs("    size_t k = 0;\n", f);
+    fputs("    while (k < bf_nsal) {\n", f);
+    fputs("        ssize_t n = write(1, bf_sal + k, bf_nsal - k);\n", f);
+    fputs("        if (n < 0 && errno == EINTR) continue;\n", f);
+    fputs("        if (n <= 0) _exit(1);\n", f);
+    fputs("        k += (size_t)n;\n", f);
+    fputs("    }\n", f);
+    fputs("    bf_nsal = 0;\n", f);
+    fputs("}\n", f);
     fputs("static unsigned char in_buf[1 << 16];\n", f);
     fputs("static size_t in_pos, in_len;\n", f);
     fputs("static int in_byte(void) {\n", f);
     fputs("    if (in_pos >= in_len) {\n", f);
     fputs("        ssize_t n;\n", f);
+    fputs("        bf_vuelca();\n", f);
     fputs("        do { n = read(0, in_buf, sizeof in_buf); } "
           "while (n < 0 && errno == EINTR);\n", f);
     fputs("        if (n <= 0) return EOF;\n", f);
@@ -2022,15 +2572,15 @@ int main(int argc, char **argv) {
     fputs("    return in_buf[in_pos++];\n", f);
     fputs("}\n", f);
     fputs("int main(void) {\n", f);
-    fputs("    setvbuf(stdout, NULL, _IOLBF, 1 << 20);\n", f);
     if (!absoluto) fputs("    uint64_t *p = tape;\n", f);
     Emisor e = {absoluto, mas_uno, f};
     t1 = ahora_t();
+    cuenta_refs(opt);
     emitir_rec(&e, opt);
     if (tiempos) fprintf(stderr, "bf2c: emitir %.2fs\n", ahora_t()-t1);
+    fputs("    bf_vuelca();\n", f);
     if (!absoluto) fputs("    (void)p;\n", f);
     else fputs("    (void)tape;\n", f);
-    fputs("    fflush(stdout);\n", f);
     fputs("    return 0;\n", f);
     fputs("}\n", f);
     if (tiempos) fprintf(stderr, "bf2c: total %.2fs\n", ahora_t()-t0);

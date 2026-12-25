@@ -37,8 +37,8 @@ desplazamiento fijo hasta la base se hace con un contador compacto en las
 celdas impares. El cuerpo de cada acceso va envuelto entre dos marcas
 canónicas de `>`/`<` (con los parámetros en pares `+-`/`-+`), de modo que
 `bf2c.py` lo reconoce y lo baja a un acceso C indexado O(1) del tipo
-`base + 2 * indice`; para un intérprete Brainfuck genérico las marcas son
-no-ops y el cuerpo ejecuta el acceso con el pasillo. El antiguo `b.hueco`
+`base + 2 * indice`; en un intérprete Brainfuck corriente las marcas no hacen
+nada y el acceso no se calcula, porque el cuerpo lento ya no se emite. El antiguo `b.hueco`
 sin arena equivale al mapa físico 2*x.
 """
 
@@ -380,7 +380,7 @@ def leer_dinamico(b, base, idx, out, tmp):
         b.pos = CA
         return
     # bf2c reconoce el marcador DYN y emite un acceso O(1); el cuerpo lento
-    # solo lo ejecutaria un interprete BF generico y engorda el .bf.
+    # no se emite: en un interprete BF corriente este acceso no se calcula.
     b.emit(_marca((0,) + _deltas(tmpp, idxp, outp, basep)))
     b.emit(_MARCA_FIN)
     b.pos = tmpp
@@ -560,6 +560,16 @@ def _ordena_lens(b, C, lens, sim):
           C['L0'], C['L1'], C['L2'], C['L3'])
 
 
+def _quita_sesgo(b, C, cell):
+    """Resta el +1 de la entrada; una celda a 0 es el final del fichero."""
+    def fin():
+        b.add(cell, 1)
+        poner(b, C['ABORTA'], 1, C['TMP'])
+    es_cero(b, cell, C['TOMA_OK'], C['TMP'], C['TMP2'])
+    si(b, C['TOMA_OK'], fin)
+    b.sub(cell, 1)
+
+
 def _carga_byte(b, C, src):
     _tomar_entrada(b, C, C['EI_OK'])
     _leer = C.get('SRC_LEER')
@@ -569,7 +579,7 @@ def _carga_byte(b, C, src):
         else:
             _leer_dinamico(b, C, src, C['SRCPOS'], C['CUR'])
             if C.get('SRC_RESTA'):
-                b.sub(C['CUR'], 1)
+                _quita_sesgo(b, C, C['CUR'])
         b.add(C['SRCPOS'], 1)
         poner(b, C['NBITS'], 8)
     _si_val(b, C, C['EI_OK'], lee)
@@ -694,7 +704,7 @@ def _byte_almacenado(b, C, src, dst):
         else:
             _leer_dinamico(b, C, src, C['SRCPOS'], C['BYTE'])
             if C.get('SRC_RESTA'):
-                b.sub(C['BYTE'], 1)
+                _quita_sesgo(b, C, C['BYTE'])
         b.add(C['SRCPOS'], 1)
         _escribir_salida(b, C, C['BYTE'])
     _si_val(b, C, C['EI_OK'], lee)
@@ -1019,6 +1029,14 @@ def _indice_con_offset(b, C, cell, off_cell):
     b.copy(off_cell, C[cell], C['TMP'])
 
 
+# Cabeceras zlib válidas sin diccionario: método 8 con ventana de 256 bytes a
+# 32 KiB y (CMF * 256 + FLG) múltiplo de 31.
+CABECERAS_ZLIB = tuple(
+    (n0, tuple(n1 for n1 in range(256)
+               if not n1 & 0x20 and (n0 * 256 + n1) % 31 == 0))
+    for n0 in range(0x78, 0, -0x10))
+
+
 def _detectar_zlib(b, C, src, src_off=None):
     _leer_cab = C.get('SRC_LEER')
     def lee_cab(cell, add):
@@ -1038,29 +1056,27 @@ def _detectar_zlib(b, C, src, src_off=None):
             else:
                 _leer_dinamico(b, C, src, C['IDX2'], cell)
                 if C.get('SRC_RESTA'):
-                    b.sub(cell, 1)
+                    _quita_sesgo(b, C, cell)
         _si_val(b, C, C['EI_OK'], lee)
     lee_cab(C['H0'], 0)
     lee_cab(C['H1'], 1)
-    _igual(b, C, C['H0'], 0x78, C['FLAG'])
+    poner(b, C['F1'], 0)
+    for n0, n1s in CABECERAS_ZLIB:
+        _igual(b, C, C['H0'], n0, C['FLAG'])
 
-    def comprueba():
-        poner(b, C['F1'], 0)
-        for v in (0x01, 0x5E, 0x9C, 0xDA):
-            _igual(b, C, C['H1'], v, C['EQ'])
+        def comprueba(n1s=n1s):
+            for v in n1s:
+                _igual(b, C, C['H1'], v, C['EQ'])
+                si(b, C['EQ'], lambda: poner(b, C['F1'], 1))
+        si(b, C['FLAG'], comprueba)
 
-            def marca():
-                poner(b, C['F1'], 1)
-            si(b, C['EQ'], marca)
-
-        def pone():
-            if src_off is None:
-                poner(b, C['SRCPOS'], 2)
-            else:
-                _indice_con_offset(b, C, 'SRCPOS', src_off)
-                b.add(C['SRCPOS'], 2)
-        si(b, C['F1'], pone)
-    si(b, C['FLAG'], comprueba)
+    def pone():
+        if src_off is None:
+            poner(b, C['SRCPOS'], 2)
+        else:
+            _indice_con_offset(b, C, 'SRCPOS', src_off)
+            b.add(C['SRCPOS'], 2)
+    si(b, C['F1'], pone)
 
 
 NOMBRES_ESTADO = [

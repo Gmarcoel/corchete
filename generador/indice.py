@@ -153,13 +153,13 @@ def _bits_arit(vals):
 
 
 def _emitir_arit(b, anchor, kind, destinos, computed):
-    """Emite un intrínseco aritmético puro-BF que bf2c baja a O(1).
+    """Emite la marca de una operación aritmética, que bf2c baja a O(1).
 
     `anchor` es una celda temporal a cero que el bloque no toca: las marcas
     de apertura/cierre suman y restan 1 allí y los bits de parámetros son
-    pares `+-`/`-+` (no-ops en BF genérico).  `computed` es la función que
-    emite el cálculo BF lento equivalente (sólo lo ejecuta el intérprete
-    genérico; bf2c salta desde MARCA_ARIT_ABRE hasta MARCA_ARIT_FIN).
+    pares `+-`/`-+` (no-ops en BF genérico).  `computed` es la función del
+    cálculo BF lento equivalente, que ya no se emite: en un intérprete
+    corriente la marca no calcula nada.
     """
     # El marcador se emite en la celda actual: sus pares >< y +-/ -+ no
     # mueven el puntero ni cambian la celda (el + inicial y el - final se

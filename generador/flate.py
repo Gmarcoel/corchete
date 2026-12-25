@@ -57,6 +57,7 @@ de scratch del dialecto indexado, nunca datos).
 
 from bfasm import BF
 import indice
+import inflate
 import tarjetas
 
 LBASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -1285,16 +1286,12 @@ def emitir_flate(b, *, consumir=None, buffer=True, cap=4096,
         _entrada_byte(b, C, C['N0'])
         _entrada_byte(b, C, C['N1'])
 
-        def comprueba_n1():
-
-            b.clear(C['CMPFLAG'])
-            for v in (0x01, 0x5E, 0x9C, 0xDA):
-                _si_igual(b, C['N1'], v,
-                          lambda: _poner(b, C['CMPFLAG'], 1, C['S6']))
-            _si_no_cero(b, C['CMPFLAG'],
-                        lambda: _poner(b, C['MODO_ZLIB'], 1, C['S6']))
-        _poner(b, C['BCONST'], 0x78, C['S6'])
-        _si_igual_celda(b, C['N0'], C['BCONST'], comprueba_n1)
+        for n0, n1s in inflate.CABECERAS_ZLIB:
+            def comprueba_n1(n1s=n1s):
+                for v in n1s:
+                    _si_igual(b, C['N1'], v,
+                              lambda: _poner(b, C['MODO_ZLIB'], 1, C['S6']))
+            _si_igual(b, C['N0'], n0, comprueba_n1)
         def no_zlib():
 
             _push_byte(b, C, C['N1'])

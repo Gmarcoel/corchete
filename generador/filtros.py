@@ -1008,6 +1008,12 @@ def _pred_aplicar_runtime(b, C):
     b.if_(C['F11'], tag)
 
 
+def _pred_corta(b, C):
+    """Sin más entrada, la fila acaba aquí aunque esté incompleta."""
+    _es_cero(b, C, C['REST'], C['F0'])
+    b.if_(C['F0'], lambda: b.clear(C['CNT']))
+
+
 def emitir_predictor(b, *, predictor, colors=1, columns=1, bits=8,
                      src, dst, src_len, out_len, work, cap=4096,
                      predictor_cell=None, colors_cell=None,
@@ -1107,6 +1113,8 @@ def emitir_predictor(b, *, predictor, colors=1, columns=1, bits=8,
                 _escribir_buf(b, C, dst, C['OUT'], C['RECON'])
                 b.add(C['OUT'], 1)
                 b.sub(C['CNT'], 1)
+                _pred_corta(b, C)
+            _pred_corta(b, C)
             b.while_(C['CNT'], un_byte_rt)
             _poner(b, C, C['HAYUP'], 1)
             _copiar(b, C, C['FILA_PREV'], C['FILA'])
@@ -1146,7 +1154,9 @@ def emitir_predictor(b, *, predictor, colors=1, columns=1, bits=8,
         def un_byte():
             _pred_cuerpo_byte(b, C, src, dst, predictor, needs_izq,
                               needs_arriba)
+            _pred_corta(b, C)
 
+        _pred_corta(b, C)
         b.while_(C['CNT'], un_byte)
         if needs_arriba:
             _poner(b, C, C['HAYUP'], 1)
@@ -1550,16 +1560,7 @@ def decodificar_filtro(datos, filtro, params=None, max_salida=None,
             return bytes(out.datos)
         return bytes(out)
     if nombre in ('CCITTFaxDecode', 'CCF'):
-        try:
-            import ccitt as _ccitt
-        except Exception as exc:
-            raise ErrorFiltro('CCITTFaxDecode: no se pudo importar ccitt: %s'
-                              % exc)
-        try:
-            out = _ccitt.decodificar_pdf(bytes(datos), params)
-        except Exception as exc:
-            raise ErrorFiltro('CCITTFaxDecode inválido: %s' % exc)
-        return bytes(out.datos if hasattr(out, 'datos') else out)
+        raise ErrorFiltro('CCITTFaxDecode solo está en Brainfuck (ccitt.py)')
     raise ErrorFiltro('filtro no soportado: %s' % nombre)
 
 

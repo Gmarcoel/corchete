@@ -39,8 +39,6 @@ API publica (sobre una instancia `AnotRuntime`):
   - `emitir_reiniciar()`: vuelve a IDX=0/FIN.
   - `emitir_es_visible(modo_impresion_cell, out)`: 1 si no es Hidden,
     Invisible ni (NoView en pantalla / falta Print en impresion).
-  - `emitir_es_visible_oc(out)`: 1 si la anotacion no tiene /OC o su
-    OCG/OCMD esta visible (evaluado en runtime).
   - `leer_campo(campo_const, out_cell)`: emite acceso O(1) (indice.py) al
     campo ACT actual.
   - `leer_texto_byte(offset_const, pos_cell, out_cell)`: lee un byte del
@@ -53,8 +51,6 @@ Campos de ACT (constantes A_*), textos (T_*) y limites: ver abajo.
 
 import indice
 import inflate
-
-PDF_BASE = 20_500_000  # = pdfparse.PDF_BASE (evita import circular)
 
 # ---------------------------------------------------------------------------
 # Disposicion lineal (reubicada a 78 000..80 827 al fusionar: la cadena de
@@ -214,10 +210,6 @@ A_PT_BASE = 117         # 16 puntos x 2 coords x (mag, sign) = 117..180
 A_BM = 181              # /BM normalizado a id de color_pdf.BLEND_ID (0..15)
 A_OC_VIS = 182          # visibilidad /OC (1 visible, 0 oculta)
 A_L_N = 183             # coords validas en /L (0 o 4)
-A_OC_TMP0 = 184
-A_OC_TMP1 = 185
-A_OC_TMP2 = 186
-A_OC_TMP3 = 187
 
 # Offsets del buffer TXT (320 bytes; los 280..319 son /DA global de AcroForm)
 T_T = 0
@@ -540,10 +532,9 @@ class AnotRuntime:
         self.b.sub(self.c[nombre], k)
 
     def _leer(self, pos, out):
-        b = self.b
-        inflate.leer_dinamico(b, PDF_BASE, self.c[pos], self.c[out],
-                              self.c['PDFTMP'])
-        b.sub(self.c[out], 1)
+        # En PDF_BASE solo están las dos últimas ventanas del fichero: lo que
+        # hay en `pos` lo sabe el parser.
+        self.p.leer_pdf(self._n(pos), self._n(out))
 
     def _ws(self, pos):
         b = self.b
@@ -570,9 +561,7 @@ class AnotRuntime:
                     self._eq_val('SC_T1', 13, 'SC_T2b') if False else None
                     self._eq_val('SC_T1', 13, 'SC_F')
                     self._or('SC_T2', 'SC_F', 'SC_T2')
-                    def sigue():
-                        b.set(c['SC_T3'], 1)
-                    self._if_zero('SC_T2', sigue)
+                    self._if_zero('SC_T2', lambda: self._quedan(pos, 'SC_T3'))
                 b.while_(c['SC_T3'], dentro)
                 b.set(c['FLAG'], 1)
             self._if('SC_T2', comentario)
@@ -599,94 +588,10 @@ class AnotRuntime:
         self._if('TMP8', uno)
 
     def _cargar_secciones(self):
-        """Copia una vez los descriptores de xref clasica del parser a celdas AN."""
-        b = self.b
-        p = self.p
-        c = self.c
-        for i in range(8):
-            for prefijo, lista in (('SEC_S', p.sec_start),
-                                   ('SEC_C', p.sec_cnt),
-                                   ('SEC_E', p.sec_epos)):
-                dst = c['%s%d' % (prefijo, i)]
-                b.clear(dst)
-                b.copy(lista[i], dst, c['Z0'])
+        """La tabla de objetos es la del analizador (Parser.buscar_off)."""
 
     def _resolver(self, num, off, ok):
-        b = self.b
-        c = self.c
-        p = self.p
-        self._put(off, 0)
-        self._put(ok, 0)
-        self._put('CNT', 0)
-        b.set(c['FLAG'], 1)
-        def vuelta():
-            b.clear(c['FLAG'])
-            self._eq_val('CNT', 8, 'TMP0')
-            def cuerpo():
-                # seleccionar seccion CNT en TMP1=start, TMP2=cnt, TMP4=epos
-                for i in range(8):
-                    def rama(i=i):
-                        self._eq_val('CNT', i, 'TMP0')
-                        def sel():
-                            self._copy('SEC_S%d' % i, 'TMP1')
-                            self._copy('SEC_C%d' % i, 'TMP2')
-                            self._copy('SEC_E%d' % i, 'TMP4')
-                        self._if('TMP0', sel)
-                    rama()
-                self._zero('TMP2', 'TMP0')
-                def con_cnt():
-                    self._lt(num, 'TMP1', 'TMP0')  # num < start
-                    def ge_start():
-                        self._copy('TMP1', 'TMP3')
-                        self._sum('TMP2', 'TMP3')  # end
-                        self._lt(num, 'TMP3', 'TMP5')
-                        def en_rango():
-                            # diff = num - start en TMP3
-                            self._copy(num, 'TMP3')
-                            self._copy('TMP1', 'Z1')
-                            def resta():
-                                self._dec('TMP3', 1)
-                                self._dec('Z1', 1)
-                            self._while('Z1', resta)
-                            # TMP5 = 20 * diff
-                            self._clear('TMP5')
-                            for _k in range(20):
-                                self._sum('TMP3', 'TMP5')
-                            # entry = epos + 20*diff
-                            self._sum('TMP5', 'TMP4')
-                            # byte +17 == 'n'
-                            self._copy('TMP4', 'Z2')
-                            self._inc('Z2', 17)
-                            self._leer('Z2', 'Z3')
-                            self._eq_val('Z3', 110, 'TMP0')
-                            def es_n():
-                                self._copy('POS', 'R_POS')
-                                self._copy('TMP4', 'POS')
-                                self._leer_numero(1, 0, 'TMP6', 'TMP7', 'TMP8')
-                                self._copy('R_POS', 'POS')
-                                def ok_num():
-                                    self._copy('TMP6', off)
-                                    self._put(ok, 1)
-                                self._if('TMP8', ok_num)
-                            self._if('TMP0', es_n)
-                        self._if('TMP5', en_rango)
-                    self._if_zero('TMP0', ge_start)
-                self._if_zero('TMP0', con_cnt)
-                self._inc('CNT', 1)
-                self._zero(ok, 'TMP0')
-                self._eq_val('CNT', 8, 'TMP1')
-                self._not('TMP1', 'TMP2')
-                self._and('TMP0', 'TMP2', 'TMP0')
-                def sigue():
-                    b.set(c['FLAG'], 1)
-                self._if('TMP0', sigue)
-            self._if_zero('TMP0', cuerpo)
-        b.while_(c['FLAG'], vuelta)
-        if self.permitir_fallback:
-            self._zero(ok, 'TMP0')
-            def fallback():
-                p.buscar_off(self._n(num), self._n(off), self._n(ok))
-            self._if('TMP0', fallback)
+        self.p.buscar_off(self._n(num), self._n(off), self._n(ok))
 
     def _mul_const(self, src, dst, k):
         """dst = src * k (k constante pequeno)."""
@@ -914,6 +819,10 @@ class AnotRuntime:
             self._if('SC_F', lambda: self.b.set(self.c['SC_T1'], 1))
         self.b.while_(self.c['SC_T1'], paso)
 
+    def _quedan(self, pos, sigue):
+        """Un salto sin cierre termina en el fin del fichero."""
+        self._lt_p(pos, 'LEN', sigue)
+
     def _saltar_cadena_sc_simple(self):
         """SC_POS tras '('; salta la cadena usando STR_DEPTH (no SC_DEPTH)."""
         b = self.b
@@ -938,9 +847,7 @@ class AnotRuntime:
                 self._dec('STR_DEPTH', 1)
             self._if('SC_F', cierra)
             self._zero('STR_DEPTH', 'SC_T2')
-            def sigue():
-                b.set(c['SC_T1'], 1)
-            self._if('SC_T2', sigue)
+            self._if_zero('SC_T2', lambda: self._quedan('SC_POS', 'SC_T1'))
         b.while_(c['SC_T1'], paso)
 
     def _saltar_hex_sc(self):
@@ -950,10 +857,9 @@ class AnotRuntime:
             self._leer('SC_POS', 'SC_C')
             self._inc('SC_POS', 1)
             self._eq_val('SC_C', 62, 'SC_F')
-            def fin():
-                pass
-            self._if_zero('SC_F', lambda: self.b.set(self.c['SC_T1'], 1))
+            self._if_zero('SC_F', lambda: self._quedan('SC_POS', 'SC_T1'))
         self.b.while_(self.c['SC_T1'], paso)
+        self._clear('SC_C')      # el '>' de <...> no abre un '>>'
 
     def _saltar_comentario_sc(self):
         self.b.set(self.c['SC_T1'], 1)
@@ -965,7 +871,7 @@ class AnotRuntime:
             self._eq_val('SC_C', 13, 'SC_F2_tmp') if False else None
             self._eq_val('SC_C', 13, 'TMP9')
             self._or('SC_F', 'TMP9', 'SC_T2')
-            self._if_zero('SC_T2', lambda: self.b.set(self.c['SC_T1'], 1))
+            self._if_zero('SC_T2', lambda: self._quedan('SC_POS', 'SC_T1'))
         self.b.while_(self.c['SC_T1'], paso)
 
     def _buscar_clave(self, clave, dstart_name, dend_name, pos_out, found_out, depth_inicial=0):
@@ -1284,6 +1190,13 @@ class AnotRuntime:
 
     def _read_pos_byte(self, out):
         self._leer('POS', out)
+
+    def _leer_elemento(self):
+        """T0 = primer byte del siguiente elemento; ']' si se acaba el fichero."""
+        self._ws('POS')
+        self._read_pos_byte('T0')
+        self._lt_p('POS', 'LEN', 'SC_T2')
+        self._if_zero('SC_T2', lambda: self._put('T0', 93))
 
     def _leer_cadena_literal(self, dst_const, cap, len_out, hash_out):
         """POS apunta justo tras '('."""
@@ -1633,11 +1546,13 @@ class AnotRuntime:
         def lit():
             self._inc('POS', 1)
             self._saltar_cadena_pos()
+            self._put('T0', 40)
         self._if('FLAG', lit)
         self._eq_val('T0', 60, 'FLAG')
         def hexa():
             self._inc('POS', 1)
             self._saltar_hex_pos()
+            self._put('T0', 60)
         self._if('FLAG', hexa)
         self._eq_val('T0', 91, 'FLAG')
         def arr():
@@ -1658,12 +1573,15 @@ class AnotRuntime:
                     def cierra():
                         self._dec('TMP8', 1)
                     self._if('TMP5', cierra)
+                    self._eq_val('T0', 40, 'TMP5')
+                    self._if('TMP5', self._saltar_cadena_pos)
                     self._zero('TMP8', 'TMP4')
                     def sigue():
                         b.set(self.c['TMP9'], 1)
                     self._if_zero('TMP4', sigue)
                 self._if('TMP6', dentro)
             b.while_(self.c['TMP9'], paso)
+            self._put('T0', 91)
         self._if('FLAG', arr)
         self._eq_val('T0', 91, 'FLAG')
         self._eq_val('T0', 40, 'FLAG2')
@@ -1699,66 +1617,36 @@ class AnotRuntime:
         """POS tras '('; avanza hasta cerrar la cadena literal."""
         b = self.b
         self._put('STR_DEPTH', 1)
-        self.b.set(self.c['FLAG'], 1)
+        b.set(self.c['FLAG'], 1)
         def paso():
             self._clear('FLAG')
-            self._read_pos_byte('T0')
-            self._inc('POS', 1)
-            self._eq_val('T0', 92, 'FLAG2')
-            def esc():
-                self._inc('POS', 1)
-                self.b.set(self.c['FLAG'], 1)
-            self._if('FLAG2', esc)
-            self._eq_val('T0', 92, 'TMP0')
-            def normal():
-                self._eq_val('T0', 40, 'FLAG2')
-                self._if('FLAG2', lambda: self._inc('STR_DEPTH', 1))
-                self._eq_val('T0', 41, 'FLAG2')
-                self._if('FLAG2', lambda: self._dec('STR_DEPTH', 1))
-                self._eq_val('STR_DEPTH', 0, 'FLAG2')
-                self._if_zero('FLAG2', lambda: self.b.set(self.c['FLAG'], 1))
-            self._if_zero('TMP0', normal)
-            self._inc('STR_DEPTH', 0) if False else None
-            self._eq_val('STR_DEPTH', 0, 'FLAG2')
-            def fin():
-                pass
-            self._if('FLAG2', lambda: None)
-            self._eq_val('STR_DEPTH', 0, 'FLAG2')
-            self._if_zero('FLAG2', lambda: None)
-        # condicion: seguir mientras depth != 0
-        self.b.set(self.c['FLAG'], 1)
-        def cuerpo2():
-            self._clear('FLAG')
-            self._eq_val('STR_DEPTH', 0, 'FLAG2')
-            self._if_zero('FLAG2', lambda: None)
-            self._eq_val('STR_DEPTH', 0, 'FLAG2')
-            def no_fin():
+            self._lt_p('POS', 'LEN', 'FLAG2')
+            def dentro():
                 self._read_pos_byte('T0')
                 self._inc('POS', 1)
-                self._eq_val('T0', 92, 'FLAG2')
-                def esc():
-                    self._inc('POS', 1)
-                self._if('FLAG2', esc)
                 self._eq_val('T0', 92, 'TMP0')
-                def normal():
-                    self._eq_val('T0', 40, 'FLAG2')
-                    self._if('FLAG2', lambda: self._inc('STR_DEPTH', 1))
-                    self._eq_val('T0', 41, 'FLAG2')
-                    self._if('FLAG2', lambda: self._dec('STR_DEPTH', 1))
-                self._if_zero('TMP0', normal)
-                self.b.set(self.c['FLAG'], 1)
-            self._if_zero('FLAG2', no_fin)
-        b.while_(self.c['FLAG'], cuerpo2)
+                self._if('TMP0', lambda: self._inc('POS', 1))
+                self._eq_val('T0', 40, 'TMP0')
+                self._if('TMP0', lambda: self._inc('STR_DEPTH', 1))
+                self._eq_val('T0', 41, 'TMP0')
+                self._if('TMP0', lambda: self._dec('STR_DEPTH', 1))
+                self._if('STR_DEPTH', lambda: b.set(self.c['FLAG'], 1))
+            self._if('FLAG2', dentro)
+        b.while_(self.c['FLAG'], paso)
 
     def _saltar_hex_pos(self):
-        self.b.set(self.c['FLAG'], 1)
+        b = self.b
+        b.set(self.c['FLAG'], 1)
         def paso():
             self._clear('FLAG')
-            self._read_pos_byte('T0')
-            self._inc('POS', 1)
-            self._eq_val('T0', 62, 'FLAG2')
-            self._if_zero('FLAG2', lambda: self.b.set(self.c['FLAG'], 1))
-        self.b.while_(self.c['FLAG'], paso)
+            self._lt_p('POS', 'LEN', 'FLAG2')
+            def dentro():
+                self._read_pos_byte('T0')
+                self._inc('POS', 1)
+                self._eq_val('T0', 62, 'TMP0')
+                self._if_zero('TMP0', lambda: b.set(self.c['FLAG'], 1))
+            self._if('FLAG2', dentro)
+        b.while_(self.c['FLAG'], paso)
 
     def _parsear_color(self, campo_n, campos):
         b = self.b
@@ -1771,8 +1659,7 @@ class AnotRuntime:
             b.set(self.c['FLAG2'], 1)
             def paso():
                 self._clear('FLAG2')
-                self._ws('POS')
-                self._leer('POS', 'T0')
+                self._leer_elemento()
                 self._eq_val('T0', 93, 'TMP9')
                 def fin():
                     self._inc('POS', 1)
@@ -1848,8 +1735,7 @@ class AnotRuntime:
                     b.set(self.c['FLAG2'], 1)
                 self._if('TMP9', cuerpo)
             b.while_(self.c['FLAG2'], paso)
-            self._ws('POS')
-            self._leer('POS', 'T0')
+            self._leer_elemento()
             self._eq_val('T0', 93, 'FLAG')
             def cierra():
                 self._inc('POS', 1)
@@ -2040,8 +1926,7 @@ class AnotRuntime:
             self.b.set(self.c['FLAG2'], 1)
             def paso():
                 self._clear('FLAG2')
-                self._ws('POS')
-                self._read_pos_byte('T0')
+                self._leer_elemento()
                 self._eq_val('T0', 93, 'TMP9')
                 def fin():
                     self._inc('POS', 1)
@@ -2079,8 +1964,7 @@ class AnotRuntime:
             self.b.set(self.c['FLAG2'], 1)
             def paso():
                 self._clear('FLAG2')
-                self._ws('POS')
-                self._read_pos_byte('T0')
+                self._leer_elemento()
                 self._eq_val('T0', 93, 'TMP9')
                 def fin():
                     self._inc('POS', 1)
@@ -2343,8 +2227,7 @@ class AnotRuntime:
             b.set(self.c['FLAG2'], 1)
             def paso():
                 self._clear('FLAG2')
-                self._ws('POS')
-                self._read_pos_byte('T0')
+                self._leer_elemento()
                 self._eq_val('T0', 93, 'TMP9')
                 def fin():
                     self._inc('POS', 1)
@@ -2370,175 +2253,15 @@ class AnotRuntime:
             b.while_(self.c['FLAG2'], paso)
         self._if('FLAG', array)
 
-    def _oc_vis_an(self, out_name):
-        """Lee la visibilidad OCG del offset en AN_OFF -> celda AN out_name."""
-        b = self.b
-        b.clear(self.p.c['OFF'])
-        b.copy(self.c['OFF'], self.p.c['OFF'], self.c['Z0'])
-        self.p.emitir_ocg_vis_objeto('OFF', 'OCG_VIS')
-        self._clear(out_name)
-        b.copy(self.p.c['OCG_VIS'], self.c[out_name], self.c['Z0'])
-
-    def _oc_eval_refs_array(self, policy_cell):
-        """POS en '[' de refs OCG; evalua visibilidad segun politica en ACT.
-
-        policy: 1 AnyOn, 2 AllOn, 3 AnyOff, 4 AllOff.  Deja resultado en
-        A_OC_TMP1.
-        """
-        b = self.b
-        self._inc('POS', 1)
-        # inicial: AnyOn -> 0 ; resto -> 1
-        self._act_get(policy_cell, 'TMP0')
-        self._eq_val('TMP0', 1, 'TMP1')
-        def ini0():
-            self._act_const(A_OC_TMP1, 0)
-        def ini1():
-            self._act_const(A_OC_TMP1, 1)
-        self._if('TMP1', ini0)
-        self._if_zero('TMP1', ini1)
-        b.set(self.c['FLAG2'], 1)
-        def paso():
-            self._clear('FLAG2')
-            self._ws('POS')
-            self._read_pos_byte('T0')
-            self._eq_val('T0', 93, 'TMP9')
-            def fin():
-                self._inc('POS', 1)
-            self._if('TMP9', fin)
-            self._eq_val('T0', 93, 'TMP8')
-            def dentro():
-                self._es_digito('T0', 'TMP7')
-                def esref():
-                    self._parsear_ref('POS', 'OBJ', 'OK1')
-                    def okr():
-                        self._resolver('OBJ', 'OFF', 'OK2')
-                        def vis():
-                            self._oc_vis_an('TMP7')
-                            # aplicar politica (policy en ACT A_OC_TMP0)
-                            self._act_get(policy_cell, 'TMP6')
-                            for cod in (1, 2, 3, 4):
-                                self._eq_val('TMP6', cod, 'TMP5')
-                                def comb(cod=cod):
-                                    self._act_get(A_OC_TMP1, 'TMP4')
-                                    if cod == 1:
-                                        self._or('TMP4', 'TMP7', 'TMP4')
-                                    elif cod == 2:
-                                        self._and('TMP4', 'TMP7', 'TMP4')
-                                    elif cod == 3:
-                                        self._not('TMP7', 'TMP3')
-                                        self._or('TMP4', 'TMP3', 'TMP4')
-                                    else:
-                                        self._not('TMP7', 'TMP3')
-                                        self._and('TMP4', 'TMP3', 'TMP4')
-                                    self._act_set(A_OC_TMP1, 'TMP4')
-                                self._if('TMP5', comb)
-                        self._if('OK2', vis)
-                    self._if('OK1', okr)
-                    self._eq_val('OK1', 0, 'TMP6')
-                    def mal():
-                        self._inc('POS', 1)
-                    self._if('TMP6', mal)
-                self._if('TMP7', esref)
-                self._eq_val('T0', 93, 'TMP7')
-                self._eq_val('T0', 93, 'TMP6')
-                self._not('TMP6', 'TMP6')
-                self._and('TMP7', 'TMP6', 'TMP7')
-                self._es_digito('T0', 'TMP6')
-                self._or('TMP7', 'TMP6', 'TMP7')
-                def otro():
-                    self._skip_token_simple()
-                self._if_zero('TMP7', otro)
-                b.set(self.c['FLAG2'], 1)
-            self._if_zero('TMP9', dentro)
-        b.while_(self.c['FLAG2'], paso)
-
     def _parsear_oc(self):
-        """Evalua /OC de la anotacion (OCG o OCMD) con la tabla OCG runtime."""
-        b = self.b
-        self._act_const(A_OC_VIS, 1)
-        self._ws('POS')
-        self._read_pos_byte('T0')
-        self._es_digito('T0', 'FLAG')
-        def ref():
-            self._parsear_ref('POS', 'OBJ', 'OK1')
-            def ok():
-                self._resolver('OBJ', 'OFF', 'OK2')
-                def res():
-                    self._localizar_dict('OFF', 'DSTART', 'DEND', 'FLAG2')
-                    def dict_ok():
-                        self._buscar_clave(b'/OCGs', 'DSTART', 'DEND',
-                                           'VALPOS', 'FOUND')
-                        def hay_ocgs():
-                            # guardar VALPOS (array /OCGs) en A_OC_TMP3
-                            self._act_set(A_OC_TMP3, 'VALPOS')
-                            # politica en A_OC_TMP0 (AnyOn=1 por defecto)
-                            self._act_const(A_OC_TMP0, 1)
-                            self._buscar_clave(b'/P', 'DSTART', 'DEND',
-                                               'VALPOS', 'FOUND')
-                            def pol():
-                                self._copy('VALPOS', 'POS')
-                                self._leer_nombre(T_SCRATCH, CAP_SCRATCH,
-                                                  'SAVE0', 'SAVE1')
-                                for h, l, cod in (
-                                        (_h8('AnyOn'), 5, 1),
-                                        (_h8('AllOn'), 5, 2),
-                                        (_h8('AnyOff'), 6, 3),
-                                        (_h8('AllOff'), 6, 4)):
-                                    self._eq_val('SAVE1', h, 'TMP2')
-                                    self._eq_val('SAVE0', l, 'TMP3')
-                                    self._and('TMP2', 'TMP3', 'TMP4')
-                                    def setp(cod=cod):
-                                        self._act_const(A_OC_TMP0, cod)
-                                    self._if('TMP4', setp)
-                            self._if('FOUND', pol)
-                            self._act_get(A_OC_TMP3, 'POS')
-                            self._ws('POS')
-                            self._read_pos_byte('T0')
-                            self._eq_val('T0', 91, 'TMP0')
-                            def arr():
-                                self._oc_eval_refs_array(A_OC_TMP0)
-                                self._act_get(A_OC_TMP1, 'TMP5')
-                                self._act_set(A_OC_VIS, 'TMP5')
-                            self._if('TMP0', arr)
-                        def hay_ocgs_guardado():
-                            self._act_get(A_OC_TMP2, 'TMP5')
-                            self._if('TMP5', hay_ocgs)
-                        self._act_set(A_OC_TMP2, 'FOUND')
-                        self._if('FOUND', hay_ocgs_guardado)
-                        def no_ocmd():
-                            self._oc_vis_an('TMP6')
-                            self._act_set(A_OC_VIS, 'TMP6')
-                        self._act_get(A_OC_TMP2, 'TMP5')
-                        self._eq_val('TMP5', 0, 'TMP5')
-                        self._if('TMP5', no_ocmd)
-                    self._if('FLAG2', dict_ok)
-                self._if('OK2', res)
-            self._if('OK1', ok)
-        self._if('FLAG', ref)
-        self._eq_val('FLAG', 0, 'TMP6')
-        def dict_inline():
-            self._eq_val('T0', 60, 'TMP7')
-            def si_dict():
-                self._copy('POS', 'OFF')
-                self._localizar_dict('OFF', 'DSTART', 'DEND', 'OK1')
-                def ok():
-                    self._buscar_clave(b'/OCGs', 'DSTART', 'DEND',
-                                       'VALPOS', 'FOUND')
-                    def hay():
-                        self._act_const(A_OC_TMP0, 1)
-                        self._copy('VALPOS', 'POS')
-                        self._ws('POS')
-                        self._read_pos_byte('T0')
-                        self._eq_val('T0', 91, 'TMP0')
-                        def arr():
-                            self._oc_eval_refs_array(A_OC_TMP0)
-                            self._act_get(A_OC_TMP1, 'TMP5')
-                            self._act_set(A_OC_VIS, 'TMP5')
-                        self._if('TMP0', arr)
-                    self._if('FOUND', hay)
-                self._if('OK1', ok)
-            self._if('TMP7', si_dict)
-        self._if_zero('FLAG', dict_inline)
+        """A_OC_VIS = estado del grupo o el OCMD del /OC que hay en VALPOS."""
+        p = self.p
+        p.b.clear(p.c['OCG_EVAL_POS'])
+        p.b.copy(self.c['VALPOS'], p.c['OCG_EVAL_POS'], self.c['Z0'])
+        p.emitir_ocg_eval_valor_pdf('OCG_EVAL_POS', 'OCG_VIS')
+        self._clear('TMP5')
+        p.b.copy(p.c['OCG_VIS'], self.c['TMP5'], self.c['Z0'])
+        self._act_set(A_OC_VIS, 'TMP5')
 
     def _parsear_array_coords_body(self, dst_base, max_coords):
         """POS tras '['; guarda hasta max_coords numeros en ACT[dst_base..]."""
@@ -2548,8 +2271,7 @@ class AnotRuntime:
         b.set(self.c['FLAG2'], 1)
         def paso():
             self._clear('FLAG2')
-            self._ws('POS')
-            self._read_pos_byte('T0')
+            self._leer_elemento()
             self._eq_val('T0', 93, 'TMP9')
             def fin():
                 self._inc('POS', 1)
@@ -2617,8 +2339,7 @@ class AnotRuntime:
                 b.set(self.c['FLAG2'], 1)
                 def paso():
                     self._clear('FLAG2')
-                    self._ws('POS')
-                    self._read_pos_byte('T0')
+                    self._leer_elemento()
                     self._eq_val('T0', 93, 'TMP9')
                     def fin():
                         self._inc('POS', 1)
@@ -2758,8 +2479,7 @@ class AnotRuntime:
         self._eq_val('T0', 91, 'FLAG')
         def arr():
             self._inc('POS', 1)
-            self._ws('POS')
-            self._read_pos_byte('T0')
+            self._leer_elemento()
             self._eq_val('T0', 93, 'FLAG2')
             def hay():
                 self._leer_texto_valor(slot_const, cap, 'SAVE0', 'SAVE1')
@@ -2768,8 +2488,7 @@ class AnotRuntime:
             self._put('FLAG2', 1)
             def salta():
                 self._clear('FLAG2')
-                self._ws('POS')
-                self._read_pos_byte('T0')
+                self._leer_elemento()
                 self._eq_val('T0', 93, 'TMP1')
                 def fin():
                     self._inc('POS', 1)
@@ -2809,8 +2528,7 @@ class AnotRuntime:
             self.b.set(self.c['FLAG2'], 1)
             def paso():
                 self._clear('FLAG2')
-                self._ws('POS')
-                self._read_pos_byte('T0')
+                self._leer_elemento()
                 self._eq_val('T0', 93, 'TMP9')
                 def fin():
                     self._inc('POS', 1)
@@ -2832,8 +2550,7 @@ class AnotRuntime:
                             self._put('TMP4', 1)
                             def sp():
                                 self._clear('TMP4')
-                                self._ws('POS')
-                                self._read_pos_byte('T0')
+                                self._leer_elemento()
                                 self._eq_val('T0', 93, 'TMP3')
                                 def fin():
                                     self._inc('POS', 1)
@@ -3071,10 +2788,7 @@ class AnotRuntime:
             self._parsear_bm()
         self._if('FOUND', bm)
         self._buscar_clave(b'/OC', 'DSTART', 'DEND', 'VALPOS', 'FOUND')
-        def oc():
-            self._copy('VALPOS', 'POS')
-            self._parsear_oc()
-        self._if('FOUND', oc)
+        self._if('FOUND', self._parsear_oc)
         self._buscar_clave(b'/L', 'DSTART', 'DEND', 'VALPOS', 'FOUND')
         def l_():
             self._copy('VALPOS', 'POS')
@@ -3208,8 +2922,7 @@ class AnotRuntime:
                                     self.b.set(self.c['FLAG2'], 1)
                                     def paso():
                                         self._clear('FLAG2')
-                                        self._ws('POS')
-                                        self._read_pos_byte('T0')
+                                        self._leer_elemento()
                                         self._eq_val('T0', 93, 'TMP9')
                                         def fin():
                                             self._inc('POS', 1)
@@ -3284,8 +2997,7 @@ class AnotRuntime:
                                                 self.b.set(self.c['FLAG'], 1)
                                                 def paso2():
                                                     self._clear('FLAG')
-                                                    self._ws('POS')
-                                                    self._read_pos_byte('T0')
+                                                    self._leer_elemento()
                                                     self._eq_val('T0', 93, 'TMP9')
                                                     def fin():
                                                         self._inc('POS', 1)
@@ -3406,8 +3118,7 @@ class AnotRuntime:
                     self.b.set(self.c['FLAG2'], 1)
                     def paso():
                         self._clear('FLAG2')
-                        self._ws('POS')
-                        self._read_pos_byte('T0')
+                        self._leer_elemento()
                         self._eq_val('T0', 93, 'TMP9')
                         def fin():
                             self._inc('POS', 1)
@@ -3646,27 +3357,6 @@ class AnotRuntime:
         def no_hay():
             self._put('FIN', 1)
         self._if_zero('TMP4', no_hay)
-
-    def emitir_es_visible_oc(self, out_name):
-        """out = 0 si la anotacion actual tiene /OC oculto (OCG/OCMD).
-
-        Busca ``/OC`` en el diccionario de la anotacion actual (DSTART/DEND)
-        y evalua la referencia/dict con el evaluador OCG/OCMD del parser
-        (``emitir_ocg_eval_valor_pdf``).  Sin ``/OC`` deja 1.
-        """
-        b = self.b
-        c = self.c
-        p = self.p
-        b.clear(p.c[out_name])
-        b.set(p.c[out_name], 1)
-        self._buscar_clave(b'/OC', 'DSTART', 'DEND', 'VALPOS', 'FOUND')
-        def hay():
-            b.clear(p.c['OCG_EVAL_POS'])
-            b.copy(c['VALPOS'], p.c['OCG_EVAL_POS'], c['Z0'])
-            p.emitir_ocg_eval_valor_pdf('OCG_EVAL_POS', 'OCG_VIS')
-            b.clear(p.c[out_name])
-            b.copy(p.c['OCG_VIS'], p.c[out_name], c['Z0'])
-        self._if('FOUND', hay)
 
     def emitir_es_visible(self, modo_impresion_name, out_name):
         """out=1 si la anotacion actual pasa flags /F (pantalla o impresion)."""

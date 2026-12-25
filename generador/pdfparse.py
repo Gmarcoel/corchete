@@ -55,6 +55,7 @@ Disposición final coherente (cinta de 32 M celdas = 256 MiB):
     de lector.py lo comprueban al construir.
 """
 
+import enlinea_bf as _enlinea
 import inflate
 import flate
 import filtros
@@ -63,6 +64,7 @@ import indice
 import tarjetas
 import cache_persistente
 import anot_runtime
+from color_pdf import resumen_nombre
 
 
 ARENA_LOG = 20_000_000
@@ -72,32 +74,63 @@ ESTADO_CELDAS = 1400
 INFLATE_WORK = STATE_BASE + ESTADO_CELDAS
 PDF_BASE = ARENA_LOG + 500_000
 PDF_MAX = 3_730_000
+# Las coordenadas de las cajas de página se guardan en diezmilésimas de punto
+# (las 4 decimales de las tiras de digitos.py); mientras se comparan llevan
+# este sesgo para no arrastrar el signo.
+UNIDAD_CAJA = 10_000
+SESGO_CAJA = 10 ** 15
 # v0.16: ventana de lectura por rangos en modo interactivo (BFRANG).
 PDF_VENTANA = 262_144
-AUX_MAX = 131_072
-XRBUF_BASE = PDF_BASE + PDF_MAX + AUX_MAX + 64
-XRBUF_MAX = 131_072
-OSBUF_BASE = XRBUF_BASE + XRBUF_MAX + 64
-OSBUF_MAX = 131_072
+AUX_MAX = 3 * 131_072 + 128
 OBJ_HDR_MAX = 4096
-OBJ_NUMS_BASE = OSBUF_BASE + OSBUF_MAX + 64
+OBJ_NUMS_BASE = PDF_BASE + PDF_MAX + AUX_MAX + 64
 OBJ_OFFS_BASE = OBJ_NUMS_BASE + OBJ_HDR_MAX + 64
 IMG_BASE = OBJ_OFFS_BASE + OBJ_HDR_MAX + 64
 IMG_MAX = 131_072
 IMG_PAL_MAX = 768
 FORM_CONTENT_BASE = IMG_BASE + IMG_MAX + 64
 FORM_MAX_DEPTH = 16
-# 16 niveles x 48 KiB conservan el mismo cupo total que 8 x 100 KiB
-# (margen para Forms anidados) y liberan sitio para el buffer de
-# descompresión de /SMask.
+# Los contenidos de los Forms abiertos van seguidos, cada uno tras el de fuera,
+# al final de la cinta: FORM_ORIGEN es donde empiezan, contado desde aquí, y
+# FORM_TOTAL lo que cabe.  En este bloque queda solo el del /AP de una anotación.
 FORM_CONTENT_MAX = 49_152
-SMASK_BUF_BASE = FORM_CONTENT_BASE + FORM_MAX_DEPTH * FORM_CONTENT_MAX + 64
+FORM_AP_MAX = FORM_MAX_DEPTH * FORM_CONTENT_MAX
+SMASK_BUF_BASE = FORM_CONTENT_BASE + FORM_AP_MAX + 64
 SMASK_BUF_MAX = 8192
 TEXT_ARENA_BASE = SMASK_BUF_BASE + SMASK_BUF_MAX + 64
 SBUF_LOG = TEXT_ARENA_BASE
 SBUF_MAX = 512
 FB_LOG = SBUF_LOG + SBUF_MAX + 64
-FB_MAX_PX = 1000 * 1000
+LADO_MAX = 1024                 # el benchmark y las ventanas piden algo más de 1000
+FB_MAX_PX = LADO_MAX * LADO_MAX
+# El lienzo es el del pintor (lector.FB_LOG): en este hueco va la tabla de
+# objetos.  OT_VAL[n]/OT_TIPO[n]: desplazamiento (tipo 1) o flujo de objetos
+# (tipo 3 + índice) del objeto n; tipo 2 = libre y 0 = no está.
+OT_MAX = 250_000
+OT_VAL = FB_LOG
+OT_TIPO = OT_VAL + OT_MAX
+OT_NUEVO = 1_000_000            # se suma al tipo si manda sobre la xref clásica
+XREF_ADELANTO = 128             # entradas que se apuntan por ventana leída
+# Secciones de la xref clásica: primera entrada, primer objeto y cuenta.
+SEC_MAX = 4096
+SEC_EPOS = OT_TIPO + OT_MAX
+SEC_START = SEC_EPOS + SEC_MAX
+SEC_CNT = SEC_START + SEC_MAX
+# Flujos de objetos que encuentra la reconstrucción.
+RSTM_BASE = SEC_CNT + SEC_MAX
+RSTM_MAX = 4096
+XRBUF_BASE = RSTM_BASE + RSTM_MAX + 64
+XRBUF_MAX = 262_144
+OSBUF_BASE = XRBUF_BASE + XRBUF_MAX + 64
+OSBUF_MAX = 196_608
+# Contenido opcional: estado de los grupos y pila de las expresiones /VE.
+OCG_TAB = OSBUF_BASE + OSBUF_MAX + 64
+OCG_TAB_N = 24_000
+OCG_VE_MAX = 64
+OCG_VE_OP = OCG_TAB + OCG_TAB_N + 16
+OCG_VE_ACC = OCG_VE_OP + OCG_VE_MAX + 1
+OCG_VE_RET = OCG_VE_ACC + OCG_VE_MAX + 1
+assert OCG_VE_RET + OCG_VE_MAX < FB_LOG + FB_MAX_PX
 PAL_LOG = FB_LOG + FB_MAX_PX + 64
 PAL_MAX = 64
 PAL_R_LOG = PAL_LOG
@@ -130,16 +163,20 @@ STREAM_MAX_DIM = 2_000_000
 # dentro de la misma arena de paso 2 (física = 7000 + 2*(lógica-20M)).
 DCT_COEF_LOG = 32_000_000
 DCT_COEF_CELDAS = 1_200_000
-TAPE_CELDAS = 38_000_000
+TAPE_CELDAS = 96_000_000
+FORM_TOTAL = 4_000_000
+FORM_FIS = TAPE_CELDAS - 64 - 2 * FORM_TOTAL
+FORM_ORIGEN = (FORM_FIS - ARENA_FIS) // 2 - (FORM_CONTENT_BASE - ARENA_LOG)
 assert (ARENA_FIS + 2 * (DCT_COEF_LOG + DCT_COEF_CELDAS - 1 - ARENA_LOG)
         < TAPE_CELDAS), 'la arena de coeficientes DCT no cabe en la cinta'
-# Bloques de trabajo del runtime de patrones de teselado (patron_bf.py):
-# viven en la arena de paso 2 tras el bloque DCT, con cupos genericos y
-# amplios (stream de baldosa 32 KiB, hasta 1024 patrones y 4096 operaciones
-# por arbol), acotados solo por la capacidad de la cinta.
-PAT_STREAM_BASE = DCT_COEF_LOG + DCT_COEF_CELDAS + 64
-PAT_STREAM_CAP = 8_192
-PAT_OPS_BASE = PAT_STREAM_BASE + PAT_STREAM_CAP + 64
+# Runtime de patrones de teselado (patron_bf.py).  El contenido de una celda
+# se lee una vez, al elegir el patron, y usa la arena de los coeficientes DCT,
+# que solo vale mientras se descodifica una imagen.  Lo demas va detras.
+PAT_STREAM_BASE = DCT_COEF_LOG
+PAT_STREAM_CAP = 786_432       # lo que cabe tambien ejecutada, como Form
+assert PAT_STREAM_CAP < DCT_COEF_CELDAS
+PAT_CAJAS_CAP = 8_192           # contenido que se pasa tambien a cajas
+PAT_OPS_BASE = DCT_COEF_LOG + DCT_COEF_CELDAS + 64
 PAT_OP_STRIDE = 12
 PAT_MAX_OPS = 1_024
 PAT_DESC_BASE = PAT_OPS_BASE + PAT_MAX_OPS * PAT_OP_STRIDE + 64
@@ -165,32 +202,25 @@ LINEAL_LOG = 12_000
 # Cachés persistentes entre páginas (v0.17): la página ya parseada se guarda
 # con su PAGEOFF, MediaBox, /Resources resuelto y /Group para no volver a
 # recorrer el árbol de páginas ni la xref en scroll hacia atrás/adránta.
-# Relocalizada en 92 000..92 096 (la zona 20 000..69 792 la ocupa la cadena
+# Relocalizada en 92 000..92 160 (la zona 20 000..69 792 la ocupa la cadena
 # de filtros FILT_SRC/FILT_DST/FILT_WORK de pdf_avanzado).
 PAGE_CACHE_SLOTS = 8
-PAGE_CACHE_STRIDE = 14   # pagina, PAGEOFF, MB0..3, RES_PAGE, RES_OK, PG_S/I/K/CS, MROT, MUU
+# pagina, PAGEOFF, MB0..3, RES_PAGE, RES_OK, PG_S/I/K/CS, MROT, MUU,
+# MB_S0..3, PWM, PHM
+PAGE_CACHE_STRIDE = 20
 CACHE_PERSIST_BASE = LINEAL_LOG + 80_000
 PAGE_CACHE_BASE = CACHE_PERSIST_BASE
 CACHE_PERSIST_FIN = PAGE_CACHE_BASE + PAGE_CACHE_SLOTS * PAGE_CACHE_STRIDE
 CACHE_PERSIST_END = LINEAL_LOG + 100_000   # límite antes de OCG/CONT
 assert CACHE_PERSIST_FIN <= CACHE_PERSIST_END
 assert PAGE_CACHE_BASE + PAGE_CACHE_SLOTS * PAGE_CACHE_STRIDE <= LINEAL_LOG + 101_000
-# Tabla OCG runtime en la región lineal libre (entre el layout compacto y la
-# captura de contenido): OCG_MAX pares (num_objeto, visible) en un array
-# reversible de indice.py (elemento i en base - i).  El corredor queda por
-# debajo del array: rango ~142 000..142 070, muy lejos de formularios
-# (12 000..18 000), de la matriz de contenido (159 600..364 655) y de flate.
-OCG_MAX = 32
-OCG_TABLA_CORR = LINEAL_LOG + 130_000
-OCG_TABLA_BASE = OCG_TABLA_CORR + (2 * OCG_MAX - 1) + 3
-OCG_TABLA_TMP = OCG_TABLA_CORR - (2 * OCG_MAX - 1) - 6
 # Celdas del parser que no caben en el estado de arena (ESTADO_CELDAS):
 # se colocan en un bloque lineal libre entre la cola de sesion
-# (112 000..112 063) y la tabla OCG (141 900..).  El layout fisico de
+# (112 000..112 063) y el contenido (159 600..).  El layout fisico de
 # lector.py debe declarar este bloque en `bloques_lineales`.
 PARSER_EXTRA_BASE = LINEAL_LOG + 102_000
 PARSER_EXTRA_MAX = 512
-assert PARSER_EXTRA_BASE + PARSER_EXTRA_MAX < OCG_TABLA_TMP
+assert PARSER_EXTRA_BASE + PARSER_EXTRA_MAX < LINEAL_LOG + 129_900
 CONTENT_MAX = 102_400
 # Tope de bytes expandidos por stream de contenido (proteccion frente a
 # bombas de descompresion): 64 MiB, independiente del tamano comprimido.
@@ -238,8 +268,6 @@ assert ST_LZW_OFF > FLATE_STREAM_OFF + 140_000
 assert (ST_LZW_OFF + filtros_stream.tamano_flujo('lzw')
         <= CONT_STREAM_A - CONT_STREAM_MAX - 2)
 assert CONT_A - CONTENT_MAX - 2 > LINEAL_LOG + 101_000
-assert OCG_TABLA_TMP > LINEAL_LOG + 20_000
-assert OCG_TABLA_BASE < CONT_A - CONTENT_MAX - 2
 assert CONT_BASE - (CONTENT_MAX - 1) > CONT_A + 3
 assert FLATE_OFF > CONT_BASE
 assert FLATE_IDX > FLATE_OFF and FLATE_TMP == FLATE_IDX + 1
@@ -319,12 +347,14 @@ class Parser:
         # `rango` (MODO_RANGO) y `tamano` (PDF_TAM) activan BFRANG.
         self.primera = primera
         self.rango = rango
+        # Función (celda del largo, celda del resultado) que descifra el PDF de
+        # la cinta; la pone el lector.
+        self.cifra = None
         self.tamano = tamano
         self.definir_celdas()
-        self.sec_epos = [self.nueva('SEC_EPOS%d' % i) for i in range(8)]
-        self.sec_start = [self.nueva('SEC_START%d' % i) for i in range(8)]
-        self.sec_cnt = [self.nueva('SEC_CNT%d' % i) for i in range(8)]
-        self.xst_off = [self.nueva('XST_OFF%d' % i) for i in range(4)]
+        self.rango_host = rango
+        if rango is not None:
+            self.rango = self.c['RG_MODO']
         # Parser runtime BF de /Annots y /AcroForm (anot_runtime.py): registra
         # las celdas AN_* en la region lineal libre y queda en self.an.
         self.an = anot_runtime.AnotRuntime(self)
@@ -371,7 +401,7 @@ class Parser:
             'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8',
             'AFTER', 'MS', 'XOFF', 'PREVX', 'CHAIN', 'CHAINC',
             'ROOT', 'ROOTS', 'PAGES', 'CUR', 'TARGET', 'OFF', 'OKOFF',
-            'STEPS', 'TYPE', 'PAGEOFF', 'PAGEFOUND', 'INHF', 'RUN',
+            'TYPE', 'PAGEOFF', 'PAGEFOUND', 'INHF', 'RUN',
             'OUT', 'FAIL',
             'MB0', 'MB1', 'MB2', 'MB3', 'MB_TMP0', 'MB_TMP1', 'MB_TMP2',
             'MB_TMP3', 'MB_POS', 'MB_FOUND', 'MB_OK', 'MB_C', 'MB_F1',
@@ -404,22 +434,21 @@ class Parser:
             'ST_POS2', 'ST_FOUND2', 'ST_LOK2', 'ST_MAXOUT', 'ST_TRUNC', 'ST_MAXLEN',
             'OK', 'BLANCA', 'CLEN', 'VALIDO',
             'C0', 'C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C16', 'C20', 'C256',
-            'NXS', 'NCLS', 'XREFSTM', 'AUX_CUR',
+            'NXS', 'NCLS', 'XREFSTM',
             'TR_XSS', 'TR_XSPOS', 'TR_OLD3',
             'SEC1', 'SEC2', 'SEC3', 'SEC4',
             'LK_EPOS', 'LK_START', 'LK_CNT', 'LK_POS', 'LK_IDX',
             'LK_T', 'LK_OK', 'LK_OFF', 'LK_D', 'LK_F', 'LK_FOUND',
-            'DEC_VALID', 'DEC_OFF', 'DEC_W0', 'DEC_W1', 'DEC_W2',
+            'LK_TOPE', 'LK_NUM', 'LK_LIM', 'LK_G', 'RG_NUEVA',
+            'DEC_VALID', 'DEC_W0', 'DEC_W1', 'DEC_W2',
             'DEC_ROWSZ', 'DEC_ROW', 'DEC_SIZE', 'DEC_NI',
-            'DEC_IS0', 'DEC_IC0', 'DEC_IS1', 'DEC_IC1',
-            'DEC_IS2', 'DEC_IC2', 'DEC_IS3', 'DEC_IC3',
             'DEC_RANGE', 'DEC_BASE', 'DEC_ROWIDX', 'DEC_POS',
             'DEC_LEN', 'DEC_DPOS', 'DEC_FLATE', 'DEC_FOUND',
             'DEC_ST', 'DEC_SF', 'DEC_TP', 'DEC_F1', 'DEC_F2',
             'DEC_T', 'DEC_ROFF', 'DEC_BI', 'DEC_VAL', 'DEC_WID',
             'DEC_LENOUT', 'DEC_TMP', 'DEC_I', 'DEC_REM', 'DEC_SRC', 'DEC_ROWSZ2', 'DEC_BASE2', 'DEC_ROW2',
             'OS_F1', 'OS_F2',
-            'XS_I', 'XS_GO', 'XS_OFF', 'XS_J', 'XS_ROW',
+            'XS_J', 'XS_ROW',
             'XS_POS', 'XS_C', 'XS_I2', 'XS_FOUND', 'XS_T',
             'XS_F1', 'XS_F2', 'XS_F3', 'XS_F4', 'XS_F5',
             'OS_NUM', 'OS_IDX', 'OS_OFF', 'OS_OK', 'OS_N', 'OS_FIRST',
@@ -433,7 +462,7 @@ class Parser:
             'OS_CACHED', 'OS_CNUM', 'OS_CN', 'OS_CFIRST', 'OS_CLEN',
             'OS_CSTART', 'OS_CEND', 'OS_CBYTE', 'OS_LIMIT',
             'HDR_I', 'HDR_NUM', 'HDR_OFF', 'HDR_TMP',
-            'DEC_OK', 'DEC_IDX', 'C4096', 'C131072', 'C102400',
+            'DEC_OK', 'DEC_IDX', 'C4096', 'C102400',
             'OS_LENOUT', 'C_AUXMAX',
             'Y_T1', 'Y_T2', 'Y_T3', 'Y_T4', 'Y_T5',            # Celdas añadidas por las integraciones del lector principal
             # (imágenes I_*, nombres/hash, recursos heredados, Forms).
@@ -446,7 +475,7 @@ class Parser:
             'I_C3', 'I_C4', 'I_C5', 'I_C6', 'I_C7', 'I_C8', 'I_C9', 'I_CNT',
             'I_CS', 'I_CURSOR', 'I_DPOS', 'I_DPOS2', 'I_END', 'I_EQ', 'I_ERR', 'I_F1',
             'I_F2', 'I_F3', 'I_F4', 'I_F5', 'I_FILT', 'I_FOUND', 'I_FOUND2', 'I_FVALID',
-            'I_H', 'I_H2', 'I_HI', 'I_HIVAL', 'I_INV0', 'I_INV1', 'I_INV2', 'I_INV3',
+            'I_H', 'I_H2', 'I_HI', 'I_HIVAL', 'I_INV0', 'I_INV1', 'I_INV2', 'I_INV3', 'I_DEN', *('I_D%s%d' % (x, i) for i in range(4) for x in 'AB'),
             'I_ISBOX', 'I_LEN', 'I_LFOUND', 'I_LOOP', 'I_LPOS', 'I_MASK', 'I_NAMING', 'I_NC',
             'I_NC2', 'I_NCOMP', 'I_NIB', 'I_NLEN', 'I_NP', 'I_NSH', 'I_OFF', 'I_OFFCUR',
             'I_OK', 'I_OUTLEN', 'I_PALOFF', 'I_PALPOS', 'I_PALTYPE', 'I_PALW', 'I_PDPOS', 'I_POS',
@@ -466,6 +495,13 @@ class Parser:
             'RES_REF', 'X_ACC', 'X_CNT', 'X_DELIM', 'X_DICT', 'X_FLAG', 'X_HAD', 'X_HASH',
             'X_LEN', 'X_MAX', 'X_OK', 'X_POS', 'X_SCAN', 'X_TMP',
         ]
+        # imágenes pendientes (imagen_do.py)
+        nombres += ['I_PASO', 'I_QUE', 'I_TIPO', 'I_IOBJ', 'I_MOBJ', 'I_FP',
+                    'I_LENG', 'I_NPOS', 'C_AUXOS',
+                    'I_VIA', 'I_KI', 'I_IDX', 'I_ICC', 'I_PREF', 'I_PVIA',
+                    'I_SEP', 'I_BASE', 'I_NET', 'I_COD', 'I_OBJ', 'I_CTPOS',
+                    'I_NIV', 'I_GLB', 'I_JOFF',
+                    'I_JN', 'I_JCS', 'I_SMD', 'I_ALFA']
         nombres += ['PG_POS', 'PG_FOUND', 'PG_F1', 'PG_F2', 'PG_F3',
                     'PG_TMP', 'PG_CH', 'PG_OK', 'PG_S', 'PG_I', 'PG_K', 'PG_CS',
                     'PG_GPOS', 'PG_GFOUND',
@@ -475,7 +511,7 @@ class Parser:
         nombres += [
             'SATNUM', 'C64S', 'C8192', 'C1024', 'FORM_CAP', 'CONT_CAP',
             'CS_PAGE', 'CS_MODE', 'CS_DONE', 'CS_POS', 'CS_IREM',
-            'CS_WBASE', 'CS_WLEN', 'CS_WPOS', 'CS_WREM', 'CS_REQ',
+            'CS_WPOS', 'CS_WREM', 'CS_REQ',
             'CS_ROFF', 'CS_GLEN', 'CS_GPOS', 'CS_CHUNK_N', 'CS_FL_INIT',
             'CS_FL_PAUSA', 'CS_IMAX', 'CS_OMAX', 'CS_OTOT',
             'CS_BYTE', 'CS_CAP',
@@ -491,6 +527,7 @@ class Parser:
             'RG_F1', 'RG_F2', 'RG_F3', 'RG_F4', 'RG_F5', 'RG_F6', 'RG_F7',
             'RG_F8', 'RG_L0', 'RG_L1', 'RG_L2', 'RG_L3',
             'RG2_BASE', 'RG2_LEN', 'RG2_VALID', 'RG2_END', 'RG_LAST',
+            'RG_TENGO',
             'RG_ELEG', 'RG_SLOT', 'C_VENT',
             'RG_AL_BASE', 'RG_AL_TAM', 'RG_AL_EB',
             'INF_OFF',
@@ -561,13 +598,15 @@ class Parser:
         nuevos = [
             'GC0', 'GC1', 'GC2', 'GC3', 'GC_POS', 'GC_FOUND', 'GC_OK',
             'GC_T0', 'GC_T1', 'GC_T2', 'GC_T3', 'GC_T4', 'GC_T5', 'GC_T6', 'GC_T7', 'GC_NEG', 'GC_SIGN',
-            'GEO_OFF', 'GEO_DEPTH', 'GEO_LOOP', 'GEO_FOUND', 'GEO_PARENT',
+            'CG_MARCA', 'CG_FALTA', 'CG_VUELTA',
+            'CA_MARCA', 'CA_FALTA', 'CA_VUELTA',
+            'GEO_OFF', 'GEO_LOOP', 'GEO_FOUND', 'GEO_PARENT',
             'GEO_KEY', 'GEO_POS', 'GEO_OK', 'GEO_OK2',
             'GEO_T0', 'GEO_T1', 'GEO_T2', 'GEO_T3', 'GEO_T4', 'GEO_T5',
             'GEO_T6', 'GEO_T7', 'MB_S0', 'MB_S1', 'MB_S2', 'MB_S3',
             'GC_S0', 'GC_S1', 'GC_S2', 'GC_S3',
             'MROT_RAW', 'MROT', 'MUU', 'CIFRADO', 'ENC_KEY',
-            'FB_ON', 'FB_POS', 'FB_OFF', 'FB_OK', 'FB_LAST', 'FB_SCAN',
+            'FB_POS', 'FB_OFF', 'FB_OK', 'FB_LAST', 'FB_SCAN',
             'FB_DIG', 'FB_PREV', 'FB_T0', 'FB_T1', 'FB_T2', 'FB_T3',
             'FB_NUM', 'FB_C', 'FB_ACC', 'FB_PLACE', 'FB_FLAG', 'FB_END',
             'FT_HAS', 'FT_SIN', 'FT_ERR', 'FT_ARR', 'FT_POS', 'FT_END',
@@ -623,6 +662,24 @@ class Parser:
             'CS_F6', 'CS_F7', 'CS_F8', 'CS_F9', 'CS_F10', 'CS_F11',
             'CS_F12', 'CS_F13', 'CS_F14', 'CS_F15', 'CS_F16', 'CS_F17',
         ]
+        # Tamano real del PDF y objetos comprimidos (ver resolver_objstm);
+        # cajas de pagina en diezmilesimas (ver leer_geometria).
+        nombres += [
+            'RECON', 'XMAL', 'RV_N', 'RV_X', 'RV_F', 'C_OTMAX', 'C_NUEVO', 'C_XCNT', 'C_XRMAX', 'C_OSMAX', 'C_RSMAX',
+            'BO_N', 'BO_GO', 'BO_V', 'BO_T', 'BO_P', 'BO_X', 'BO_F', 'BO_G',
+            'LK_I', 'DEC_PRED', 'DEC_COL', 'DEC_NUM', 'DEC_CNT',
+            'PN_F', 'PN_J', 'PN_X', 'PN_A', 'PN_B', 'PN_C', 'PN_T', 'PN_P',
+            'PN_Q', 'PN_R', 'PN_J2', 'PN_O', 'PN_G', 'PN_H',
+            'RC_P', 'RC_C', 'RC_ANT', 'RC_F', 'RC_G', 'RC_Q', 'RC_FASE',
+            'RC_GO', 'RC_GO2', 'RC_N', 'RC_CAT', 'RC_ROOT', 'RC_NST', 'RC_OK',
+            'RC_K', 'RC_T', 'GEO_BX', 'GEO_I', 'GEO_E', 'GEO_P1', 'GEO_F1',
+            'LG_P', 'LG_D', 'LG_F', 'LG_G', 'LG_C',
+            'LENR', 'AUX_B0', 'AUX_REL', 'OSA_P', 'OSA_W', 'OSA_A', 'OSA_F',
+            'OSA_G', 'C_SESGO', 'PWM', 'PHM', 'DC_FAS', 'DC_F', 'DC_HAY',
+        ]
+        # descifrado del documento (_quitar_cifrado); RG_MODO, si se lee por
+        # rangos: la orden del host, salvo que ya esté el PDF entero en la cinta
+        nombres += ['CI_A', 'CI_B', 'RG_MODO', 'DESCIF']
         for nombre in nombres:
             self.nueva(nombre)
 
@@ -814,67 +871,95 @@ class Parser:
         b.clear(t1)
         b.clear(anchor)
 
-    def _pedir_rango(self, idx_nombre, dst_off=0,
-                     base_cell='RG_BASE', len_cell='RG_LEN',
-                     valid_cell='RG_VALID', end_cell='RG_END'):
+    def _pedir_rango(self, idx_nombre, ranura=None, largo=None):
         """Pide al host la ventana que empieza en `idx_nombre` (BFRANG).
 
         El host contesta 10 dígitos ASCII con la longitud servida (0 = EOF o
         fuera del fichero) seguidos de los bytes; cada byte llega por stdin
-        sumado 1 (--mas-uno) y se guarda en `PDF_BASE + dst_off` igual que el
-        PDF completo en la arena de paso 2.  Deja base y longitud en
-        `base_cell`/`len_cell`, marca `valid_cell = 1`, fija `end_cell` =
-        base + longitud y actualiza RG_LAST (1/2) para la caché de dos
-        ventanas.
+        sumado 1 (--mas-uno) y se guarda en `PDF_BASE` igual que el PDF
+        completo en la arena de paso 2.  Hay dos ventanas, RG_* y RG2_* (esta
+        en PDF_BASE + PDF_VENTANA); `ranura` es la celda que vale 1 si toca
+        la segunda (None: siempre la primera).  `largo`, celda con cuántos
+        pedir; sin ella, una ventana.  Deja base, longitud, fin y
+        VALID de esa ventana, RG_LAST (1/2) y RG_SLOT.  Si la primera ya es
+        la que se pide, no se vuelve a traer.
         """
         b = self.b
         c = self.c
-        b.clear(c[base_cell])
-        b.copy(c[idx_nombre], c[base_cell], c['RG_L0'])
-        b.set(c['RG_REQ_LEN'], PDF_VENTANA)
+        if ranura is None and largo is None:
+            self.igual_celdas(idx_nombre, 'RG_BASE', 'RG_TENGO')
+            self.y('RG_TENGO', 'RG_VALID', 'RG_TENGO')
+
+            def esta():
+                b.set(c['RG_LAST'], 1)
+                b.set(c['RG_SLOT'], 0)
+            self.si('RG_TENGO', esta)
+            self.si_cero('RG_TENGO',
+                         lambda: self._traer_rango(idx_nombre, None, None))
+        else:
+            self._traer_rango(idx_nombre, ranura, largo)
+
+    def _traer_rango(self, idx_nombre, ranura, largo):
+        b = self.b
+        c = self.c
+        # La longitud se lee en RG_ACC y se reparte al final: la petición se emite
+        # una sola vez por lectura.
         b.out_str('BFRANG ')
-        self._out_uint(base_cell)
+        self._out_uint(idx_nombre)
         b.out_const(32)
-        b.out_str(str(PDF_VENTANA))
+        if largo is None:
+            b.out_str(str(PDF_VENTANA))
+        else:
+            self._out_uint(largo)
         b.out_const(10)
-        b.clear(c[len_cell])
-        b.clear(c['RG_I'])
-        b.clear(c['RG_REQ_LEN'])
+        b.clear(c['RG_ACC'])
         b.set(c['RG_REQ_LEN'], 10)
+
         def digito_longitud():
             b.read_into(c['RG_C'])
-            b.sub(c['RG_C'], 1)
-            b.sub(c['RG_C'], 48)
-            b.clear(c['RG_ACC'])
+            b.sub(c['RG_C'], 49)
             b.clear(c['RG_REM'])
-            b.copy(c[len_cell], c['RG_REM'], c['RG_L0'])
+            b.move(c['RG_ACC'], c['RG_REM'])
+
             def x10():
                 b.add(c['RG_ACC'], 10)
                 b.sub(c['RG_REM'], 1)
             b.while_(c['RG_REM'], x10)
-            b.clear(c[len_cell])
-            b.copy(c['RG_ACC'], c[len_cell], c['RG_L0'])
-            b.copy(c['RG_C'], c[len_cell], c['RG_L0'])
+            b.move(c['RG_C'], c['RG_ACC'])
             b.sub(c['RG_REQ_LEN'], 1)
         b.while_(c['RG_REQ_LEN'], digito_longitud)
         b.clear(c['RG_I'])
+        if ranura is not None:
+            self.si(ranura, lambda: b.set(c['RG_I'], PDF_VENTANA))
         b.clear(c['RG_REM'])
-        b.copy(c[len_cell], c['RG_REM'], c['RG_L0'])
-        dst_base = PDF_BASE + dst_off
+        b.copy(c['RG_ACC'], c['RG_REM'], c['RG_L0'])
+
         def lectura():
             b.read_into(c['RG_C'])
-            self.dyn_escribir(dst_base, 'RG_I', 'RG_C')
+            self.dyn_escribir(PDF_BASE, 'RG_I', 'RG_C')
             b.add(c['RG_I'], 1)
             b.sub(c['RG_REM'], 1)
         b.while_(c['RG_REM'], lectura)
-        b.set(c[valid_cell], 1)
-        # end = base + len (para comprobar solapes sin copiar cada lectura)
-        b.clear(c[end_cell])
-        b.clear(c['RG_TMP'])
-        b.copy(c[base_cell], c[end_cell], c['RG_TMP'])
-        b.copy(c[len_cell], c[end_cell], c['RG_TMP'])
-        b.set(c['RG_LAST'], 1 if base_cell == 'RG_BASE' else 2)
-        b.set(c['RG_SLOT'], 0 if base_cell == 'RG_BASE' else 1)
+
+        def reparte(v, n):
+            b.clear(c[v + '_BASE'])
+            b.copy(c[idx_nombre], c[v + '_BASE'], c['RG_L0'])
+            b.clear(c[v + '_LEN'])
+            b.copy(c['RG_ACC'], c[v + '_LEN'], c['RG_L0'])
+            # end = base + len (para comprobar solapes sin copiar cada vez)
+            b.clear(c[v + '_END'])
+            b.copy(c[v + '_BASE'], c[v + '_END'], c['RG_L0'])
+            b.copy(c[v + '_LEN'], c[v + '_END'], c['RG_L0'])
+            b.set(c[v + '_VALID'], 1)
+            b.set(c['RG_LAST'], n)
+            b.set(c['RG_SLOT'], n - 1)
+
+        if ranura is None:
+            reparte('RG', 1)
+        else:
+            self.si(ranura, lambda: reparte('RG2', 2))
+            self.si_cero(ranura, lambda: reparte('RG', 1))
+        b.set(c['RG_NUEVA'], 1)
         if 'CS_WREM' in c:
             b.clear(c['CS_WREM'])
 
@@ -921,28 +1006,30 @@ class Parser:
             # sustituye la 2; si fue la 2 (o el estado inicial 0), la 1.
             self.igual('RG_LAST', 1, 'RG_ELEG')
 
-            def a_uno():
-                self._base_ventana(idx_nombre)
-                self._pedir_rango('RG_AL_BASE', 0, 'RG_BASE', 'RG_LEN',
-                                  'RG_VALID', 'RG_END')
+            self._base_ventana(idx_nombre)
+            self._pedir_rango('RG_AL_BASE', ranura='RG_ELEG')
+            b.clear(c['RG_REL'])
+            b.copy(c[idx_nombre], c['RG_REL'], c['RG_L0'])
+            self.restar('RG_REL', 'RG_AL_BASE')
+
+        def fuera():
+            # Mas alla del fichero solo estan las copias de los objetos
+            # comprimidos (resolver_objstm): se leen de la cinta.
+            self.menor(idx_nombre, 'LENR', 'RG_F3')
+
+            def en_aux():
                 b.clear(c['RG_REL'])
                 b.copy(c[idx_nombre], c['RG_REL'], c['RG_L0'])
-                self.restar('RG_REL', 'RG_BASE')
+                self.restar('RG_REL', 'LENR')
+                b.copy(c['AUX_B0'], c['RG_REL'], c['RG_L0'])
+                b.set(c['RG_SLOT'], 0)
 
-            def a_dos():
-                self._base_ventana(idx_nombre)
-                self._pedir_rango('RG_AL_BASE', PDF_VENTANA, 'RG2_BASE',
-                                  'RG2_LEN', 'RG2_VALID', 'RG2_END')
-                b.clear(c['RG_REL'])
-                b.copy(c[idx_nombre], c['RG_REL'], c['RG_L0'])
-                self.restar('RG_REL', 'RG2_BASE')
-
-            self.si('RG_ELEG', a_dos)
-            self.si_cero('RG_ELEG', a_uno)
+            self.si_cero('RG_F3', en_aux)
+            self.si('RG_F3', cargar)
 
         self.si('RG_F1', en_uno)
         self.si('RG_F2', en_dos)
-        self.si_cero('RG_F8', cargar)
+        self.si_cero('RG_F8', fuera)
 
     # ------------------------------------------------------------------
     # Caché persistente de páginas (v0.17)
@@ -981,7 +1068,8 @@ class Parser:
         campos = ((1, 'PAGEOFF'), (2, 'MB0'), (3, 'MB1'), (4, 'MB2'),
                   (5, 'MB3'), (6, 'RES_PAGE'), (7, 'RES_OK'),
                   (8, 'PG_S'), (9, 'PG_I'), (10, 'PG_K'), (11, 'PG_CS'),
-                  (12, 'MROT'), (13, 'MUU'))
+                  (12, 'MROT'), (13, 'MUU'), (14, 'MB_S0'), (15, 'MB_S1'),
+                  (16, 'MB_S2'), (17, 'MB_S3'), (18, 'PWM'), (19, 'PHM'))
         for slot in range(PAGE_CACHE_SLOTS):
             base = PAGE_CACHE_BASE + slot * PAGE_CACHE_STRIDE
             self._cache_leer(base, 'PC_VAL')
@@ -998,7 +1086,17 @@ class Parser:
             self.si('PC_FLAG', hit)
 
     def _pagina_cache_guardar(self):
-        """Guarda la página recién parseada en el slot PC_NEXT (round-robin)."""
+        """Guarda la página recién parseada en el slot PC_NEXT (round-robin).
+
+        Las páginas cuyo diccionario o /Resources viene de un ObjStm no se
+        guardan: su copia en AUX solo vale para la página en curso.
+        """
+        self.menor('PAGEOFF', 'LENR', 'PC_FLAG')
+        self.menor('RES_PAGE', 'LENR', 'PC_VAL')
+        self.y('PC_FLAG', 'PC_VAL', 'PC_FLAG')
+        self.si('PC_FLAG', self._pagina_cache_escribir)
+
+    def _pagina_cache_escribir(self):
         b = self.b
         c = self.c
         b.clear(c['PC_PAGE'])
@@ -1007,7 +1105,8 @@ class Parser:
         campos = ((1, 'PAGEOFF'), (2, 'MB0'), (3, 'MB1'), (4, 'MB2'),
                   (5, 'MB3'), (6, 'RES_PAGE'), (7, 'RES_OK'),
                   (8, 'PG_S'), (9, 'PG_I'), (10, 'PG_K'), (11, 'PG_CS'),
-                  (12, 'MROT'), (13, 'MUU'))
+                  (12, 'MROT'), (13, 'MUU'), (14, 'MB_S0'), (15, 'MB_S1'),
+                  (16, 'MB_S2'), (17, 'MB_S3'), (18, 'PWM'), (19, 'PHM'))
         for slot in range(PAGE_CACHE_SLOTS):
             self.igual('PC_NEXT', slot, 'PC_FLAG')
             def escribe(slot=slot):
@@ -1025,14 +1124,32 @@ class Parser:
         self._si_cero_addr(c['PC_FLAG'], siguiente)
 
     def _pagina_con_cache(self):
-        """En modo normal: cache hit evita árbol/xref; miss recorre y luego guarda."""
-        def con_rango():
-            self.si('CONSULTA', self.recorrer_paginas)
-            def normal():
-                self._pagina_cache_buscar()
-                self._si_cero_addr(self.c['PC_FOUND'], self.recorrer_paginas)
-            self.si_cero('CONSULTA', normal)
-        con_rango()
+        """Cache de páginas o árbol; si el árbol falla, rehace la xref una vez."""
+        b = self.b
+        c = self.c
+        self.poner('PC_FOUND', 0)
+        self.si_cero('CONSULTA', self._pagina_cache_buscar)
+
+        def busca():
+            b.set(c['BO_GO'], 1)
+
+            def vuelta():
+                self._quitar_cifrado()
+                self.si('RC_NST', self._apuntar_comprimidos)
+                # Una xref clásica mal formada se rehace antes de usarla.
+                self.poner('PAGEFOUND', 0)
+                self.si_cero('XMAL', self.recorrer_paginas)
+                self.poner('XMAL', 0)
+                b.clear(c['BO_GO'])
+                self.o('PAGEFOUND', 'NPAGES', 'F1')
+                self.o('F1', 'RECON', 'F2')
+
+                def rehace():
+                    self.recuperar_xref()
+                    self.poner('BO_GO', 1)
+                self.si_cero('F2', rehace)
+            b.while_(c['BO_GO'], vuelta)
+        self.si_cero('PC_FOUND', busca)
 
     # ------------------------------------------------------------------
     # Streaming de rangos (v0.17): ventanas sucesivas para streams >256 KiB
@@ -1081,9 +1198,15 @@ class Parser:
         b.clear(c['RS_BASE'])
         b.clear(c['RS_TMP'])
         b.copy(c[src_nombre], c['RS_BASE'], c['RS_TMP'])
-        # Primera ventana alineada al bloque cacheado; RS_POS queda en el
-        # desplazamiento del stream dentro de la ventana.
-        self._base_ventana(src_nombre)
+        # La ventana cargada, si lo contiene, o la alineada al bloque; RS_POS
+        # queda en el desplazamiento del stream dentro de la ventana.
+        self.menor(src_nombre, 'RG_BASE', 'RG_F3')
+        self.no('RG_F3', 'RG_F5')
+        self.menor(src_nombre, 'RG_END', 'RG_F4')
+        self.y('RG_F5', 'RG_F4', 'RG_F6')
+        self.y('RG_F6', 'RG_VALID', 'RG_TENGO')
+        self.si('RG_TENGO', lambda: self.copiar('RG_BASE', 'RG_AL_BASE'))
+        self.si_cero('RG_TENGO', lambda: self._base_ventana(src_nombre))
         b.clear(c['RS_SRC'])
         b.clear(c['RS_TMP'])
         b.copy(c['RG_AL_BASE'], c['RS_SRC'], c['RS_TMP'])
@@ -1226,7 +1349,7 @@ class Parser:
             self.copiar(dst_off_nombre, out_nombre)
             if max_salida is not None:
                 # Tope efectivo: min(FORM_CAP, max_salida); FORM_CAP lo fija
-                # el parser en FORM_CONTENT_MAX.
+                # quien abre el Form, según lo que quede libre.
                 if max_salida >= FORM_CONTENT_MAX:
                     self.copiar('FORM_CAP', 'RSO_REM')
                 else:
@@ -1320,8 +1443,8 @@ class Parser:
         """Siguiente byte de la fuente PDF actual (CS_POS/CS_IREM) en `out`.
 
         En modo clasico lee de la arena del PDF; en modo rangos mantiene una
-        ventana propia (CS_WBASE/CS_WLEN/CS_WPOS/CS_WREM) que se recarga con
-        BFRANG cuando se agota.  _pedir_rango invalida CS_WREM, de modo que
+        cursor propio (CS_WPOS/CS_WREM) sobre la ventana cargada que contiene
+        CS_POS, y pide otra cuando se agota.  Traer una ventana anula CS_WREM: así
         cualquier operacion del parser que recargue la ventana compartida
         (Forms, imagenes, anotaciones) obliga a recargar la nuestra.
         """
@@ -1341,11 +1464,20 @@ class Parser:
         def con_rango():
             def recarga():
                 self.copiar('CS_POS', 'CS_REQ')
-                self._pedir_rango('CS_REQ')
-                self.copiar('RG_BASE', 'CS_WBASE')
-                self.copiar('RG_LEN', 'CS_WLEN')
-                self.poner('CS_WPOS', 0)
-                self.copiar('RG_LEN', 'CS_WREM')
+                self.menor('CS_REQ', 'LENR', 'CS_F2')
+                self.si('CS_F2', situa)
+
+            def situa():
+                self._asegurar_ventana('CS_REQ')
+                self.copiar('RG_REL', 'CS_WPOS')
+
+                def segunda():
+                    self.sumar('C_VENT', 'CS_WPOS')
+                    self.copiar('RG2_END', 'CS_WREM')
+                self.si('RG_SLOT', segunda)
+                self.si_cero('RG_SLOT',
+                             lambda: self.copiar('RG_END', 'CS_WREM'))
+                self.restar('CS_WREM', 'CS_REQ')
 
             self.es_cero('CS_WREM', 'CS_F1')
             self.si('CS_F1', recarga)
@@ -1388,8 +1520,6 @@ class Parser:
         self.poner('CS_DONE', 0)
         self.poner('CS_POS', 0)
         self.poner('CS_IREM', 0)
-        self.poner('CS_WBASE', 0)
-        self.poner('CS_WLEN', 0)
         self.poner('CS_WPOS', 0)
         self.poner('CS_WREM', 0)
         self.poner('CS_GLEN', 0)
@@ -1405,11 +1535,16 @@ class Parser:
                    'CS_SFIN', 'CS_PB', 'CS_POK', 'CS_WB', 'CS_WOK',
                    'CS_RI', 'CS_RIOK', 'CS_PROD', 'CS_CNT'):
             self.poner(_n, 0)
-        self.scan_key('PAGEOFF', b'/Contents', b'endobj', 'CN_POS',
-                      'CN_FOUND')
+        self.scan_key_dict('PAGEOFF', b'/Contents', 'CN_POS', 'CN_FOUND')
 
         def hay():
             self.saltar_ws('CN_POS')
+            # Una referencia puede llevar al flujo o a un array de flujos.
+            self.copiar('CN_POS', 'CN_F3')
+            self.resolver_ref_en('CN_F3')
+            self.leer_pdf('CN_F3', 'CN_C')
+            self.igual('CN_C', 91, 'CN_F1')
+            self.si('CN_F1', lambda: self.copiar('CN_F3', 'CN_POS'))
             self.leer_pdf('CN_POS', 'CN_C')
             self.igual('CN_C', 91, 'CN_F1')
             self.copiar('CN_F1', 'CN_ARR')
@@ -1726,10 +1861,10 @@ class Parser:
 
                 self.si_cero('ST_LOK', sin_len)
                 self.poner('LIM1', 0)
-                self.menor('ST_DPOS', 'LEN', 'ST_DPOSOK')
+                self.menor('ST_DPOS', 'LENR', 'ST_DPOSOK')
 
                 def preparar():
-                    self.copiar('LEN', 'LIM1')
+                    self.copiar('LENR', 'LIM1')
                     self.restar('LIM1', 'ST_DPOS')
                     self.menor('LIM1', 'ST_LEN', 'F1')
 
@@ -1840,7 +1975,7 @@ class Parser:
         b = self.b
         c = self.c
         self.poner('CS_MODE', 0)
-        self.menor('CN_CNT', 'C64S', 'CS_F1')
+        self.menor('CN_CNT', 'C_OTMAX', 'CS_F1')
 
         def cap():
             self.poner('CN_HAVE', 0)
@@ -1883,7 +2018,12 @@ class Parser:
                     self.si('CN_OK', ok)
 
                     def mal():
-                        self.poner('CN_HAVE', 0)
+                        # null u otro elemento que no es referencia: seguir
+                        # byte a byte hasta la siguiente
+                        b.add(c['CN_POS'], 1)
+                        self.menor('CN_POS', 'LEN', 'CN_HAVE')
+                        self.igual('CN_C', 62, 'CN_F1')
+                        self.si('CN_F1', lambda: self.poner('CN_HAVE', 0))
 
                     self.si_cero('CN_OK', mal)
 
@@ -2005,14 +2145,13 @@ class Parser:
                     agota_flate(out, Cfl, bb)
 
                 self.si('CS_F2', sin_byte)
-                self.no('CS_T3', 'CS_F3')
 
                 def copia():
                     bb.clear(out)
                     bb.clear(c['T4'])
                     bb.copy(c['CS_T2'], out, c['T4'])
 
-                self.si('CS_F3', copia)
+                self.si('CS_T3', copia)
 
             # directo pisa CS_F1; no re-testearlo para la rama else.
             self.si('CS_F1', directo)
@@ -2373,30 +2512,22 @@ class Parser:
         b.while_(c['FT_K1'], bucle)
 
     def resolver_objeto_off(self, num_nombre, off_nombre, ok_nombre):
-        """Resuelve una referencia de objeto: xref primero, secuencial si falla.
-
-        La búsqueda secuencial recorre el PDF entero y cada ventana de rangos
-        se pide con BFRANG; usarla para cada /Length indirecto multiplica por
-        varias veces el coste de leer el fichero.  buscar_off consulta la xref
-        (clásica o streams) y, si la xref es inválida (FB_ON), ya hace el
-        fallback secuencial; solo se repite ese fallback si la xref estaba
-        activa pero la entrada no aparecía.
-        """
-        b = self.b
+        """Otro nombre de buscar_off (la tabla ya incluye lo reconstruido)."""
         self.buscar_off(num_nombre, off_nombre, ok_nombre)
-        def fallback():
-            self.si_cero('FB_ON', lambda: self.buscar_secuencial_objeto(
-                num_nombre, off_nombre, ok_nombre))
-        self.si_cero(ok_nombre, fallback)
 
     def resolver_valor_clave(self, off_nombre, clave, out_pos_nombre,
-                             found_nombre):
+                             found_nombre, parada=b'stream'):
         """Busca `clave` desde el offset `off` y resuelve refs `N G R`
-        (hasta 2 saltos) con una búsqueda secuencial compacta."""
+        (hasta 2 saltos) con una búsqueda secuencial compacta.  Se busca hasta
+        `parada`: en un objeto que no es un stream, b'endobj'; con None, solo
+        entre las claves del diccionario."""
         b = self.b
         c = self.c
-        self.scan_key(off_nombre, clave, b'stream', 'FT_XPOS',
-                      found_nombre)
+        if parada is None:
+            self.scan_key_dict(off_nombre, clave, 'FT_XPOS', found_nombre)
+        else:
+            self.scan_key(off_nombre, clave, parada, 'FT_XPOS',
+                          found_nombre)
         self.poner('FT_T3', 0)
         def hay():
             self.saltar_ws('FT_XPOS')
@@ -2437,16 +2568,53 @@ class Parser:
         self.si_cero('FT_T3', invalida)
 
     def leer_longitud_clave(self, off_nombre, out_len_nombre, ok_nombre):
-        """/Length directo o referencia indirecta -> entero (saturado)."""
+        """/Length directo o indirecto; si no acaba en `endstream`, lo busca."""
         b = self.b
         c = self.c
         self.poner(ok_nombre, 0)
+        self.poner(out_len_nombre, 0)
         self.resolver_valor_clave(off_nombre, b'/Length', 'FT_T5',
                                   'FT_Z8')
         def hay():
             self.saltar_ws('FT_T5')
             self.leer_entero('FT_T5', out_len_nombre, ok_nombre)
         self.si('FT_Z8', hay)
+        self.scan_key(off_nombre, b'stream', b'endobj', 'LG_D', 'LG_G')
+
+        def comprueba():
+            self.saltar_fin_linea('LG_D')
+            self.copiar('LG_D', 'LG_P')
+            self.sumar(out_len_nombre, 'LG_P')
+            self.menor('LG_P', 'LENR', 'LG_F')
+            self.poner('LG_G', 0)
+
+            def mira():
+                self.saltar_ws('LG_P')
+                self.consumir_palabra('LG_P', b'endstream', 'LG_G')
+            self.si('LG_F', mira)
+
+            def busca():
+                self.scan_key('LG_D', b'endstream', b'\0endobj\0', 'LG_P',
+                              'LG_F')
+
+                def encontrado():
+                    # Sin la palabra ni el fin de línea que la precede.
+                    b.sub(c['LG_P'], 10)
+                    for ch in (10, 13):
+                        self.leer_pdf('LG_P', 'LG_C')
+                        self.igual('LG_C', ch, 'LG_F')
+                        self.menor('LG_D', 'LG_P', 'LG_G')
+                        self.y('LG_F', 'LG_G', 'LG_F')
+                        self.si('LG_F', lambda: b.sub(c['LG_P'], 1))
+                    b.add(c['LG_P'], 1)
+                    self.menor('LG_P', 'LG_D', 'LG_F')
+                    self.si('LG_F', lambda: self.copiar('LG_D', 'LG_P'))
+                    self.copiar('LG_P', out_len_nombre)
+                    self.restar(out_len_nombre, 'LG_D')
+                    self.poner(ok_nombre, 1)
+                self.si('LG_F', encontrado)
+            self.si_cero('LG_G', busca)
+        self.si('LG_G', comprueba)
 
     def leer_nombre_filtro(self, pos_nombre, code_nombre, ok_nombre):
         """Lee un nombre de filtro en pos (con '/' inicial) y lo codifica."""
@@ -2473,6 +2641,21 @@ class Parser:
                 prueba(ord('F'), 1)
                 prueba(ord('L'), 5)
                 prueba(ord('R'), 4)
+                # DCT, JBIG2, JPX y CCITT(Fax): solo los atienden las imágenes
+                prueba(ord('D'), 8)
+                self.igual('FT_C', ord('J'), 'FT_F4')
+
+                def jbig2_o_jpx():
+                    self._byte_rel(pos_nombre, 2, 'FT_C')
+                    prueba(ord('B'), 9)
+                    prueba(ord('P'), 10)
+                self.si('FT_F4', jbig2_o_jpx)
+                self.igual('FT_C', ord('C'), 'FT_F4')
+
+                def fax():
+                    self._byte_rel(pos_nombre, 2, 'FT_C')
+                    prueba(ord('C'), 7)
+                self.si('FT_F4', fax)
                 def pone_codigo(codigo):
                     self.poner(code_nombre, codigo)
                     self.poner(ok_nombre, 1)
@@ -2619,10 +2802,18 @@ class Parser:
             def dentro():
                 self.leer_pdf('FT_XPOS', 'FT_C')
                 self.igual('FT_C', 47, 'FT_F2')
+                def normal():
+                    b.add(c['FT_XPOS'], 1)
+                # antes que barra(), que gasta FT_F2: si no, se comía la barra
+                # que sigue pegada a un número (/Predictor 15/Columns 50)
+                self.si_cero('FT_F2', normal)
                 def barra():
                     dest = 'FT_K1'
                     self.poner(dest, 0)
                     self._byte_rel('FT_XPOS', 1, 'FT_C')
+                    # `_byte_rel` usa FT_K1: sin esto una clave desconocida
+                    # (/K, /Rows...) no avanzaba nunca
+                    self.poner(dest, 0)
                     def elige(ch, celda):
                         self.igual('FT_C', ch, 'FT_F3')
                         def pon():
@@ -2634,53 +2825,58 @@ class Parser:
                         # cada rama fija FT_K3 como nombre de celda destino via
                         # una marca numérica
                     # B->BPC, P->Pred, E->Early, C->Columns/Colors
+                    def si_segunda(ch, cuerpo):
+                        # /BlackIs1 no es /BitsPerComponent ni /EndOfLine,
+                        # /EarlyChange
+                        self._byte_rel('FT_XPOS', 2, 'FT_C')
+                        self.poner('FT_K1', 0)
+                        self.igual('FT_C', ord(ch), 'FT_F5')
+                        self.si('FT_F5', cuerpo)
                     self.igual('FT_C', ord('B'), 'FT_F3')
                     def es_b():
-                        self.poner('FT_K1', 1)
                         self.poner('FT_K3', 1)
                         self._avanzar_nombre_valor('FT_XPOS')
                         self.saltar_ws('FT_XPOS')
                         self.leer_entero('FT_XPOS', 'FT_BPC', 'FT_F4')
-                    self.si('FT_F3', es_b)
+                        self.poner('FT_K1', 1)
+                    self.si('FT_F3', lambda: si_segunda('i', es_b))
                     self.igual('FT_C', ord('P'), 'FT_F3')
                     def es_p():
-                        self.poner('FT_K1', 1)
                         self._avanzar_nombre_valor('FT_XPOS')
                         self.saltar_ws('FT_XPOS')
                         self.leer_entero('FT_XPOS', 'FT_PRED', 'FT_F4')
+                        self.poner('FT_K1', 1)
                     self.si('FT_F3', es_p)
                     self.igual('FT_C', ord('E'), 'FT_F3')
                     def es_e():
-                        self.poner('FT_K1', 1)
                         self._avanzar_nombre_valor('FT_XPOS')
                         self.saltar_ws('FT_XPOS')
                         self.leer_entero('FT_XPOS', 'FT_EARLY', 'FT_F4')
-                    self.si('FT_F3', es_e)
+                        self.poner('FT_K1', 1)
+                    self.si('FT_F3', lambda: si_segunda('a', es_e))
                     self.igual('FT_C', ord('C'), 'FT_F3')
                     def es_c():
                         self._byte_rel('FT_XPOS', 4, 'FT_C')
                         self.igual('FT_C', ord('u'), 'FT_F4')
                         def cols():
-                            self.poner('FT_K1', 1)
                             self._avanzar_nombre_valor('FT_XPOS')
                             self.saltar_ws('FT_XPOS')
                             self.leer_entero('FT_XPOS', 'FT_COLUMNS', 'FT_F5')
+                            self.poner('FT_K1', 1)
                         self.si('FT_F4', cols)
                         def colors():
-                            self.poner('FT_K1', 1)
                             self._avanzar_nombre_valor('FT_XPOS')
                             self.saltar_ws('FT_XPOS')
                             self.leer_entero('FT_XPOS', 'FT_COLORS', 'FT_F5')
+                            self.poner('FT_K1', 1)
                         self.si_cero('FT_F4', colors)
                     self.si('FT_F3', es_c)
                     def no_match():
                         b.add(c['FT_XPOS'], 1)
+                    # `_avanzar_nombre_valor` deja FT_K1 a cero: se pone después
                     self.si_cero('FT_K1', no_match)
                     b.add(c['FT_K1'], 1)  # consume marca
                 self.si('FT_F2', barra)
-                def normal():
-                    b.add(c['FT_XPOS'], 1)
-                self.si_cero('FT_F2', normal)
                 b.set(c['FT_Z1'], 1)
             self.si('FT_F1', dentro)
             def fuera():
@@ -3426,6 +3622,67 @@ class Parser:
         self.no(ok_nombre, 'F1')
         self.copiar('F1', ok_nombre)
 
+    def leer_decimal4(self, pos_nombre, out_nombre, ok_nombre):
+        """Número sin signo en diezmilésimas: `12.5`, `.5` o `12.`.
+
+        Se queda con cuatro decimales y salta los demás; ok=1 si hubo algún
+        dígito.
+        """
+        b = self.b
+        c = self.c
+        for nombre in (out_nombre, 'N_DIG', 'DC_FAS', 'DC_F', 'DC_HAY'):
+            self.poner(nombre, 0)
+        b.set(c['N_FLAG'], 1)
+
+        def paso():
+            b.clear(c['N_FLAG'])
+            self.menor(pos_nombre, 'LEN', 'N_POSOK')
+
+            def dentro():
+                self.leer_pdf(pos_nombre, 'N_C')
+                self.igual('N_C', 46, 'F5')
+                self.es_cero('DC_FAS', 'F6')
+                self.y('F5', 'F6', 'F7')
+
+                def avanza():
+                    b.add(c[pos_nombre], 1)
+                    b.set(c['N_FLAG'], 1)
+
+                def punto():
+                    self.poner('DC_FAS', 1)
+                    avanza()
+
+                def digito():
+                    self.poner('DC_HAY', 1)
+                    self.copiar('N_C', 'N_D')
+                    b.sub(c['N_D'], 48)
+                    for fase, cuenta, tope in ((0, 'N_DIG', 'C10'),
+                                               (1, 'DC_F', 'C4')):
+                        self.igual('DC_FAS', fase, 'F5')
+                        self.menor(cuenta, tope, 'F6')
+                        self.y('F5', 'F6', 'F7')
+
+                        def acumula(cuenta=cuenta):
+                            self.mul10_sumar(out_nombre, 'N_D')
+                            b.add(c[cuenta], 1)
+                        self.si('F7', acumula)
+                    avanza()
+
+                self.es_digito('N_C', 'F4')
+                self.si('F7', punto)
+                self.si('F4', digito)
+            self.si('N_POSOK', dentro)
+        b.while_(c['N_FLAG'], paso)
+        self.poner('N_D', 0)
+        for _ in range(4):
+            self.menor('DC_F', 'C4', 'F1')
+
+            def cero():
+                self.mul10_sumar(out_nombre, 'N_D')
+                b.add(c['DC_F'], 1)
+            self.si('F1', cero)
+        self.copiar('DC_HAY', ok_nombre)
+
     def parsear_ref(self, pos_nombre, num_nombre, ok_nombre):
         b = self.b
         c = self.c
@@ -3539,6 +3796,93 @@ class Parser:
         self.copiar('S_FOUND', found_nombre)
         self.copiar('S_OUT', out_nombre)
 
+    def scan_key_dict(self, start_nombre, clave, out_nombre, found_nombre):
+        """Como `scan_key`, pero solo entre las claves del propio diccionario.
+
+        `start_nombre` apunta al `<<` (o a lo que lo precede).  Se saltan los
+        diccionarios anidados y las cadenas, y se para en el `>>` que cierra:
+        un /Domain de una /Function escrita dentro no es el del sombreado.
+        """
+        b = self.b
+        c = self.c
+        # S_STOP: profundidad; S_OLD: carácter anterior; S_OLD2: paréntesis
+        for nombre in ('S_STATE', 'S_STOP', 'S_OUT', 'S_OLD', 'S_OLD2',
+                       'S_C', 'S_POS'):
+            b.clear(c[nombre])
+        b.clear(c[found_nombre])
+        self.copiar(start_nombre, 'S_POS')
+        b.set(c['S_CONT'], 1)
+
+        def fin():
+            b.clear(c['S_CONT'])
+
+        def letra():
+            # ¿acaba aquí la clave?  Solo si sigue un delimitador
+            def completa():
+                self.menor('S_C', 'C33', 'SK_F2')
+                for delim in b'/[]<>()%':
+                    self.igual('S_C', delim, 'SK_F4')
+                    self.si('SK_F4', lambda: self.poner('SK_F2', 1))
+                def acepta():
+                    b.set(c[found_nombre], 1)
+                    self.copiar('S_POS', 'S_OUT')
+                    fin()
+                self.si('SK_F2', acepta)
+                b.clear(c['S_STATE'])
+            self.igual('S_STATE', len(clave), 'S_F1')
+            self.si('S_F1', completa)
+            # avanza si es el siguiente carácter; si no, 1 si es la barra
+            b.clear(c['SK_F3'])
+            for i, ch in enumerate(clave):
+                self.igual('S_STATE', i, 'S_F1')
+                self.si('S_F1', lambda ch=ch: self.igual('S_C', ch, 'SK_F3'))
+            b.add(c['S_STATE'], 1)
+            def corta():
+                self.igual('S_C', clave[0], 'S_STATE')
+            self.si_cero('SK_F3', corta)
+
+        def pareja(ch, cuerpo):
+            """cuerpo() si S_OLD y S_C son los dos `ch`"""
+            self.igual('S_C', ch, 'S_F2')
+            self.igual('S_OLD', ch, 'S_F3')
+            self.y('S_F2', 'S_F3', 'S_F4')
+            self.si('S_F4', lambda: (cuerpo(), b.clear(c['S_C'])))
+
+        def abre():
+            b.add(c['S_STOP'], 1)
+
+        def cierra():
+            self.menor('S_STOP', 'C2', 'S_F1')
+            self.si('S_F1', fin)
+            self.si_cero('S_F1', lambda: b.sub(c['S_STOP'], 1))
+
+        def cuerpo():
+            self.menor('S_POS', 'LEN', 'S_POSOK')
+            def dentro():
+                self.leer_pdf('S_POS', 'S_C')
+                self.igual('S_OLD', 92, 'S_F1')
+                # lo que sigue a una barra invertida no cuenta
+                self.si('S_F1', lambda: b.clear(c['S_C']))
+                self.igual('S_C', 40, 'S_F2')
+                self.si('S_F2', lambda: b.add(c['S_OLD2'], 1))
+                def fuera():
+                    self.igual('S_STOP', 1, 'S_F1')
+                    self.si('S_F1', letra)
+                    pareja(60, abre)
+                    pareja(62, cierra)
+                self.si_cero('S_OLD2', fuera)
+                self.igual('S_C', 41, 'S_F2')
+                def cierra_cadena():
+                    self.es_cero('S_OLD2', 'S_F3')
+                    self.si_cero('S_F3', lambda: b.sub(c['S_OLD2'], 1))
+                self.si('S_F2', cierra_cadena)
+                self.copiar('S_C', 'S_OLD')
+                b.add(c['S_POS'], 1)
+            self.si('S_POSOK', dentro)
+            self.si_cero('S_POSOK', fin)
+        b.while_(c['S_CONT'], cuerpo)
+        self.copiar('S_OUT', out_nombre)
+
     def consumir_palabra(self, pos_nombre, palabra, ok_nombre):
         b = self.b
         c = self.c
@@ -3561,27 +3905,11 @@ class Parser:
         # ROOT/ROOTS/VALIDO, NXS/NCLS), las cachés de xref stream/ObjStm y la
         # ventana de rangos sobreviven entre páginas. En la primera página la
         # cinta arranca a cero y los fija el propio parser.
-        persistentes = {'ROOT', 'ROOTS', 'VALIDO', 'NXS', 'NCLS',
-                        'DEC_VALID', 'DEC_OFF', 'OS_CACHED', 'OS_CNUM',
-                        'PC_NEXT', 'LEN',
-                        # Parametros de la xref stream decodificada en
-                        # XRBUF_BASE: _fila_xref los necesita en paginas
-                        # siguientes si DEC_VALID sigue a 1.
-                        'DEC_W0', 'DEC_W1', 'DEC_W2', 'DEC_ROWSZ',
-                        'DEC_NI', 'DEC_IS0', 'DEC_IS1', 'DEC_IS2',
-                        'DEC_IS3', 'DEC_IC0', 'DEC_IC1', 'DEC_IC2',
-                        'DEC_IC3', 'DEC_LENOUT',
+        persistentes = {'ROOT', 'ROOTS', 'VALIDO', 'NXS', 'NCLS', 'RECON',
+                        'CIFRADO', 'DESCIF', 'PC_NEXT', 'LEN', 'LENR',
                         # Cabecera de la cache del ObjStm decodificado en
-                        # OSBUF_BASE (OS_CACHED/OS_CNUM ya se conservan).
+                        # OSBUF_BASE (OS_CACHED/OS_CNUM se limpian abajo).
                         'OS_CN', 'OS_CFIRST', 'OS_CLEN'}
-        # OJO: self.sec_* / xst_off son direcciones (int), no nombres; el
-        # bucle de limpieza consulta nombres de self.c. Anadir los nombres.
-        for _i in range(len(self.sec_epos)):
-            persistentes.add('SEC_EPOS%d' % _i)
-            persistentes.add('SEC_START%d' % _i)
-            persistentes.add('SEC_CNT%d' % _i)
-        for _i in range(len(self.xst_off)):
-            persistentes.add('XST_OFF%d' % _i)
         persistentes.update(n for n in self.c if n.startswith('RG_'))
         for nombre in self.c:
             if nombre in persistentes:
@@ -3606,7 +3934,7 @@ class Parser:
         self.poner('C64S', tarjetas.LIMITE_STREAMS_CONTENIDO)
         self.poner('C8192', tarjetas.LIMITE_XREF_ENTRADAS)
         self.poner('C1024', tarjetas.LIMITE_ARBOL_KIDS)
-        self.poner('FORM_CAP', FORM_CONTENT_MAX)
+        self.poner('FORM_CAP', FORM_AP_MAX)
         self.poner('CONT_CAP', CONTENT_MAX)
         self.poner('CS_CAP', CONT_STREAM_MAX)
         self.poner('CS_PAGE', 0)
@@ -3614,8 +3942,6 @@ class Parser:
         self.poner('CS_DONE', 0)
         self.poner('CS_POS', 0)
         self.poner('CS_IREM', 0)
-        self.poner('CS_WBASE', 0)
-        self.poner('CS_WLEN', 0)
         self.poner('CS_WPOS', 0)
         self.poner('CS_WREM', 0)
         self.poner('CS_REQ', 0)
@@ -3655,12 +3981,18 @@ class Parser:
         self.poner('C20', 20)
         self.poner('C256', 256)
         self.poner('C4096', OBJ_HDR_MAX)
-        self.poner('C131072', min(XRBUF_MAX, OSBUF_MAX))
+        self.poner('C_XRMAX', XRBUF_MAX)
+        self.poner('C_OSMAX', OSBUF_MAX)
+        self.poner('C_RSMAX', RSTM_MAX)
+        self.poner('C_OTMAX', OT_MAX)
+        self.poner('C_NUEVO', OT_NUEVO)
+        self.poner('C_XCNT', 8_000_000)     # entradas por sección
         self.poner('C102400', CONTENT_MAX)
         self.poner('C_VENT', PDF_VENTANA)
-        self.poner('C_AUXMAX', PDF_MAX + AUX_MAX)
+        self.poner('C_AUXMAX', AUX_MAX)
+        self.poner('C_AUXOS', AUX_MAX - _enlinea.DIC)
         self.poner('CXMAX1', 1000000)
-        self.poner('AUX_CUR', PDF_MAX)
+        self.poner('C_SESGO', SESGO_CAJA)
         self.poner('OK', 0)
         self.poner('BLANCA', 0)
         self.poner('CLEN', 0)
@@ -3670,11 +4002,7 @@ class Parser:
         self.poner('CONSULTA', 0)
         self.poner('OS_CACHED', 0)
         self.poner('OS_CNUM', 0)
-        self.poner('DEC_VALID', 0)
-        self.poner('MB0', 0)
-        self.poner('MB1', 0)
-        self.poner('MB2', 612)
-        self.poner('MB3', 792)
+        self._caja_por_defecto()
 
     def medir_pdf(self):
         b = self.b
@@ -3762,6 +4090,28 @@ class Parser:
             self._escanear_startxref()
         self.si('F1', completo)
 
+    def ciclo_empieza(self, pre):
+        for nombre, v in (('_MARCA', 0), ('_FALTA', 1), ('_VUELTA', 1)):
+            self.poner(pre + nombre, v)
+
+    def ciclo_paso(self, pre, nombre, salida):
+        """salida = 1 si la cadena vuelve a un valor ya visto (Brent).
+
+        Se guarda el valor de los pasos 1, 3, 7, 15...: una cadena sin ciclo
+        nunca da 1 y una con ciclo acaba dándolo, sea cual sea su largo.
+        """
+        marca, falta, vuelta = (pre + x for x in
+                                ('_MARCA', '_FALTA', '_VUELTA'))
+        self.igual_celdas(nombre, marca, salida)
+        self.b.sub(self.c[falta], 1)
+
+        def guarda():
+            self.copiar(nombre, marca)
+            self.sumar(vuelta, falta)
+            self.sumar(vuelta, falta)
+            self.copiar(falta, vuelta)
+        self.si_cero(falta, guarda)
+
     def igual_celdas(self, a, bb, salida):
         """salida = 1 si a == bb, si no 0."""
         b = self.b
@@ -3795,37 +4145,16 @@ class Parser:
         b.clear(dst)
         b.copy(src, dst, self.c['T4'])
 
-    def guardar_xst(self, off_addr):
-        """Añade un descriptor de xref stream si cabe."""
-        b = self.b
-        c = self.c
-        self.copiar('NXS', 'LK_D')
-        for i in range(4):
-            self.igual('LK_D', i, 'F1')
-            def rama(i=i):
-                self.copia_abs(off_addr, self.xst_off[i])
-            self.si('F1', rama)
-        self.menor('NXS', 'C4', 'F1')
-        def inc():
-            b.add(c['NXS'], 1)
-        self.si('F1', inc)
-
     def guardar_sec(self):
         """Guarda un descriptor de subsección xref clásica."""
-        b = self.b
-        c = self.c
-        self.copiar('NCLS', 'LK_D')
-        for i in range(8):
-            self.igual('LK_D', i, 'F1')
-            def rama(i=i):
-                self.copia_abs(c['POS'], self.sec_epos[i])
-                self.copia_abs(c['X_START'], self.sec_start[i])
-                self.copia_abs(c['X_COUNT'], self.sec_cnt[i])
-            self.si('F1', rama)
-        self.menor('NCLS', 'C8', 'F1')
-        def inc():
-            b.add(c['NCLS'], 1)
-        self.si('F1', inc)
+        self.menor('NCLS', 'C4096', 'F1')
+
+        def cabe():
+            for base, nombre in ((SEC_EPOS, 'POS'), (SEC_START, 'X_START'),
+                                 (SEC_CNT, 'X_COUNT')):
+                self.dyn_escribir(base, 'NCLS', nombre)
+            self.b.add(self.c['NCLS'], 1)
+        self.si('F1', cabe)
 
     def parsear_una_seccion(self):
         """Parsea una sección xref clásica o un objeto xref stream."""
@@ -3858,15 +4187,15 @@ class Parser:
                 self.no('X_F1', 'X_F2')
 
                 def seccion():
-                    # Tope de secciones (32) y entradas (8192): una xref
-                    # clásica con /Count enorme o malformada no cuelga.
-                    self.menor('X_SECS', 'C32', 'X_LIM')
+                    # Tope de secciones y entradas: una xref clásica con
+                    # /Count enorme o malformada no cuelga.
+                    self.menor('X_SECS', 'C4096', 'X_LIM')
 
                     def sec_ok():
                         b.add(c['X_SECS'], 1)
                         self.leer_entero('POS', 'X_START', 'X_OK1')
                         self.leer_entero('POS', 'X_COUNT', 'X_OK2')
-                        self.menor('X_COUNT', 'C8192', 'F1')
+                        self.menor('X_COUNT', 'C_XCNT', 'F1')
                         b.clear(c['X_F1'])
                         self.y('X_OK1', 'X_OK2', 'X_F1')
                         self.y('X_F1', 'F1', 'X_F1')
@@ -3875,22 +4204,33 @@ class Parser:
 
                         def guarda_desc():
                             self.saltar_ws('POS')
+                            # La entrada `65535 f` es la del objeto 0: una
+                            # tabla que la numera como 1 va corrida uno.
+                            self.igual('X_START', 1, 'F2')
+                            for d, v in ((11, 54), (15, 53), (17, 102)):
+                                self.copiar('POS', 'X_J')
+                                b.add(c['X_J'], d)
+                                self.leer_pdf('X_J', 'X_C')
+                                self.igual('X_C', v, 'F1')
+                                self.y('F1', 'F2', 'F2')
+                            self.si('F2', lambda: b.clear(c['X_START']))
                             self.guardar_sec()
-                            self.copiar('X_COUNT', 'X_J')
-                            def salta():
-                                self.menor('POS', 'LEN', 'F1')
-                                self.menor('X_J', 'C8192', 'F2')
-                                self.y('F1', 'F2', 'F1')
-                                def paso_s():
-                                    b.add(c['POS'], 20)
-                                    b.sub(c['X_J'], 1)
-                                self.si('F1', paso_s)
-                                b.clear(c['X_F1'])
-                                self.menor('X_J', 'C8192', 'X_F1')
-                                self.si_cero('X_F1', lambda: b.clear(c['X_J']))
-                            b.while_(c['X_J'], salta)
+                            for _ in range(20):
+                                self.sumar('X_COUNT', 'POS')
+                            # Si la última entrada no acaba en n o f, la
+                            # tabla no mide lo que dice.
+                            self.copiar('POS', 'X_J')
+                            b.sub(c['X_J'], 3)
+                            self.leer_pdf('X_J', 'X_C')
+                            self.igual('X_C', 110, 'F1')
+                            self.igual('X_C', 102, 'F2')
+                            self.o('F1', 'F2', 'F1')
+                            self.es_cero('X_COUNT', 'F2')
+                            self.o('F1', 'F2', 'F1')
+                            self.si_cero('F1', lambda: b.set(c['XMAL'], 1))
                             b.set(c['X_CONT'], 1)
                         self.si('X_F1', guarda_desc)
+                        self.si_cero('X_F1', lambda: b.set(c['XMAL'], 1))
                     self.si('X_LIM', sec_ok)
 
                 self.si('X_F2', seccion)
@@ -3904,7 +4244,7 @@ class Parser:
         self.no('X_F1', 'X_F2')
 
         def xref_stream():
-            self.guardar_xst(c['XOFF'])
+            self.cargar_xref_stream('XOFF')
             self.copiar('XOFF', 'POS')
             self.parsear_trailer()
 
@@ -3913,74 +4253,18 @@ class Parser:
         self.no('F1', 'F2')
 
         def pendiente():
-            self.guardar_xst(c['XREFSTM'])
+            self.cargar_xref_stream('XREFSTM')
         self.si('F2', pendiente)
 
     def parsear_trailer(self):
         b = self.b
         c = self.c
-        for nombre in ('TR_RS', 'TR_PS', 'TR_XSS', 'TR_GT', 'TR_ROOTPOS',
-                       'TR_PREVPOS', 'TR_XSPOS', 'ENC_ST', 'ENC_POS',
-                       'ENC_OLD'):
-            b.clear(c[nombre])
-        self.copiar('POS', 'TR_POS')
-        b.set(c['TR_CONT'], 1)
-        claves = ((b'/Root', 'TR_RS', 'TR_ROOTPOS', 'TR_OLD1'),
-                  (b'/Prev', 'TR_PS', 'TR_PREVPOS', 'TR_OLD2'),
-                  (b'/XRefStm', 'TR_XSS', 'TR_XSPOS', 'TR_OLD3'),
-                  (b'/Encrypt', 'ENC_ST', 'ENC_POS', 'ENC_OLD'))
-        def cuerpo():
-            self.menor('TR_POS', 'LEN', 'TR_POSOK')
-            def dentro():
-                self.leer_pdf('TR_POS', 'TR_C')
-                b.add(c['TR_POS'], 1)
-                _cuerpo_claves()
-            self.si('TR_POSOK', dentro)
-            self.si_cero('TR_POSOK', lambda: b.clear(c['TR_CONT']))
-
-        def _cuerpo_claves():
-            b = self.b
-            c = self.c
-            for clave, est, pos, old in claves:
-                self.copiar(est, old)
-                for s in range(len(clave)):
-                    self.igual(old, s, 'TR_F1')
-                    def rama(s=s, clave=clave, est=est):
-                        self.igual('TR_C', clave[s], 'TR_F2')
-                        self.no('TR_F2', 'TR_F3')
-                        def ok():
-                            self.poner(est, s + 1)
-                        self.si('TR_F2', ok)
-                        def mal():
-                            b.clear(c[est])
-                            self.igual('TR_C', clave[0], 'TR_F4')
-                            def reinicia():
-                                b.set(c[est], 1)
-                            self.si('TR_F4', reinicia)
-                        self.si('TR_F3', mal)
-                    self.si('TR_F1', rama)
-                self.igual(est, len(clave), 'TR_F1')
-                def completa(est=est, pos=pos):
-                    self.copiar('TR_POS', pos)
-                    b.clear(c[est])
-                    if est == 'ENC_ST':
-                        self.poner('CIFRADO', 1)
-                self.si('TR_F1', completa)
-            self.igual('TR_C', 62, 'TR_F1')
-            self.copiar('TR_F1', 'TR_F2')
-            def sube():
-                b.add(c['TR_GT'], 1)
-            self.si('TR_F2', sube)
-            self.no('TR_F2', 'TR_F3')
-            def baja():
-                b.clear(c['TR_GT'])
-            self.si('TR_F3', baja)
-            self.igual('TR_GT', 2, 'TR_F4')
-            def cierra():
-                b.clear(c['TR_CONT'])
-                b.clear(c['TR_GT'])
-            self.si('TR_F4', cierra)
-        b.while_(c['TR_CONT'], cuerpo)
+        for clave, pos in ((b'/Root', 'TR_ROOTPOS'), (b'/Prev', 'TR_PREVPOS'),
+                           (b'/XRefStm', 'TR_XSPOS'),
+                           (b'/Encrypt', 'ENC_POS')):
+            self.scan_key_dict('POS', clave, pos, 'TR_F1')
+            self.si_cero('TR_F1', lambda: b.clear(c[pos]))
+        self.si('ENC_POS', lambda: self.poner('CIFRADO', 1))
         self.es_cero('TR_ROOTPOS', 'F1')
         self.no('F1', 'F2')
         def hayroot():
@@ -4011,53 +4295,135 @@ class Parser:
             self.leer_entero('TMPOS_P', 'XREFSTM', 'R_OK2')
         self.si('F2', hayxst)
 
-    def buscar_clasica(self, num_nombre, off_nombre, ok_nombre):
-        """Busca un objeto en las subsecciones xref clásicas (lazy)."""
+    def buscar_clasica(self, num_nombre):
+        """Busca un objeto en las subsecciones xref clásicas (lazy).
+
+        La primera sección que lo contiene es la más nueva.  Si la entrada
+        está en uso deja BO_T=1 y BO_V=desplazamiento; si no, no los toca.
+        Con la página ya localizada lo encontrado pasa a la tabla de objetos,
+        y si hubo que traer una ventana, también las entradas que siguen.
+        LK_TOPE es el primer objeto posterior que ya cubre otra sección más
+        nueva: desde ahí esta no manda.
+        """
         b = self.b
         c = self.c
-        b.clear(c[off_nombre])
-        b.clear(c[ok_nombre])
-        b.clear(c['LK_FOUND'])
-        for i in range(8):
-            self.mayor_const('NCLS', i, 'F1')
-            self.es_cero('LK_FOUND', 'F2')
-            self.y('F1', 'F2', 'F3')
+        self.poner('LK_I', 0)
+        self.copiar('C_OTMAX', 'LK_TOPE')
+        self.poner('RG_NUEVA', 0)
+        self.menor('LK_I', 'NCLS', 'LK_F')
 
-            def prueba(i=i):
-                self.copia_abs(self.sec_start[i], c['LK_START'])
-                self.copia_abs(self.sec_cnt[i], c['LK_CNT'])
-                self.copia_abs(self.sec_epos[i], c['LK_EPOS'])
-                self.menor(num_nombre, 'LK_START', 'F1')
-                self.no('F1', 'F2')
-                self.copiar('LK_START', 'LK_D')
-                self.suma_a_celda('LK_CNT', 'LK_D')
-                self.menor(num_nombre, 'LK_D', 'F3')
-                self.y('F2', 'F3', 'F4')
-                def marca():
-                    b.set(c['LK_FOUND'], 1)
-                self.si('F4', marca)
-            self.si('F3', prueba)
-        self.es_cero('LK_FOUND', 'F1')
-        self.no('F1', 'F2')
-        def hay():
-            self.copiar('LK_EPOS', 'LK_POS')
-            self.copiar(num_nombre, 'LK_D')
-            self.sub_celda_nombres('LK_D', 'LK_START')
-            for _ in range(20):
-                self.suma_a_celda('LK_D', 'LK_POS')
-            self.copiar('LK_POS', 'LK_IDX')
-            b.add(c['LK_IDX'], 17)
+        def seccion():
+            b.clear(c['LK_F'])
+            self.dyn_leer(SEC_START, 'LK_I', 'LK_START')
+            self.dyn_leer(SEC_CNT, 'LK_I', 'LK_CNT')
+            self.menor(num_nombre, 'LK_START', 'F1')
+            self.copiar('LK_START', 'LK_D')
+            self.sumar('LK_CNT', 'LK_D')
+            self.menor(num_nombre, 'LK_D', 'F3')
+            self.no('F1', 'F2')
+            self.y('F2', 'F3', 'LK_FOUND')
+
+            def posterior():
+                self.menor('LK_START', 'LK_TOPE', 'F2')
+                self.si('F2', lambda: self.copiar('LK_START', 'LK_TOPE'))
+            self.si('F1', posterior)
+
+            def hay():
+                self.copiar('LK_START', 'LK_LIM')
+                self.sumar('LK_CNT', 'LK_LIM')
+                self.dyn_leer(SEC_EPOS, 'LK_I', 'LK_POS')
+                self.copiar(num_nombre, 'LK_D')
+                self.sub_celda_nombres('LK_D', 'LK_START')
+                for _ in range(20):
+                    self.sumar('LK_D', 'LK_POS')
+                self.copiar('LK_POS', 'LK_IDX')
+                b.add(c['LK_IDX'], 17)
+                self.leer_pdf('LK_IDX', 'LK_T')
+                self.igual('LK_T', 110, 'LK_OK')
+
+                def es_n():
+                    self.leer_entero('LK_POS', 'LK_OFF', 'LK_OK')
+
+                    def tiene():
+                        self.copiar('LK_OFF', 'BO_V')
+                        self.poner('BO_T', 1)
+                        self.copiar(num_nombre, 'LK_NUM')
+                        self.si('PAGEFOUND', self._apunta_clasica)
+                    self.si('LK_OK', tiene)
+                self.si('LK_OK', es_n)
+                self.y('RG_NUEVA', 'PAGEFOUND', 'LK_G')
+                self.si('LK_G', lambda: self._adelanta_clasica(num_nombre))
+            self.si('LK_FOUND', hay)
+
+            def sigue():
+                b.add(c['LK_I'], 1)
+                self.menor('LK_I', 'NCLS', 'LK_F')
+            self.si_cero('LK_FOUND', sigue)
+        b.while_(c['LK_F'], seccion)
+
+    def _apunta_clasica(self):
+        """Pasa a la tabla el objeto LK_NUM, en uso y en LK_OFF."""
+        self.menor('LK_NUM', 'C_OTMAX', 'LK_OK')
+
+        def cabe():
+            self.dyn_leer(OT_TIPO, 'LK_NUM', 'LK_T')
+            self.menor('LK_T', 'C_NUEVO', 'LK_OK')
+
+            def escribe():
+                self.copiar('C_NUEVO', 'LK_T')
+                self.b.add(self.c['LK_T'], 1)
+                self.dyn_escribir(OT_TIPO, 'LK_NUM', 'LK_T')
+                self.dyn_escribir(OT_VAL, 'LK_NUM', 'LK_OFF')
+            self.si('LK_OK', escribe)
+        self.si('LK_OK', cabe)
+
+    def _adelanta_clasica(self, num_nombre):
+        """Apunta las entradas que siguen a la de `num`, cuyo octeto de
+        tipo está en LK_IDX, mientras no haya que traer otra ventana."""
+        b = self.b
+        c = self.c
+        self.poner('RG_NUEVA', 0)
+        self.copiar(num_nombre, 'LK_NUM')
+        self.menor('LK_TOPE', 'LK_LIM', 'LK_OK')
+        self.si('LK_OK', lambda: self.copiar('LK_TOPE', 'LK_LIM'))
+        self.copiar('LK_NUM', 'LK_D')
+        b.add(c['LK_D'], XREF_ADELANTO)
+        self.menor('LK_D', 'LK_LIM', 'LK_OK')
+        self.si('LK_OK', lambda: self.copiar('LK_D', 'LK_LIM'))
+        b.add(c['LK_NUM'], 1)
+        self.menor('LK_NUM', 'LK_LIM', 'LK_G')
+
+        def entrada():
+            b.add(c['LK_IDX'], 20)
             self.leer_pdf('LK_IDX', 'LK_T')
             self.igual('LK_T', 110, 'LK_OK')
-            def es_n():
-                self.copiar('LK_POS', 'LK_IDX')
-                self.leer_entero('LK_IDX', 'LK_OFF', 'LK_OK')
-                def tiene():
-                    self.copiar('LK_OFF', off_nombre)
-                    self.poner(ok_nombre, 1)
-                self.si('LK_OK', tiene)
-            self.si('LK_OK', es_n)
-        self.si('F2', hay)
+
+            def en_uso():
+                self.copiar('LK_IDX', 'LK_POS')
+                b.sub(c['LK_POS'], 17)
+                self.leer_entero('LK_POS', 'LK_OFF', 'LK_OK')
+                self.si('LK_OK', self._apunta_clasica)
+            self.si('LK_OK', en_uso)
+            b.add(c['LK_NUM'], 1)
+            self.menor('LK_NUM', 'LK_LIM', 'LK_G')
+            self.si('RG_NUEVA', lambda: b.clear(c['LK_G']))
+        b.while_(c['LK_G'], entrada)
+
+    def consultar_xref(self, num_nombre):
+        """BO_T/BO_V = tipo y valor del objeto (0 = no está, 2 = libre)."""
+        self.poner('BO_T', 0)
+        self.poner('BO_V', 0)
+        self.menor(num_nombre, 'C_OTMAX', 'BO_F')
+
+        def tabla():
+            self.dyn_leer(OT_TIPO, num_nombre, 'BO_T')
+            self.dyn_leer(OT_VAL, num_nombre, 'BO_V')
+        self.si('BO_F', tabla)
+        self.menor('BO_T', 'C_NUEVO', 'BO_F')
+        self.si_cero('BO_F', lambda: self.restar('BO_T', 'C_NUEVO'))
+        self.no('RECON', 'BO_G')
+        self.y('BO_F', 'BO_G', 'BO_F')
+        self.si('BO_F', lambda: self.buscar_clasica(num_nombre))
 
     def sub_celda_nombres(self, dst, src):
         """dst -= src, conservando src."""
@@ -4065,67 +4431,6 @@ class Parser:
         c = self.c
         indice.resta_rapida(b, c['AR_ANC'], c[dst], c[dst], c[src],
                             c['AR_T0'], c['AR_T1'], c['AR_T2'])
-
-    def _fila_xref(self, num_nombre):
-        """Lee la fila de num en la tabla xref descomprimida de XRBUF_BASE."""
-        b = self.b
-        c = self.c
-        b.clear(c['DEC_BASE'])
-        b.clear(c['DEC_RANGE'])
-        b.clear(c['DEC_ROWIDX'])
-        b.clear(c['DEC_FOUND'])
-        for i in range(4):
-            self.mayor_const('DEC_NI', i, 'F1')
-
-            def rango(i=i):
-                is_n = 'DEC_IS%d' % i
-                ic_n = 'DEC_IC%d' % i
-                self.menor(num_nombre, is_n, 'F2')
-                self.no('F2', 'F3')
-                self.copiar(is_n, 'DEC_T')
-                self.sumar(ic_n, 'DEC_T')
-                self.menor(num_nombre, 'DEC_T', 'F4')
-                self.y('F3', 'F4', 'F5')
-                self.es_cero('DEC_RANGE', 'F2')
-                self.y('F5', 'F2', 'F6')
-                def elige():
-                    self.copiar(num_nombre, 'DEC_ROWIDX')
-                    self.sub_celda_nombres('DEC_ROWIDX', is_n)
-                    self.sumar('DEC_BASE', 'DEC_ROWIDX')
-                    b.set(c['DEC_RANGE'], 1)
-                self.si('F6', elige)
-                self.sumar(ic_n, 'DEC_BASE')
-            self.si('F1', rango)
-        self.es_cero('DEC_RANGE', 'F1')
-        self.no('F1', 'F2')
-        def hay():
-            b.clear(c['DEC_ROFF'])
-            self.copiar('DEC_ROWSZ', 'DEC_WID')
-            def suma_filas():
-                self.sumar('DEC_ROWIDX', 'DEC_ROFF')
-                b.sub(c['DEC_WID'], 1)
-            b.while_(c['DEC_WID'], suma_filas)
-            # Fila dentro del buffer decodificado y ancho no nulo.
-            self.es_cero('DEC_ROWSZ', 'F1')
-            self.no('F1', 'F2')
-            def con_rowsz():
-                self.copiar('DEC_ROFF', 'DEC_WID')
-                self.sumar('DEC_ROWSZ', 'DEC_WID')
-                self.menor('DEC_LENOUT', 'DEC_WID', 'F3')
-                self.no('F3', 'F4')
-                def lee():
-                    self.copiar('DEC_ROFF', 'DEC_POS')
-                    self.leer_campo('DEC_W0', 'DEC_T')
-                    self.es_cero('DEC_W0', 'F5')
-                    def def_tipo():
-                        self.poner('DEC_T', 1)
-                    self.si('F5', def_tipo)
-                    self.leer_campo('DEC_W1', 'DEC_F1')
-                    self.leer_campo('DEC_W2', 'DEC_F2')
-                    b.set(c['DEC_FOUND'], 1)
-                self.si('F4', lee)
-            self.si('F2', con_rowsz)
-        self.si('F2', hay)
 
     def leer_campo(self, wid_nombre, out_nombre):
         """Lee un entero big-endian de wid bytes desde XRBUF_BASE[DEC_POS]."""
@@ -4146,207 +4451,76 @@ class Parser:
             b.sub(c['DEC_WID'], 1)
         b.while_(c['DEC_WID'], paso)
 
-    def buscar_tipo1_decodificado(self, num_nombre, off_nombre, ok_nombre):
-        b = self.b
-        c = self.c
-        b.clear(c[off_nombre])
-        b.clear(c[ok_nombre])
-        self._fila_xref(num_nombre)
-        self.es_cero('DEC_FOUND', 'F1')
-        def hay():
-            self.igual('DEC_T', 1, 'F2')
-            def es1():
-                self.copiar('DEC_F1', off_nombre)
-                self.poner(ok_nombre, 1)
-            self.si('F2', es1)
-        self.no('F1', 'F3')
-        self.si('F3', hay)
+    def cargar_xref_stream(self, off_nombre):
+        """Descomprime un xref stream y pasa sus entradas a la tabla.
 
-    def lookup_decodificado(self, num_nombre, off_nombre, ok_nombre):
+        Las secciones se leen de la más nueva a la más vieja, así que solo
+        se escribe el objeto que aún no está en la tabla.
+        """
         b = self.b
         c = self.c
-        self._fila_xref(num_nombre)
-        self.es_cero('DEC_FOUND', 'F1')
-        def hay():
-            self.igual('DEC_T', 1, 'F2')
-            def t1():
-                self.copiar('DEC_F1', off_nombre)
-                self.poner(ok_nombre, 1)
-            self.si('F2', t1)
-            self.igual('DEC_T', 2, 'F3')
-            def t2():
-                self.copiar('DEC_F1', 'OS_NUM')
-                self.copiar('DEC_F2', 'OS_IDX')
-                self.resolver_objstm(off_nombre, ok_nombre)
-            self.si('F3', t2)
-            # Entrada libre (tipo 0) en la xref stream más reciente: borra
-            # cualquier entrada viva de una revisión anterior (XS_J marca
-            # el tombstone para que buscar_off no siga con xrefs viejas).
-            self.igual('DEC_T', 0, 'F5')
-            def t0():
-                self.poner('XS_J', 1)
-            self.si('F5', t0)
-        self.no('F1', 'F4')
-        self.si('F4', hay)
-
-    def decode_xref_stream(self, off_nombre):
-        """Descomprime y parsea un xref stream a XRBUF_BASE."""
-        b = self.b
-        c = self.c
-        b.clear(c['DEC_VALID'])
-        self.copiar(off_nombre, 'DEC_OFF')
-        self.poner('DEC_W0', 0)
-        self.poner('DEC_W1', 0)
-        self.poner('DEC_W2', 0)
-        self.poner('DEC_SIZE', 0)
-        self.poner('DEC_NI', 0)
-        self.poner('DEC_LEN', 0)
-        self.poner('DEC_FLATE', 0)
-        self.poner('DEC_LENOUT', 0)
-        b.clear(c['DEC_ROWSZ'])
+        for nombre in ('DEC_W0', 'DEC_W1', 'DEC_W2', 'DEC_SIZE', 'DEC_LEN',
+                       'DEC_FLATE', 'DEC_LENOUT', 'DEC_PRED', 'DEC_COL',
+                       'DEC_VALID', 'DEC_ROWSZ'):
+            self.poner(nombre, 0)
 
         self.scan_key(off_nombre, b'/W', b'stream', 'XS_POS', 'XS_FOUND')
-        self.es_cero('XS_FOUND', 'F1')
+
         def hay_w():
             self.saltar_ws('XS_POS')
             self.leer_pdf('XS_POS', 'XS_C')
-            self.igual('XS_C', 91, 'F2')
-            def corchete():
-                b.add(c['XS_POS'], 1)
-            self.si('F2', corchete)
-            self.saltar_ws('XS_POS')
-            self.leer_entero('XS_POS', 'DEC_W0', 'XS_F1')
-            self.saltar_ws('XS_POS')
-            self.leer_entero('XS_POS', 'DEC_W1', 'XS_F1')
-            self.saltar_ws('XS_POS')
-            self.leer_entero('XS_POS', 'DEC_W2', 'XS_F1')
-        self.no('F1', 'F3')
-        self.si('F3', hay_w)
+            self.igual('XS_C', 91, 'XS_F2')
+            self.si('XS_F2', lambda: b.add(c['XS_POS'], 1))
+            for ancho in ('DEC_W0', 'DEC_W1', 'DEC_W2'):
+                self.leer_entero('XS_POS', ancho, 'XS_F1')
+                self.sumar(ancho, 'DEC_ROWSZ')
+            # Un campo de más de 9 octetos es un /W roto.
+            for ancho in ('DEC_W0', 'DEC_W1', 'DEC_W2'):
+                self.menor('C9', ancho, 'XS_F1')
+                self.si('XS_F1', lambda: self.poner('DEC_ROWSZ', 0))
+        self.si('XS_FOUND', hay_w)
 
-        self.scan_key(off_nombre, b'/Size', b'stream', 'XS_POS', 'XS_FOUND')
-        self.es_cero('XS_FOUND', 'F1')
-        def hay_size():
-            self.saltar_ws('XS_POS')
-            self.leer_entero('XS_POS', 'DEC_SIZE', 'XS_F1')
-        self.no('F1', 'F3')
-        self.si('F3', hay_size)
-
-        self.scan_key(off_nombre, b'/Index', b'stream', 'XS_POS', 'XS_FOUND')
-        self.es_cero('XS_FOUND', 'F1')
-        def hay_index():
-            self.poner('DEC_TP', 1)
-            self.saltar_ws('XS_POS')
-            self.leer_pdf('XS_POS', 'XS_C')
-            self.igual('XS_C', 91, 'XS_F1')
-            def entra():
-                b.add(c['XS_POS'], 1)
-            self.si('XS_F1', entra)
-            b.set(c['XS_C'], 1) if False else None
-            b.set(c['XS_F3'], 1)
-
-            def bucle():
-                b.clear(c['XS_F3'])
-                self.saltar_ws('XS_POS')
-                self.leer_pdf('XS_POS', 'XS_C')
-                self.igual('XS_C', 93, 'XS_F2')
-                def fin():
-                    pass
-                self.si('XS_F2', fin)
-                self.no('XS_F2', 'XS_F4')
-                def par():
-                    self.leer_entero('XS_POS', 'DEC_ST', 'XS_F1')
-                    self.leer_entero('XS_POS', 'DEC_ROW', 'XS_F1')
-                    self.copiar('DEC_NI', 'DEC_T')
-                    for i in range(4):
-                        self.igual('DEC_T', i, 'F1')
-                        def guarda(i=i):
-                            self.copiar('DEC_ST', 'DEC_IS%d' % i)
-                            self.copiar('DEC_ROW', 'DEC_IC%d' % i)
-                        self.si('F1', guarda)
-                    self.menor('DEC_NI', 'C4', 'F5')
-                    def inc_ni():
-                        b.add(c['DEC_NI'], 1)
-                    self.si('F5', inc_ni)
-                    self.mayor_const('DEC_NI', 3, 'F5')
-                    self.no('F5', 'F6')
-                    def sigue():
-                        b.set(c['XS_F3'], 1)
-                    self.si('F6', sigue)
-                self.si('XS_F4', par)
-            b.while_(c['XS_F3'], bucle)
-        self.no('F1', 'F3')
-        self.si('F3', hay_index)
-
-        self.es_cero('DEC_NI', 'F1')
-        def pon_por_defecto():
-            self.poner('DEC_NI', 1)
-            self.poner('DEC_IS0', 0)
-            self.poner('DEC_IC0', 0)
-            self.sumar('DEC_SIZE', 'DEC_IC0')
-        self.si('F1', pon_por_defecto)
-
-        self.scan_key(off_nombre, b'/Length', b'stream', 'XS_POS', 'XS_FOUND')
-        self.es_cero('XS_FOUND', 'F1')
-        def hay_len():
-            self.saltar_ws('XS_POS')
-            self.leer_entero('XS_POS', 'DEC_LEN', 'XS_F1')
-        self.no('F1', 'F3')
-        self.si('F3', hay_len)
+        for clave, dst in ((b'/Size', 'DEC_SIZE'), (b'/Length', 'DEC_LEN'),
+                           (b'/Predictor', 'DEC_PRED'),
+                           (b'/Columns', 'DEC_COL')):
+            self.scan_key(off_nombre, clave, b'stream', 'XS_POS', 'XS_FOUND')
+            self.si('XS_FOUND', lambda: self.leer_entero(
+                'XS_POS', dst, 'XS_F1'))
 
         self.scan_key(off_nombre, b'/Filter', b'stream', 'XS_POS', 'XS_FOUND')
-        self.es_cero('XS_FOUND', 'F1')
+
         def hay_filtro():
             self.saltar_ws('XS_POS')
             self.leer_pdf('XS_POS', 'XS_C')
             self.igual('XS_C', 91, 'XS_F1')
+
             def corchete():
                 b.add(c['XS_POS'], 1)
                 self.saltar_ws('XS_POS')
-                self.leer_pdf('XS_POS', 'XS_C')
             self.si('XS_F1', corchete)
-            self.igual('XS_C', 47, 'XS_F2')
-            def barra():
-                b.add(c['XS_POS'], 1)
-                self.consumir_palabra('XS_POS', b'FlateDecode', 'XS_F3')
-                def fija():
-                    self.poner('DEC_FLATE', 1)
-                self.si('XS_F3', fija)
-            self.si('XS_F2', barra)
-        self.no('F1', 'F3')
-        self.si('F3', hay_filtro)
+            self.consumir_palabra('XS_POS', b'/Fl', 'DEC_FLATE')
+        self.si('XS_FOUND', hay_filtro)
 
-        self.scan_key(off_nombre, b'stream', b'endobj', 'XS_POS', 'XS_FOUND')
-        self.es_cero('XS_FOUND', 'F1')
-        self.no('F1', 'F3')
+        self.scan_key(off_nombre, b'stream', b'endobj', 'DEC_DPOS', 'XS_FOUND')
+        # sin /W no es una xref: un startxref equivocado cae en cualquier objeto
+        self.si_cero('DEC_ROWSZ', lambda: self.poner('XS_FOUND', 0))
+
         def hay_stream():
-            self.copiar('XS_POS', 'DEC_DPOS')
-            self.leer_pdf('DEC_DPOS', 'XS_C')
-            self.igual('XS_C', 13, 'XS_F1')
-            def cr():
-                b.add(c['DEC_DPOS'], 1)
-                self.leer_pdf('DEC_DPOS', 'XS_C')
-                self.igual('XS_C', 10, 'XS_F2')
-                def lf():
-                    b.add(c['DEC_DPOS'], 1)
-                self.si('XS_F2', lf)
-            self.si('XS_F1', cr)
-            self.no('XS_F1', 'XS_F3')
-            def no_cr():
-                self.igual('XS_C', 10, 'XS_F4')
-                def lf():
-                    b.add(c['DEC_DPOS'], 1)
-                self.si('XS_F4', lf)
-            self.si('XS_F3', no_cr)
+            self.saltar_fin_linea('DEC_DPOS')
 
             def comprimido():
-                # Inflate directo PDF -> XRBUF_BASE: sin copia intermedia y
-                # con src_resta (PDF guardado como byte+1).
+                # El flujo marca su propio final: /Length puede mentir o ser
+                # indirecto.
+                self.copiar('LENR', 'DEC_LEN')
+                self.restar('DEC_LEN', 'DEC_DPOS')
+
                 def no_rango():
                     inflate.emitir_inflate(b, PDF_BASE, c['DEC_LEN'],
                                            XRBUF_BASE, c['DEC_LENOUT'],
                                            INFLATE_WORK,
                                            src_off=c['DEC_DPOS'],
-                                           src_resta=True)
+                                           src_resta=True,
+                                           limite_salida=c['C_XRMAX'])
                 if self.rango is not None:
                     def con_rango():
                         self._preparar_lectura_rango('DEC_DPOS')
@@ -4354,7 +4528,8 @@ class Parser:
                             b, PDF_BASE, c['DEC_LEN'],
                             XRBUF_BASE, c['DEC_LENOUT'], INFLATE_WORK,
                             src_leer=lambda bb, C, idx, out:
-                                self._emitir_byte_rango(bb, out, idx))
+                                self._emitir_byte_rango(bb, out, idx),
+                            limite_salida=c['C_XRMAX'])
                     self._si_addr(self.rango, con_rango)
                     self._si_cero_addr(self.rango, no_rango)
                 else:
@@ -4362,34 +4537,195 @@ class Parser:
 
             def plano():
                 self.copiar('DEC_DPOS', 'DEC_SRC')
-                b.clear(c['DEC_I'])
-                self.copiar('DEC_LEN', 'DEC_REM')
+                b.clear(c['DEC_LENOUT'])
+                self.menor('C_XRMAX', 'DEC_LEN', 'XS_F1')
+                self.si('XS_F1', lambda: self.poner('DEC_LEN', 0))
+
                 def copia():
                     self.leer_pdf('DEC_SRC', 'DEC_VAL')
-                    self.dyn_escribir(XRBUF_BASE, 'DEC_I', 'DEC_VAL')
+                    self.dyn_escribir(XRBUF_BASE, 'DEC_LENOUT', 'DEC_VAL')
                     b.add(c['DEC_SRC'], 1)
-                    b.add(c['DEC_I'], 1)
-                    b.sub(c['DEC_REM'], 1)
-                b.while_(c['DEC_REM'], copia)
-                self.copiar('DEC_I', 'DEC_LENOUT')
+                    b.add(c['DEC_LENOUT'], 1)
+                    b.sub(c['DEC_LEN'], 1)
+                b.while_(c['DEC_LEN'], copia)
 
             self.si('DEC_FLATE', comprimido)
-            self.es_cero('DEC_FLATE', 'F2')
-            self.si('F2', plano)
-            # Límite del buffer y ancho de fila: si no cabe o es 0, no vale.
-            self.copiar('DEC_W0', 'DEC_ROWSZ')
-            self.sumar('DEC_W1', 'DEC_ROWSZ')
-            self.sumar('DEC_W2', 'DEC_ROWSZ')
-            self.es_cero('DEC_ROWSZ', 'F1')
-            self.no('F1', 'F2')
-            def valida():
-                self.menor('C131072', 'DEC_LENOUT', 'F3')
-                self.no('F3', 'F4')
-                def marca():
-                    self.poner('DEC_VALID', 1)
-                self.si('F4', marca)
-            self.si('F2', valida)
-        self.si('F3', hay_stream)
+            self.si_cero('DEC_FLATE', plano)
+            self.menor('C9', 'DEC_PRED', 'XS_F1')
+            self.si('XS_F1', self._deshacer_png)
+            self.si('DEC_ROWSZ', lambda: self._volcar_xref(off_nombre))
+        self.si('XS_FOUND', hay_stream)
+
+    def saltar_fin_linea(self, pos_nombre):
+        """Salta el CR LF, LF o CR que sigue a `stream`."""
+        b = self.b
+        c = self.c
+        for ch in (13, 10):
+            self.leer_pdf(pos_nombre, 'LG_C')
+            self.igual('LG_C', ch, 'LG_F')
+            self.si('LG_F', lambda: b.add(c[pos_nombre], 1))
+
+    def _absdif(self, a, bb, salida):
+        """salida = |a - bb|."""
+        self.menor(a, bb, 'PN_H')
+
+        def crece():
+            self.copiar(bb, salida)
+            self.restar(salida, a)
+
+        def baja():
+            self.copiar(a, salida)
+            self.restar(salida, bb)
+        self.si('PN_H', crece)
+        self.si_cero('PN_H', baja)
+
+    def _deshacer_png(self):
+        """Deshace en XRBUF el predictor PNG de un xref stream (1 byte)."""
+        b = self.b
+        c = self.c
+        self.es_cero('DEC_COL', 'PN_G')
+        self.si('PN_G', lambda: self.copiar('DEC_ROWSZ', 'DEC_COL'))
+        self.menor('DEC_LENOUT', 'DEC_COL', 'PN_G')
+        self.si('PN_G', lambda: self.copiar('DEC_LENOUT', 'DEC_COL'))
+        self.poner('DEC_I', 0)
+        self.poner('PN_O', 0)
+        self.menor('DEC_I', 'DEC_LENOUT', 'DEC_ROW')
+
+        def media():
+            self.copiar('PN_A', 'PN_P')
+            self.sumar('PN_B', 'PN_P')
+            self.menor('C1', 'PN_P', 'PN_G')
+
+            def par():
+                b.sub(c['PN_P'], 2)
+                b.add(c['PN_X'], 1)
+                self.menor('C1', 'PN_P', 'PN_G')
+            b.while_(c['PN_G'], par)
+
+        def paeth():
+            self._absdif('PN_B', 'PN_C', 'PN_P')
+            self._absdif('PN_A', 'PN_C', 'PN_Q')
+            self.copiar('PN_A', 'PN_R')
+            self.sumar('PN_B', 'PN_R')
+            self.copiar('PN_C', 'PN_T')
+            self.sumar('PN_C', 'PN_T')
+            self._absdif('PN_R', 'PN_T', 'PN_J2')
+            self.copiar('PN_C', 'PN_T')
+            self.menor('PN_J2', 'PN_Q', 'PN_G')
+            self.si_cero('PN_G', lambda: self.copiar('PN_B', 'PN_T'))
+            self.menor('PN_Q', 'PN_P', 'PN_G')
+            self.menor('PN_J2', 'PN_P', 'PN_R')
+            self.o('PN_G', 'PN_R', 'PN_G')
+            self.si_cero('PN_G', lambda: self.copiar('PN_A', 'PN_T'))
+            self.sumar('PN_T', 'PN_X')
+
+        def columna():
+            self.dyn_leer(XRBUF_BASE, 'DEC_I', 'PN_X')
+            self.poner('PN_B', 0)
+            self.menor('PN_O', 'DEC_COL', 'PN_G')
+
+            def arriba():
+                self.copiar('PN_O', 'PN_T')
+                self.restar('PN_T', 'DEC_COL')
+                self.dyn_leer(XRBUF_BASE, 'PN_T', 'PN_B')
+            self.si_cero('PN_G', arriba)
+            for filtro, cuerpo in (
+                    (1, lambda: self.sumar('PN_A', 'PN_X')),
+                    (2, lambda: self.sumar('PN_B', 'PN_X')),
+                    (3, media), (4, paeth)):
+                self.igual('PN_F', filtro, 'PN_G')
+                self.si('PN_G', cuerpo)
+            self.menor('PN_X', 'C256', 'PN_G')
+            self.si_cero('PN_G', lambda: b.sub(c['PN_X'], 256))
+            self.dyn_escribir(XRBUF_BASE, 'PN_O', 'PN_X')
+            self.copiar('PN_X', 'PN_A')
+            self.copiar('PN_B', 'PN_C')
+            b.add(c['DEC_I'], 1)
+            b.add(c['PN_O'], 1)
+            b.sub(c['PN_J'], 1)
+
+        def fila():
+            self.dyn_leer(XRBUF_BASE, 'DEC_I', 'PN_F')
+            b.add(c['DEC_I'], 1)
+            self.poner('PN_A', 0)
+            self.poner('PN_C', 0)
+            self.copiar('DEC_COL', 'PN_J')
+            b.while_(c['PN_J'], columna)
+            self.menor('DEC_I', 'DEC_LENOUT', 'DEC_ROW')
+        b.while_(c['DEC_ROW'], fila)
+        self.copiar('PN_O', 'DEC_LENOUT')
+
+    def _volcar_xref(self, off_nombre):
+        """Pasa las filas de XRBUF a la tabla de objetos, tramo a tramo."""
+        b = self.b
+        c = self.c
+        self.poner('DEC_POS', 0)
+        self.poner('NXS', 1)
+        self.scan_key(off_nombre, b'/Index', b'stream', 'XS_POS', 'XS_FOUND')
+
+        def con_index():
+            self.saltar_ws('XS_POS')
+            b.add(c['XS_POS'], 1)
+        self.si('XS_FOUND', con_index)
+        self.poner('DEC_NUM', 0)
+        self.copiar('DEC_SIZE', 'DEC_CNT')
+        self.poner('DEC_NI', 1)
+
+        def entrada():
+            self.poner('DEC_T', 1)
+            self.si('DEC_W0', lambda: self.leer_campo('DEC_W0', 'DEC_T'))
+            self.leer_campo('DEC_W1', 'DEC_F1')
+            self.leer_campo('DEC_W2', 'DEC_F2')
+            self.menor('DEC_NUM', 'C_OTMAX', 'XS_F1')
+
+            def cabe():
+                self.dyn_leer(OT_TIPO, 'DEC_NUM', 'DEC_VAL')
+                self.es_cero('DEC_VAL', 'XS_F2')
+
+                def nueva():
+                    self.poner('BO_T', 0)
+                    self.igual('DEC_T', 0, 'XS_F3')
+                    self.si('XS_F3', lambda: self.poner('BO_T', 2))
+                    self.igual('DEC_T', 1, 'XS_F3')
+                    self.si('XS_F3', lambda: self.poner('BO_T', 1))
+                    self.igual('DEC_T', 2, 'XS_F3')
+
+                    def comprimido():
+                        self.copiar('DEC_F2', 'BO_T')
+                        b.add(c['BO_T'], 3)
+                    self.si('XS_F3', comprimido)
+                    # Si aún no hay xref clásica, esta es más nueva que ella.
+                    self.es_cero('NCLS', 'XS_F3')
+                    self.y('XS_F3', 'BO_T', 'XS_F3')
+                    self.si('XS_F3', lambda: self.sumar('C_NUEVO', 'BO_T'))
+                    self.dyn_escribir(OT_TIPO, 'DEC_NUM', 'BO_T')
+                    self.dyn_escribir(OT_VAL, 'DEC_NUM', 'DEC_F1')
+                self.si('XS_F2', nueva)
+            self.si('XS_F1', cabe)
+            b.add(c['DEC_NUM'], 1)
+            b.sub(c['DEC_CNT'], 1)
+            # ¿Queda otra fila entera en el buffer?
+            self.copiar('DEC_POS', 'DEC_T')
+            self.sumar('DEC_ROWSZ', 'DEC_T')
+            self.menor('DEC_LENOUT', 'DEC_T', 'XS_F1')
+
+            def acaba():
+                self.poner('DEC_CNT', 0)
+                self.poner('DEC_NI', 0)
+            self.si('XS_F1', acaba)
+
+        def tramo():
+            def lee_par():
+                self.leer_entero('XS_POS', 'DEC_NUM', 'XS_F1')
+                self.leer_entero('XS_POS', 'DEC_CNT', 'XS_F2')
+                self.y('XS_F1', 'XS_F2', 'DEC_NI')
+                self.si_cero('DEC_NI', lambda: self.poner('DEC_CNT', 0))
+            self.si('XS_FOUND', lee_par)
+            self.menor('DEC_LENOUT', 'DEC_ROWSZ', 'XS_F1')
+            self.si('XS_F1', lambda: self.poner('DEC_CNT', 0))
+            b.while_(c['DEC_CNT'], entrada)
+            self.si_cero('XS_FOUND', lambda: self.poner('DEC_NI', 0))
+        b.while_(c['DEC_NI'], tramo)
 
     def resolver_objstm(self, off_nombre, ok_nombre):
         """Resuelve un objeto comprimido en un ObjStm y lo copia a AUX.
@@ -4400,11 +4736,55 @@ class Parser:
         peticiones siguientes del mismo ObjStm (u otro objeto del mismo) son
         O(1) y no vuelven a inflar.  Solo se reemplaza la caché cuando se pide
         un ObjStm distinto.
+
+        La zona AUX es una lista de copias [ObjStm, índice, largo, bytes...];
+        cada copia lleva cabecera `0 0 obj` y `endobj` para que se lea como
+        cualquier otro objeto, y se hace una sola vez por página.  Su
+        posición es LENR + AUX_REL: ningún otro byte del PDF la tiene.
         """
         b = self.b
         c = self.c
         b.clear(c[off_nombre])
         b.clear(c[ok_nombre])
+        self._buscar_en_aux(off_nombre, ok_nombre)
+        self.si_cero(ok_nombre, lambda: self._copiar_a_aux(off_nombre,
+                                                           ok_nombre))
+
+    def _buscar_en_aux(self, off_nombre, ok_nombre):
+        """¿Está ya copiado el objeto (OS_NUM, OS_IDX)?"""
+        b = self.b
+        c = self.c
+        self.poner('OSA_W', 0)
+        self.copiar('AUX_B0', 'OSA_P')
+        self.menor('OSA_W', 'AUX_REL', 'OSA_G')
+
+        def paso():
+            self.dyn_leer(PDF_BASE, 'OSA_P', 'OSA_A')
+            self.igual_celdas('OSA_A', 'OS_NUM', 'OSA_F')
+            b.add(c['OSA_P'], 1)
+            self.dyn_leer(PDF_BASE, 'OSA_P', 'OSA_A')
+            self.igual_celdas('OSA_A', 'OS_IDX', 'F1')
+            self.y('OSA_F', 'F1', 'OSA_G')
+            b.add(c['OSA_P'], 1)
+            self.dyn_leer(PDF_BASE, 'OSA_P', 'OSA_A')
+            b.add(c['OSA_P'], 1)
+            b.add(c['OSA_W'], 3)
+
+            def esta():
+                self.copiar('LENR', off_nombre)
+                self.sumar('OSA_W', off_nombre)
+                self.poner(ok_nombre, 1)
+            self.si('OSA_G', esta)
+            self.sumar('OSA_A', 'OSA_P')
+            self.sumar('OSA_A', 'OSA_W')
+            self.menor('OSA_W', 'AUX_REL', 'F1')
+            self.es_cero(ok_nombre, 'F2')
+            self.y('F1', 'F2', 'OSA_G')
+        b.while_(c['OSA_G'], paso)
+
+    def _copiar_a_aux(self, off_nombre, ok_nombre):
+        b = self.b
+        c = self.c
         # ¿Acierta la caché? (OS_CACHED != 0 y OS_CNUM == OS_NUM)
         self.igual_celdas('OS_CNUM', 'OS_NUM', 'F1')
         self.igual('OS_CACHED', 1, 'F2')
@@ -4445,27 +4825,47 @@ class Parser:
                 def en_rango():
                     self.copiar('OS_CEND', 'OS_REM')
                     self.sub_celda_nombres('OS_REM', 'OS_CSTART')
-                    self.copiar('AUX_CUR', 'OS_LIMIT')
-                    self.sumar('OS_REM', 'OS_LIMIT')
-                    b.add(c['OS_LIMIT'], 7)                  # " endobj"
-                    self.menor('C_AUXMAX', 'OS_LIMIT', 'F5')  # 1 si no cabe
+                    prefijo, final = b'0 0 obj ', b' endobj'
+                    self.copiar('OS_REM', 'OSA_A')
+                    b.add(c['OSA_A'], len(prefijo) + len(final))
+                    self.copiar('AUX_REL', 'OS_LIMIT')
+                    self.sumar('OSA_A', 'OS_LIMIT')
+                    b.add(c['OS_LIMIT'], 3)
+                    # el final es del diccionario de las imágenes en línea
+                    self.menor('C_AUXOS', 'OS_LIMIT', 'F5')  # 1 si no cabe
                     self.no('F5', 'F6')
+
                     def copia():
+                        self.copiar('AUX_B0', 'OSA_P')
+                        self.sumar('AUX_REL', 'OSA_P')
+
+                        def pon(nombre):
+                            self.dyn_escribir(PDF_BASE, 'OSA_P', nombre)
+                            b.add(c['OSA_P'], 1)
+
+                        for nombre in ('OS_NUM', 'OS_IDX', 'OSA_A'):
+                            pon(nombre)
+
+                        def texto(cadena):
+                            for ch in cadena:
+                                self.poner('OS_C', ch + 1)
+                                pon('OS_C')
+
+                        texto(prefijo)
                         self.copiar('OS_CSTART', 'OS_SRC')
-                        self.copiar('AUX_CUR', 'OS_AUX')
+
                         def byte():
                             self.dyn_leer(OSBUF_BASE, 'OS_SRC', 'OS_C')
                             b.add(c['OS_C'], 1)
-                            self.dyn_escribir(PDF_BASE, 'AUX_CUR', 'OS_C')
+                            pon('OS_C')
                             b.add(c['OS_SRC'], 1)
-                            b.add(c['AUX_CUR'], 1)
                             b.sub(c['OS_REM'], 1)
                         b.while_(c['OS_REM'], byte)
-                        for ch in b' endobj':
-                            self.poner('OS_C', ch + 1)
-                            self.dyn_escribir(PDF_BASE, 'AUX_CUR', 'OS_C')
-                            b.add(c['AUX_CUR'], 1)
-                        self.copiar('OS_AUX', off_nombre)
+                        texto(final)
+                        self.copiar('LENR', off_nombre)
+                        self.sumar('AUX_REL', off_nombre)
+                        b.add(c[off_nombre], 3)
+                        self.copiar('OS_LIMIT', 'AUX_REL')
                         self.poner(ok_nombre, 1)
                     self.si('F6', copia)
                 self.si('F8', en_rango)
@@ -4483,14 +4883,11 @@ class Parser:
         self.poner('OS_LENOUT', 0)
         self.poner('OS_FLATE', 0)
         self.poner('OS_OK2', 0)
-        self.buscar_clasica('OS_NUM', 'OS_OFF', 'OS_OK')
-        self.es_cero('OS_OK', 'F1')
-        def no_clasica():
-            self.buscar_tipo1_decodificado('OS_NUM', 'OS_OFF', 'OS_OK')
-        self.no('F1', 'F2')
-        self.si('F2', no_clasica)
-        self.es_cero('OS_OK', 'F1')
-        self.no('F1', 'F2')
+        self.consultar_xref('OS_NUM')
+        self.igual('BO_T', 1, 'OS_OK')
+        self.copiar('BO_V', 'OS_OFF')
+        self.verificar_objeto('OS_OFF', 'OS_NUM', 'OS_LP')
+        self.y('OS_OK', 'OS_LP', 'F2')
         def cuerpo():
             self.scan_key('OS_OFF', b'/N', b'stream', 'OS_POS', 'OS_FOUND')
             self.es_cero('OS_FOUND', 'F1')
@@ -4506,13 +4903,6 @@ class Parser:
                 self.leer_entero('OS_POS', 'OS_FIRST', 'OS_LP')
             self.no('F1', 'F2')
             self.si('F2', hay_first)
-            self.scan_key('OS_OFF', b'/Length', b'stream', 'OS_POS', 'OS_FOUND')
-            self.es_cero('OS_FOUND', 'F1')
-            def hay_len():
-                self.saltar_ws('OS_POS')
-                self.leer_entero('OS_POS', 'OS_LEN', 'OS_LP')
-            self.no('F1', 'F2')
-            self.si('F2', hay_len)
             self.scan_key('OS_OFF', b'/Filter', b'stream', 'OS_POS', 'OS_FOUND')
             self.es_cero('OS_FOUND', 'F1')
             def hay_filtro():
@@ -4534,6 +4924,24 @@ class Parser:
                 self.si('OS_LP', barra)
             self.no('F1', 'F2')
             self.si('F2', hay_filtro)
+            self.scan_key('OS_OFF', b'/Length', b'stream', 'OS_POS', 'OS_FOUND')
+            self.es_cero('OS_FOUND', 'F1')
+            def hay_len():
+                self.saltar_ws('OS_POS')
+                self.copiar('OS_POS', 'OS_DPOS')
+                self.leer_entero('OS_POS', 'OS_LEN', 'OS_LP')
+                # /Length indirecto o, sin cifrar, cualquiera: el propio
+                # flujo Flate marca su final.
+                self.parsear_ref('OS_DPOS', 'OS_REM', 'OS_LP')
+                self.es_cero('CIFRADO', 'OS_F1')
+                self.o('OS_LP', 'OS_F1', 'OS_LP')
+                self.y('OS_LP', 'OS_FLATE', 'OS_LP')
+                def indirecto():
+                    self.copiar('LENR', 'OS_LEN')
+                    self.restar('OS_LEN', 'OS_POS')
+                self.si('OS_LP', indirecto)
+            self.no('F1', 'F2')
+            self.si('F2', hay_len)
             self.scan_key('OS_OFF', b'stream', b'endobj', 'OS_POS', 'OS_FOUND')
             self.es_cero('OS_FOUND', 'F1')
             self.no('F1', 'F2')
@@ -4568,7 +4976,8 @@ class Parser:
                                                OSBUF_BASE, c['OS_LENOUT'],
                                                INFLATE_WORK,
                                                src_off=c['OS_DPOS'],
-                                               src_resta=True)
+                                               src_resta=True,
+                                               limite_salida=c['C_OSMAX'])
                     if self.rango is not None:
                         def con_rango():
                             self._preparar_lectura_rango('OS_DPOS')
@@ -4576,7 +4985,8 @@ class Parser:
                                 b, PDF_BASE, c['OS_LEN'],
                                 OSBUF_BASE, c['OS_LENOUT'], INFLATE_WORK,
                                 src_leer=lambda bb, C, idx, out:
-                                    self._emitir_byte_rango(bb, out, idx))
+                                    self._emitir_byte_rango(bb, out, idx),
+                                limite_salida=c['C_OSMAX'])
                         self._si_addr(self.rango, con_rango)
                         self._si_cero_addr(self.rango, no_rango)
                     else:
@@ -4585,6 +4995,12 @@ class Parser:
                     self.copiar('OS_DPOS', 'OS_SRC')
                     b.clear(c['OS_I'])
                     self.copiar('OS_LEN', 'OS_REM')
+                    # /Length puede mentir: ni pasa del fichero ni del hueco.
+                    self.copiar('LENR', 'OS_X')
+                    self.restar('OS_X', 'OS_DPOS')
+                    for tope in ('OS_X', 'C_OSMAX'):
+                        self.menor(tope, 'OS_REM', 'OS_LP')
+                        self.si('OS_LP', lambda: self.copiar(tope, 'OS_REM'))
                     def copia():
                         self.leer_pdf('OS_SRC', 'OS_C')
                         self.dyn_escribir(OSBUF_BASE, 'OS_I', 'OS_C')
@@ -4605,7 +5021,7 @@ class Parser:
         b = self.b
         c = self.c
         # Límites del buffer y cabecera: 0 < N <= OBJ_HDR_MAX, FIRST <= LENOUT.
-        self.menor('C131072', 'OS_LENOUT', 'F1')   # 1 si se pasa del buffer
+        self.menor('C_OSMAX', 'OS_LENOUT', 'F1')   # 1 si se pasa del buffer
         self.menor('C4096', 'OS_N', 'F2')          # 1 si N > 4096
         self.es_cero('OS_N', 'F3')                 # 1 si N == 0
         self.o('F1', 'F2', 'F4')
@@ -4689,206 +5105,244 @@ class Parser:
         self.mayor_const(cell, 47, 'FT_T1')
         self.y('FT_T0', 'FT_T1', out)
 
-    def buscar_secuencial_objeto(self, num_nombre, off_nombre, ok_nombre):
-        """Busca la última aparición de `num G obj` en el PDF (xref dañada)."""
-        b = self.b
-        c = self.c
+    def verificar_objeto(self, off_nombre, num_nombre, ok_nombre):
+        """ok=1 si en `off` empieza de verdad `num G obj`."""
         self.poner(ok_nombre, 0)
-        self.poner(off_nombre, 0)
-        self.poner('FB_POS', 0)
-        b.set(c['FB_ACC'], 1)
+        self.copiar(off_nombre, 'BO_P')
+        self.leer_entero('BO_P', 'BO_X', 'BO_F')
+        self.igual_celdas('BO_X', num_nombre, 'BO_G')
+        self.y('BO_F', 'BO_G', 'BO_G')
 
-        def paso():
-            b.clear(c['FB_ACC'])
-            self.menor('FB_POS', 'LEN', 'FT_F20')
-            def dentro():
-                self.leer_pdf('FB_POS', 'FB_C')
-                self._es_digito_celda('FB_C', 'FT_F21')
-                def es_dig():
-                    # byte anterior no dígito (o pos==0)
-                    self.poner('FT_F22', 0)
-                    self.es_cero('FB_POS', 'FT_F23')
-                    def ini(): self.poner('FT_F22', 1)
-                    self.si('FT_F23', ini)
-                    def medio():
-                        self.copiar('FB_POS', 'FT_T0')
-                        b.sub(c['FT_T0'], 1)
-                        self.leer_pdf('FT_T0', 'FB_PREV')
-                        self._es_digito_celda('FB_PREV', 'FT_F24')
-                        self.no('FT_F24', 'FT_F22')
-                    self.si_cero('FT_F23', medio)
-                    def intenta():
-                        self.copiar('FB_POS', 'FB_T0')
-                        self.leer_entero('FB_T0', 'FB_NUM', 'FT_F25')
-                        def ok1():
-                            self.celdas_iguales('FB_NUM', num_nombre, 'FT_F26')
-                            def igual_num():
-                                self.leer_entero('FB_T0', 'FB_DIG', 'FT_F27')
-                                def ok2():
-                                    self.saltar_ws('FB_T0')
-                                    self.consumir_palabra('FB_T0', b'obj',
-                                                          'FT_F28')
-                                    def ok_obj():
-                                        self.copiar('FB_POS', off_nombre)
-                                        self.poner(ok_nombre, 1)
-                                    self.si('FT_F28', ok_obj)
-                                self.si('FT_F27', ok2)
-                            self.si('FT_F26', igual_num)
-                        self.si('FT_F25', ok1)
-                    self.si('FT_F22', intenta)
-                self.si('FT_F21', es_dig)
-                b.add(c['FB_POS'], 1)
-                b.set(c['FB_ACC'], 1)
-            self.si('FT_F20', dentro)
-            def fuera():
-                b.clear(c['FB_ACC'])
-            self.si_cero('FT_F20', fuera)
-        b.while_(c['FB_ACC'], paso)
-
-    def _scan_ultima(self, clave, out_pos_nombre, found_nombre,
-                     contador_nombre):
-        """Busca la última aparición de `clave` en todo el PDF."""
-        b = self.b
-        c = self.c
-        self.poner(out_pos_nombre, 0)
-        self.poner(found_nombre, 0)
-        self.poner(contador_nombre, 0)
-        self.poner('FB_POS', 0)
-        b.set(c['FT_Z1'], 1)
-
-        def bucle():
-            b.clear(c['FT_Z1'])
-            self.menor(contador_nombre, 'C16', 'FT_F1')
-            def dentro():
-                self.scan_key('FB_POS', clave, b'\xfe' * 8, 'FT_T5',
-                              'FT_F2')
-                def hay():
-                    self.copiar('FT_T5', out_pos_nombre)
-                    self.poner(found_nombre, 1)
-                    b.add(c[contador_nombre], 1)
-                    self.copiar('FT_T5', 'FB_POS')
-                    b.set(c['FT_Z1'], 1)
-                self.si('FT_F2', hay)
-            self.si('FT_F1', dentro)
-        b.while_(c['FT_Z1'], bucle)
+        def es_num():
+            self.leer_entero('BO_P', 'BO_X', 'BO_F')
+            self.saltar_ws('BO_P')
+            self.consumir_palabra('BO_P', b'obj', ok_nombre)
+        self.si('BO_G', es_num)
 
     def recuperar_xref(self):
-        """Reconstrucción secuencial mínima: último /Root, /Encrypt y FB_ON."""
-        b = self.b
-        c = self.c
-        self.poner('FB_ON', 0)
-        self._scan_ultima(b'/Root', 'FT_T6', 'FT_F3', 'FT_T7')
-        self.si('FT_F3', lambda: self._parsear_root_recuperado())
-        self._scan_ultima(b'/Encrypt', 'FT_T6', 'FT_F3', 'FT_T7')
-        def cifra():
-            self.poner('CIFRADO', 1)
-        self.si('FT_F3', cifra)
+        """Rehace la tabla de objetos leyendo el fichero entero una vez.
 
-    def _parsear_root_recuperado(self):
+        Cada `N G obj` va a la tabla (gana el último) y de paso se apuntan el
+        último /Root, el objeto /Catalog, /Encrypt y los flujos de objetos,
+        cuyos objetos añade después _apuntar_comprimidos si no estaban.
+        """
         b = self.b
         c = self.c
-        self.copiar('FT_T6', 'FT_T5')
-        self.saltar_ws('FT_T5')
-        self.parsear_ref('FT_T5', 'FB_NUM', 'FT_F1')
-        def ok():
-            self.copiar('FB_NUM', 'ROOT')
-            self.poner('ROOTS', 1)
-            self.poner('FB_ON', 1)
-            self.poner('VALIDO', 1)
-        self.si('FT_F1', ok)
+        for nombre in ('RC_P', 'RC_ANT', 'RC_CAT', 'RC_ROOT', 'RC_NST',
+                       'RC_N', 'OS_CACHED'):
+            self.poner(nombre, 0)
+        self.poner('RECON', 1)
+
+        def objeto():
+            # Hacia atrás: blancos, generación, blancos y número.
+            self.copiar('RC_P', 'RC_Q')
+            self.consumir_palabra('RC_Q', b'bj', 'RC_OK')
+
+            def atras():
+                self.copiar('RC_P', 'RC_Q')
+                b.sub(c['RC_Q'], 2)
+                self.poner('RC_FASE', 0)
+                self.poner('RC_GO', 1)
+
+                def paso():
+                    b.clear(c['RC_GO'])
+                    self.leer_pdf('RC_Q', 'RC_C')
+                    self.menor('RC_C', 'C33', 'RC_F')
+                    self.es_digito('RC_C', 'RC_G')
+
+                    def blanco():
+                        self.igual('RC_FASE', 1, 'RC_T')
+                        self.si('RC_T', lambda: b.add(c['RC_FASE'], 1))
+                        self.igual('RC_FASE', 3, 'RC_T')
+                        self.no('RC_T', 'RC_GO')
+
+                    def cifra():
+                        for fase in (2, 0):
+                            self.igual('RC_FASE', fase, 'RC_T')
+                            self.si('RC_T', lambda: b.add(c['RC_FASE'], 1))
+                        self.poner('RC_GO', 1)
+                    self.si('RC_F', blanco)
+                    self.si('RC_G', cifra)
+
+                    def retrocede():
+                        self.es_cero('RC_Q', 'RC_T')
+                        self.si('RC_T', lambda: b.clear(c['RC_GO']))
+                        self.si_cero('RC_T', lambda: b.sub(c['RC_Q'], 1))
+                    self.si('RC_GO', retrocede)
+                b.while_(c['RC_GO'], paso)
+                self.igual('RC_FASE', 3, 'RC_OK')
+
+                def apunta():
+                    self.es_digito('RC_C', 'RC_T')
+                    self.si_cero('RC_T', lambda: b.add(c['RC_Q'], 1))
+                    self.copiar('RC_Q', 'RC_T')
+                    self.leer_entero('RC_T', 'RC_N', 'RC_F')
+                    self.menor('RC_N', 'C_OTMAX', 'RC_F')
+
+                    def cabe():
+                        self.poner('BO_T', 1)
+                        self.dyn_escribir(OT_TIPO, 'RC_N', 'BO_T')
+                        self.dyn_escribir(OT_VAL, 'RC_N', 'RC_Q')
+                    self.si('RC_F', cabe)
+                self.si('RC_OK', apunta)
+            self.si('RC_OK', atras)
+
+        def nombre(resto, cuerpo):
+            """cuerpo() si la letra leída sigue a una barra y viene `resto`"""
+            def mira():
+                self.igual('RC_ANT', 47, 'RC_OK')
+
+                def barra():
+                    self.copiar('RC_P', 'RC_Q')
+                    self.consumir_palabra('RC_Q', resto, 'RC_OK')
+                    self.si('RC_OK', cuerpo)
+                self.si('RC_OK', barra)
+            return mira
+
+        def flujo():
+            self.menor('RC_NST', 'C_RSMAX', 'RC_F')
+
+            def cabe():
+                self.dyn_escribir(RSTM_BASE, 'RC_NST', 'RC_N')
+                b.add(c['RC_NST'], 1)
+            self.si('RC_F', cabe)
+
+        def raiz():
+            self.parsear_ref('RC_Q', 'RC_T', 'RC_F')
+            self.si('RC_F', lambda: self.copiar('RC_T', 'RC_ROOT'))
+
+        def byte():
+            self.leer_pdf('RC_P', 'RC_C')
+            b.add(c['RC_P'], 1)
+            self.copiar('RC_C', 'RC_K')
+            for ch, cuerpo in (
+                    (b'o', objeto),
+                    (b'O', nombre(b'bjStm', flujo)),
+                    (b'R', nombre(b'oot', raiz)),
+                    (b'C', nombre(b'atalog',
+                                  lambda: self.copiar('RC_N', 'RC_CAT'))),
+                    (b'E', nombre(b'ncrypt',
+                                  lambda: self.poner('CIFRADO', 1)))):
+                self.igual('RC_K', ch[0], 'RC_G')
+                self.si('RC_G', cuerpo)
+            self.copiar('RC_K', 'RC_ANT')
+            self.menor('RC_P', 'LENR', 'RC_GO2')
+        self.menor('RC_P', 'LENR', 'RC_GO2')
+        b.while_(c['RC_GO2'], byte)
+        self.copiar('RC_ROOT', 'ROOT')
+        self.es_cero('ROOT', 'RC_F')
+        self.si('RC_F', lambda: self.copiar('RC_CAT', 'ROOT'))
+        self.poner('ROOTS', 1)
+        self.poner('VALIDO', 1)
+
+    def _apuntar_comprimidos(self):
+        """Los objetos de los RC_NST flujos que ha encontrado recuperar_xref,
+        del último flujo al primero.  Va aparte porque pueden ir cifrados."""
+        b = self.b
+        c = self.c
+        self.es_cero('NXS', 'RC_F')
+        self.si('RC_F', lambda: self.sumar('C_AUXMAX', 'LEN'))
+        self.poner('NXS', 1)
+
+        def flujos():
+            b.sub(c['RC_NST'], 1)
+            self.dyn_leer(RSTM_BASE, 'RC_NST', 'OS_NUM')
+            self._cargar_objstm()
+            self.poner('RC_K', 0)
+            self.menor('RC_K', 'OS_CN', 'RC_G')
+            self.y('RC_G', 'OS_CACHED', 'RC_G')
+
+            def objeto_comprimido():
+                self.dyn_leer(OBJ_NUMS_BASE, 'RC_K', 'RC_N')
+                self.menor('RC_N', 'C_OTMAX', 'RC_F')
+
+                def cabe():
+                    self.dyn_leer(OT_TIPO, 'RC_N', 'BO_T')
+                    self.es_cero('BO_T', 'RC_OK')
+
+                    def nuevo():
+                        self.copiar('RC_K', 'BO_T')
+                        b.add(c['BO_T'], 3)
+                        self.dyn_escribir(OT_TIPO, 'RC_N', 'BO_T')
+                        self.dyn_escribir(OT_VAL, 'RC_N', 'OS_NUM')
+                    self.si('RC_OK', nuevo)
+                self.si('RC_F', cabe)
+                b.add(c['RC_K'], 1)
+                self.menor('RC_K', 'OS_CN', 'RC_G')
+            b.while_(c['RC_G'], objeto_comprimido)
+        b.while_(c['RC_NST'], flujos)
 
     def buscar_off(self, num_nombre, off_nombre, ok_nombre):
-        b = self.b
-        c = self.c
+        """off = comienzo de `num G obj` (o de su copia en AUX); ok=1 si está."""
+        self.copiar(num_nombre, 'BO_N')
         self.poner(off_nombre, 0)
         self.poner(ok_nombre, 0)
-        self.buscar_clasica(num_nombre, off_nombre, ok_nombre)
-        b.clear(c['XS_I'])
-        b.clear(c['XS_J'])
-        b.set(c['XS_GO'], 1)
-        def paso():
-            b.clear(c['XS_GO'])
-            self.es_cero(ok_nombre, 'F1')
-            self.menor('XS_I', 'NXS', 'F2')
-            self.y('F1', 'F2', 'F3')
-            self.es_cero('XS_J', 'F5')
-            self.y('F3', 'F5', 'F3')
-            def dentro():
-                b.clear(c['XS_OFF'])
-                for i in range(4):
-                    self.igual('XS_I', i, 'F1')
-                    def sel(i=i):
-                        self.copia_abs(self.xst_off[i], c['XS_OFF'])
-                    self.si('F1', sel)
-                self.es_cero('DEC_VALID', 'F1')
-                self.igual_celdas('DEC_OFF', 'XS_OFF', 'F2')
-                self.no('F2', 'F3')
-                self.o('F1', 'F3', 'F4')
-                def decod():
-                    self.decode_xref_stream('XS_OFF')
-                self.si('F4', decod)
-                self.es_cero('DEC_VALID', 'F1')
-                self.no('F1', 'F2')
-                def busca():
-                    self.lookup_decodificado(num_nombre, off_nombre, ok_nombre)
-                self.si('F2', busca)
-                b.add(c['XS_I'], 1)
-            self.si('F3', dentro)
-            self.es_cero(ok_nombre, 'F1')
-            self.es_cero('XS_J', 'F5')
-            self.y('F1', 'F5', 'F1')
-            self.menor('XS_I', 'NXS', 'F2')
-            self.y('F1', 'F2', 'F3')
-            def sigue():
-                b.set(c['XS_GO'], 1)
-            self.si('F3', sigue)
-        b.while_(c['XS_GO'], paso)
-        self.es_cero(ok_nombre, 'F4')
-        def fallback():
-            self.si('FB_ON', lambda: self.buscar_secuencial_objeto(
-                num_nombre, off_nombre, ok_nombre))
-        self.si('F4', fallback)
+        self.consultar_xref('BO_N')
+        self.igual('BO_T', 1, 'F1')
 
+        def directo():
+            self.copiar('BO_V', off_nombre)
+            self.verificar_objeto(off_nombre, 'BO_N', ok_nombre)
+        self.menor('C2', 'BO_T', 'F2')
+
+        def comprimido():
+            self.copiar('BO_V', 'OS_NUM')
+            self.copiar('BO_T', 'OS_IDX')
+            self.b.sub(self.c['OS_IDX'], 3)
+            self.resolver_objstm(off_nombre, ok_nombre)
+        self.copiar('F2', 'BO_GO')
+        self.si('F1', directo)
+        self.si('BO_GO', comprimido)
 
     def tipo_por_offset(self, off_nombre, type_nombre):
-        b = self.b
-        c = self.c
-        self.poner(type_nombre, 0)
-        self.scan_key(off_nombre, b'/Type', b'endobj', 'TN_POS', 'TN_FOUND')
-        def hay():
-            self.poner('TN_OK', 1)
-            self.saltar_ws('TN_POS')
-            self.leer_pdf('TN_POS', 'TN_C')
-            self.igual('TN_C', 47, 'TN_F1')
-            def barra():
-                b.add(c['TN_POS'], 1)
-                for ch in b'Page':
-                    self.leer_pdf('TN_POS', 'TN_C')
-                    self.igual('TN_C', ch, 'TN_F1')
-                    self.copiar('TN_F1', 'TN_F2')
-                    def avanza():
-                        b.add(c['TN_POS'], 1)
-                    self.si('TN_F2', avanza)
-                    self.no('TN_F2', 'TN_F3')
-                    def falla():
-                        b.clear(c['TN_OK'])
-                    self.si('TN_F3', falla)
-                self.leer_pdf('TN_POS', 'TN_C')
-                self.igual('TN_C', 115, 'TN_F1')
-                self.copiar('TN_F1', 'TN_F2')
-                def paginas():
-                    self.poner(type_nombre, 2)
-                self.si('TN_F2', paginas)
-                self.no('TN_F2', 'TN_F3')
-                def pagina():
-                    self.poner(type_nombre, 1)
-                self.si('TN_F3', pagina)
-                self.es_cero('TN_OK', 'F1')
-                def invalida():
-                    self.poner(type_nombre, 0)
-                self.si('F1', invalida)
-            self.si('TN_F1', barra)
-        self.si('TN_FOUND', hay)
+        """2 si el nodo tiene /Kids o es /Type /Pages; si no, es una página."""
+        self.poner(type_nombre, 1)
+        self.scan_key_dict(off_nombre, b'/Kids', 'TN_POS', 'TN_FOUND')
+        self.si('TN_FOUND', lambda: self.poner(type_nombre, 2))
+
+        def sin_kids():
+            self.scan_key_dict(off_nombre, b'/Type', 'TN_POS', 'TN_FOUND')
+
+            def hay():
+                self.saltar_ws('TN_POS')
+                self.consumir_palabra('TN_POS', b'/Pages', 'TN_OK')
+                self.si('TN_OK', lambda: self.poner(type_nombre, 2))
+            self.si('TN_FOUND', hay)
+        self.si_cero('TN_FOUND', sin_kids)
+
+    def resolver_ref_en(self, pos_nombre):
+        """Si en `pos` hay `N G R`, `pos` pasa a ser el valor de ese objeto."""
+        self.copiar(pos_nombre, 'BO_P')
+        self.parsear_ref('BO_P', 'RV_N', 'RV_F')
+
+        def es_ref():
+            self.buscar_off('RV_N', 'RV_X', 'RV_F')
+            self._saltar_cabecera_obj('RV_X', pos_nombre, 'FT_F1')
+        self.si('RV_F', es_ref)
+
+    def valor_en_lista(self, pos_nombre, sig_nombre):
+        """Elemento de una lista en `pos`: si es `N G R`, `pos` pasa a su valor
+        y `sig` a lo que sigue a la R; si no, `sig` queda a 0."""
+        self._asegurar_celdas('RL_P', 'RL_N', 'RL_F', sig_nombre)
+        self.poner(sig_nombre, 0)
+        self.copiar(pos_nombre, 'RL_P')
+        self.parsear_ref('RL_P', 'RL_N', 'RL_F')
+
+        def es_ref():
+            self.copiar('RL_P', sig_nombre)
+            self.resolver_ref_en(pos_nombre)
+        self.si('RL_F', es_ref)
+
+    def ref_en_lista(self, ini_nombre, pos_nombre, sig_nombre):
+        """Como valor_en_lista, tras leer el entero que va de `ini` a `pos`:
+        solo mira más si le sigue un 0."""
+        self._asegurar_celdas('RL_P', 'RL_C', 'RL_G', sig_nombre)
+        self.poner(sig_nombre, 0)
+        self.copiar(pos_nombre, 'RL_P')
+        self.saltar_ws('RL_P')
+        self.leer_pdf('RL_P', 'RL_C')
+        self.igual('RL_C', 48, 'RL_G')
+        self.si('RL_G', lambda: self.valor_en_lista(ini_nombre, sig_nombre))
 
     def _buscar_heredado(self, off_nombre, clave, out_pos_nombre,
                          found_nombre):
@@ -4896,14 +5350,13 @@ class Parser:
         b = self.b
         c = self.c
         self.copiar(off_nombre, 'GEO_OFF')
-        self.poner('GEO_DEPTH', tarjetas.LIMITE_ARBOL_PASOS)
+        self.ciclo_empieza('CG')
         self.poner(found_nombre, 0)
         b.set(c['GEO_LOOP'], 1)
 
         def vuelta():
             b.clear(c['GEO_LOOP'])
-            self.scan_key('GEO_OFF', clave, b'endobj', 'GEO_POS',
-                          'GEO_FOUND')
+            self.scan_key_dict('GEO_OFF', clave, 'GEO_POS', 'GEO_FOUND')
             self.poner('GEO_T0', 0)
             def encontrado():
                 self.saltar_ws('GEO_POS')
@@ -4915,21 +5368,16 @@ class Parser:
             self.si('GEO_FOUND', encontrado)
 
             def no_encontrado():
-                self.scan_key('GEO_OFF', b'/Parent', b'endobj', 'GEO_POS',
-                              'GEO_FOUND')
+                self.scan_key_dict('GEO_OFF', b'/Parent', 'GEO_POS',
+                                   'GEO_FOUND')
                 self.poner('GEO_T1', 0)
                 def hay_padre():
                     self.saltar_ws('GEO_POS')
                     self.parsear_ref('GEO_POS', 'GEO_PARENT', 'GEO_OK')
                     def ok_ref():
                         self.buscar_off('GEO_PARENT', 'GEO_OFF', 'GEO_OK2')
-                        def si_falla():
-                            self.si_cero('FB_ON', lambda: self.buscar_secuencial_objeto(
-                                'GEO_PARENT', 'GEO_OFF', 'GEO_OK2'))
-                        self.si_cero('GEO_OK2', si_falla)
                         def ok_off():
-                            b.sub(c['GEO_DEPTH'], 1)
-                            self.es_cero('GEO_DEPTH', 'GEO_T2')
+                            self.ciclo_paso('CG', 'GEO_OFF', 'GEO_T2')
                             def sigue():
                                 b.set(c['GEO_LOOP'], 1)
                             self.si_cero('GEO_T2', sigue)
@@ -4943,56 +5391,109 @@ class Parser:
             self.si('GEO_T3', no_encontrado)
         b.while_(c['GEO_LOOP'], vuelta)
 
-    def _leer_caja(self, off_nombre, clave, prefijo, found_nombre):
-        """Lee [x0 y0 x1 y1] con signo en prefijo0..3 y prefijo_S0..3."""
+    def _caja_por_defecto(self):
+        self.poner('PWM', 612 * UNIDAD_CAJA)
+        self.poner('PHM', 792 * UNIDAD_CAJA)
+        for i in range(4):
+            self.poner('MB_S%d' % i, 0)
+        self.poner('MB0', 0)
+        self.poner('MB1', 0)
+        self.copiar('PWM', 'MB2')
+        self.copiar('PHM', 'MB3')
+
+    def _sesgar_caja(self, prefijo):
+        """prefijo0..3 = SESGO_CAJA +/- magnitud, con x0<=x1 e y0<=y1."""
+        for i in range(4):
+            nombre, signo = prefijo + str(i), prefijo + '_S' + str(i)
+            self.copiar('C_SESGO', 'GEO_T3')
+            self.si(signo, lambda: self.restar('GEO_T3', nombre))
+            self.si_cero(signo, lambda: self.sumar(nombre, 'GEO_T3'))
+            self.copiar('GEO_T3', nombre)
+        for i in (0, 1):
+            lo, hi = prefijo + str(i), prefijo + str(i + 2)
+            self.menor(hi, lo, 'GEO_T0')
+
+            def cambia():
+                self.copiar(lo, 'GEO_T3')
+                self.copiar(hi, lo)
+                self.copiar('GEO_T3', hi)
+            self.si('GEO_T0', cambia)
+
+    def _quitar_sesgo(self, nombre, signo):
+        self.menor(nombre, 'C_SESGO', signo)
+
+        def negativo():
+            self.copiar('C_SESGO', 'GEO_T3')
+            self.restar('GEO_T3', nombre)
+            self.copiar('GEO_T3', nombre)
+        # El valor cambia en la primera rama: la bandera es `signo`.
+        self.si_cero(signo, lambda: self.restar(nombre, 'C_SESGO'))
+        self.si(signo, negativo)
+
+    def _leer_cajas(self, off_nombre):
+        """Lee /MediaBox y /CropBox heredadas (con signo) en MB* y GC*.
+
+        La caja o cualquiera de sus números pueden ser una referencia.  Deja
+        MB_FOUND y GC_FOUND.
+        """
         b = self.b
         c = self.c
-        self.poner(found_nombre, 0)
-        for i in range(4):
-            sc = prefijo + '_S' + str(i)
-            if sc in c:
-                self.poner(sc, 0)
-        self._buscar_heredado(off_nombre, clave, 'GEO_POS', 'GEO_FOUND')
-        def hay():
+        self._buscar_heredado(off_nombre, b'/CropBox', 'GEO_P1', 'GEO_F1')
+        self._buscar_heredado(off_nombre, b'/MediaBox', 'GEO_E', 'GEO_T7')
+        self.copiar('GEO_E', 'GEO_POS')
+        self.poner('MB_FOUND', 0)
+        self.poner('GC_FOUND', 0)
+        self.poner('GEO_BX', 2)
+
+        def numero():
             self.saltar_ws('GEO_POS')
-            self.menor('GEO_POS', 'LEN', 'GEO_T0')
-            def dentro():
-                self.leer_pdf('GEO_POS', 'GEO_T1')
-                self.igual('GEO_T1', 91, 'GEO_T2')
-                def corchete():
-                    b.add(c['GEO_POS'], 1)
-                    self.poner('GEO_T3', 1)
+            self.copiar('GEO_POS', 'GEO_E')
+            self.resolver_ref_en('GEO_E')
+            # ¿Referencia?  La siguiente cifra va detrás de la R.
+            self.igual_celdas('GEO_E', 'GEO_POS', 'GEO_T2')
+            self.poner('GEO_T5', 0)
+            self.leer_pdf('GEO_E', 'GEO_T1')
+            self.igual('GEO_T1', 45, 'GEO_T5')
+            self.igual('GEO_T1', 43, 'GEO_T6')
+            self.o('GEO_T5', 'GEO_T6', 'GEO_T6')
+            self.si('GEO_T6', lambda: b.add(c['GEO_E'], 1))
+            self.leer_decimal4('GEO_E', 'GEO_T0', 'GEO_T6')
+            self.si_cero('GEO_T6', lambda: self.poner('GEO_T7', 0))
+            self.si('GEO_T2', lambda: self.copiar('GEO_E', 'GEO_POS'))
+            self.si_cero('GEO_T2', lambda: self.parsear_ref(
+                'GEO_POS', 'GEO_T1', 'GEO_T2'))
+            for caja, pref in ((2, 'MB'), (1, 'GC')):
+                self.igual('GEO_BX', caja, 'GEO_T2')
+
+                def reparte(pref=pref):
                     for i in range(4):
-                        cell = prefijo + str(i)
-                        sign_cell = prefijo + '_S' + str(i)
-                        self.saltar_ws('GEO_POS')
-                        if sign_cell in c:
-                            self.poner(sign_cell, 0)
-                            self.menor('GEO_POS', 'LEN', 'GEO_T0')
-                            def quita_signo(i=i, sign_cell=sign_cell):
-                                self.leer_pdf('GEO_POS', 'GEO_T1')
-                                self.igual('GEO_T1', 45, 'GEO_T2')  # '-'
-                                def menos():
-                                    self.poner(sign_cell, 1)
-                                    b.add(c['GEO_POS'], 1)
-                                self.si('GEO_T2', menos)
-                                self.igual('GEO_T1', 43, 'GEO_T2')  # '+'
-                                def mas():
-                                    b.add(c['GEO_POS'], 1)
-                                self.si('GEO_T2', mas)
-                            self.si('GEO_T0', quita_signo)
-                        self.saltar_ws('GEO_POS')
-                        self.leer_entero('GEO_POS', cell, 'GEO_T4',
-                                         decimales=True)
-                        def fallo(cell=cell):
-                            self.poner('GEO_T3', 0)
-                        self.si_cero('GEO_T4', fallo)
-                    def ok():
-                        self.poner(found_nombre, 1)
-                    self.si('GEO_T3', ok)
-                self.si('GEO_T2', corchete)
-            self.si('GEO_T0', dentro)
-        self.si('GEO_FOUND', hay)
+                        self.igual('GEO_I', i, 'GEO_T6')
+
+                        def guarda(i=i):
+                            self.copiar('GEO_T0', '%s%d' % (pref, i))
+                            self.copiar('GEO_T5', '%s_S%d' % (pref, i))
+                        self.si('GEO_T6', guarda)
+                self.si('GEO_T2', reparte)
+            b.add(c['GEO_I'], 1)
+            self.menor('GEO_I', 'C4', 'GEO_T4')
+
+        def caja():
+            def lee():
+                self.resolver_ref_en('GEO_POS')
+                self.leer_pdf('GEO_POS', 'GEO_T1')
+                self.igual('GEO_T1', 91, 'GEO_T7')
+                b.add(c['GEO_POS'], 1)
+                self.poner('GEO_I', 0)
+                self.copiar('GEO_T7', 'GEO_T4')
+                b.while_(c['GEO_T4'], numero)
+            self.si('GEO_T7', lee)
+            self.igual('GEO_BX', 2, 'GEO_T2')
+            self.si('GEO_T2', lambda: self.copiar('GEO_T7', 'MB_FOUND'))
+            self.si_cero('GEO_T2', lambda: self.copiar('GEO_T7', 'GC_FOUND'))
+            self.copiar('GEO_P1', 'GEO_POS')
+            self.copiar('GEO_F1', 'GEO_T7')
+            b.sub(c['GEO_BX'], 1)
+        b.while_(c['GEO_BX'], caja)
 
     def _leer_entero_heredado(self, off_nombre, clave, out_abs_nombre,
                               out_neg_nombre, found_nombre):
@@ -5004,6 +5505,7 @@ class Parser:
         self._buscar_heredado(off_nombre, clave, 'GEO_POS', 'GEO_FOUND')
         def hay():
             self.saltar_ws('GEO_POS')
+            self.resolver_ref_en('GEO_POS')
             self.menor('GEO_POS', 'LEN', 'GEO_T0')
             def dentro():
                 self.leer_pdf('GEO_POS', 'GEO_T1')
@@ -5027,27 +5529,20 @@ class Parser:
     def leer_geometria(self, off_nombre):
         """Lee /MediaBox, /CropBox, /Rotate y /UserUnit heredados.
 
-        Deja en MB0..MB3 la caja efectiva CropBox∩MediaBox (o MediaBox si
-        falta/está vacía), MROT = rotación normalizada 0..3 (cuartos de
+        Deja en MB0..MB3 (magnitud) y MB_S0..3 (signo) la caja efectiva
+        CropBox∩MediaBox (o MediaBox si falta/está vacía), con las esquinas
+        ordenadas, y en PWM/PHM su ancho y alto; todo en diezmilésimas de
+        punto (UNIDAD_CAJA).  MROT = rotación normalizada 0..3 (cuartos de
         vuelta horarios) y MUU = UserUnit (no altera el ajuste a píxel).
         """
         b = self.b
         c = self.c
-        self.poner('MB0', 0)
-        self.poner('MB1', 0)
-        self.poner('MB2', 612)
-        self.poner('MB3', 792)
-        self._leer_caja(off_nombre, b'/MediaBox', 'MB', 'GEO_FOUND')
-        def sin_media():
-            self.poner('MB0', 0)
-            self.poner('MB1', 0)
-            self.poner('MB2', 612)
-            self.poner('MB3', 792)
-        self.si_cero('GEO_FOUND', sin_media)
+        self._leer_cajas(off_nombre)
+        self.si_cero('MB_FOUND', self._caja_por_defecto)
+        self._sesgar_caja('MB')
         # CropBox
-        self._leer_caja(off_nombre, b'/CropBox', 'GC0' if False else 'GC',
-                        'GEO_FOUND')
         def intersecta():
+            self._sesgar_caja('GC')
             # max(MB0, GC0), max(MB1, GC1), min(MB2, GC2), min(MB3, GC3)
             self.menor('MB0', 'GC0', 'GEO_T0')
             self.copiar('MB0', 'GEO_T4')
@@ -5072,7 +5567,13 @@ class Parser:
                 self.copiar('GEO_T6', 'MB2')
                 self.copiar('GEO_T7', 'MB3')
             self.si('GEO_T2', aplica)
-        self.si('GEO_FOUND', intersecta)
+        self.si('GC_FOUND', intersecta)
+        self.copiar('MB2', 'PWM')
+        self.restar('PWM', 'MB0')
+        self.copiar('MB3', 'PHM')
+        self.restar('PHM', 'MB1')
+        for i in range(4):
+            self._quitar_sesgo('MB%d' % i, 'MB_S%d' % i)
         # Rotate
         self.poner('MROT', 0)
         self._leer_entero_heredado(off_nombre, b'/Rotate', 'MROT_RAW',
@@ -5089,8 +5590,9 @@ class Parser:
             b.set(c['GC_T3'], 1)
             def paso():
                 b.clear(c['GC_T3'])
-                self.menor('GC_T0', 'GC_T1', 'GC_T4')
-                self.no('GC_T4', 'GC_T5')
+                # GC_T4 guarda el signo de /Rotate: no se toca aquí
+                self.menor('GC_T0', 'GC_T1', 'GC_T7')
+                self.no('GC_T7', 'GC_T5')
                 def resta():
                     self.restar('GC_T0', 'GC_T1')
                     b.add(c['GC_T2'], 1)
@@ -5130,237 +5632,15 @@ class Parser:
             self.poner('MUU', 1)
         self.si('FT_F1', mal_uu)
 
-    def leer_mediabox(self, off_nombre):
-        b = self.b
-        c = self.c
-        self.scan_key(off_nombre, b'/MediaBox', b'endobj', 'MB_POS', 'MB_FOUND')
-        self.poner('MB_OK', 1)
-        def hay():
-            self.saltar_ws('MB_POS')
-            self.leer_pdf('MB_POS', 'MB_C')
-            self.igual('MB_C', 91, 'MB_F1')
-            def corchete():
-                b.add(c['MB_POS'], 1)
-                for nombre in ('MB_TMP0', 'MB_TMP1', 'MB_TMP2', 'MB_TMP3'):
-                    self.leer_entero('MB_POS', nombre, 'N_OK', decimales=True)
-                    self.no('N_OK', 'F1')
-                    def fallo():
-                        b.clear(c['MB_OK'])
-                    self.si('F1', fallo)
-                def copia():
-                    for i in range(4):
-                        self.copiar('MB_TMP' + str(i), 'MB' + str(i))
-                    self.poner('INHF', 1)
-                self.si('MB_OK', copia)
-            self.si('MB_F1', corchete)
-        self.si('MB_FOUND', hay)
-
     def fallo_pagina(self):
         b = self.b
         c = self.c
         self.poner('BLANCA', 1)
         self.poner('OK', 0)
-        self.poner('MB0', 0)
-        self.poner('MB1', 0)
-        self.poner('MB2', 612)
-        self.poner('MB3', 792)
+        self._caja_por_defecto()
         b.clear(c['RUN'])
         b.clear(c['OUT'])
         b.clear(c['K_KIDS'])
-
-    def emitir_contenidos(self):
-        b = self.b
-        c = self.c
-        self.poner('CLEN', 0)
-        self.poner('CN_CNT', 0)
-        self.scan_key('PAGEOFF', b'/Contents', b'endobj', 'CN_POS', 'CN_FOUND')
-        def hay():
-            self.saltar_ws('CN_POS')
-            self.leer_pdf('CN_POS', 'CN_C')
-            self.igual('CN_C', 91, 'CN_F1')
-            self.copiar('CN_F1', 'CN_ARR')
-            def arreglo():
-                b.add(c['CN_POS'], 1)
-            self.si('CN_ARR', arreglo)
-            self.no('CN_ARR', 'CN_DIRECT')
-            self.poner('CN_HAVE', 1)
-            def bucle():
-                b.clear(c['CN_READY'])
-                # tope de streams de contenido y de longitud total
-                self.menor('CN_CNT', 'C64S', 'LIM1')
-                self.si_cero('LIM1', lambda: b.clear(c['CN_HAVE']))
-                self.menor('CLEN', 'CONT_CAP', 'LIM1')
-                self.si_cero('LIM1', lambda: b.clear(c['CN_HAVE']))
-                def es_arreglo():
-                    self.saltar_ws('CN_POS')
-                    self.leer_pdf('CN_POS', 'CN_C')
-                    self.igual('CN_C', 93, 'CN_F2')
-                    def cierra():
-                        b.clear(c['CN_HAVE'])
-                    self.si('CN_F2', cierra)
-                    self.no('CN_F2', 'CN_F3')
-                    def lee_ref():
-                        self.parsear_ref('CN_POS', 'CN_NUM', 'CN_OK')
-                        self.si('CN_OK', lambda: self.poner('CN_READY', 1))
-                        self.es_cero('CN_OK', 'F4')
-                        def error():
-                            b.clear(c['CN_HAVE'])
-                        self.si('F4', error)
-                    self.si('CN_F3', lee_ref)
-                self.si('CN_ARR', es_arreglo)
-                def es_directo():
-                    self.parsear_ref('CN_POS', 'CN_NUM', 'CN_OK')
-                    self.si('CN_OK', lambda: self.poner('CN_READY', 1))
-                self.si_cero('CN_ARR', es_directo)
-                def procesa():
-                    self.procesar_stream('CN_NUM')
-                    b.add(c['CN_CNT'], 1)
-                    # Sin separador: los streams de /Contents se concatenan
-                    # como PDF real; un token puede cruzar la frontera.
-                self.si('CN_READY', procesa)
-                self.si('CN_ARR' if False else 'CN_DIRECT', lambda: b.clear(c['CN_HAVE']))
-                self.si('CN_DIRECT', lambda: b.clear(c['CN_HAVE']))
-            b.while_(c['CN_HAVE'], bucle)
-        self.si('CN_FOUND', hay)
-
-    def procesar_stream(self, num_nombre):
-        b = self.b
-        c = self.c
-        # Conserva la caché de xref stream (DEC_VALID/DEC_OFF).
-        self.buscar_off(num_nombre, 'ST_OFF', 'ST_OK')
-        def hay_off():
-            self.scan_key('ST_OFF', b'stream', b'endobj', 'ST_POS', 'ST_FOUND')
-            def hay_stream():
-                self.copiar('ST_POS', 'ST_DPOS')
-                self.leer_pdf('ST_DPOS', 'ST_C')
-                self.igual('ST_C', 13, 'ST_F1')
-                def cr():
-                    b.add(c['ST_DPOS'], 1)
-                    self.leer_pdf('ST_DPOS', 'ST_C')
-                    self.igual('ST_C', 10, 'ST_F2')
-                    def lf():
-                        b.add(c['ST_DPOS'], 1)
-                    self.si('ST_F2', lf)
-                self.si('ST_F1', cr)
-                self.no('ST_F1', 'ST_F3')
-                def no_cr():
-                    self.igual('ST_C', 10, 'ST_F4')
-                    def lf():
-                        b.add(c['ST_DPOS'], 1)
-                    self.si('ST_F4', lf)
-                self.si('ST_F3', no_cr)
-                # /Length directo o referencia indirecta
-                self.leer_longitud_clave('ST_OFF', 'ST_LEN', 'ST_LOK')
-                def sin_len():
-                    self.poner('ST_LEN', 0)
-                self.si_cero('ST_LOK', sin_len)
-                # Límites: LIM1 = bytes que quedan en el PDF desde ST_DPOS;
-                # LIM2 = hueco que queda en CONTENT_BASE hasta CONTENT_MAX.
-                self.poner('LIM1', 0)
-                self.poner('LIM2', 0)
-                self.menor('ST_DPOS', 'LEN', 'ST_DPOSOK')
-                def preparar():
-                    self.copiar('LEN', 'LIM1')
-                    self.restar('LIM1', 'ST_DPOS')
-                    self.menor('CLEN', 'CONT_CAP', 'F1')
-                    def cap_ok():
-                        self.copiar('CONT_CAP', 'LIM2')
-                        self.restar('LIM2', 'CLEN')
-                    self.si('F1', cap_ok)
-                    self.menor('LIM1', 'ST_LEN', 'F1')
-                    def cap1():
-                        self.copiar('LIM1', 'ST_LEN')
-                    self.si('F1', cap1)
-                    self.menor('LIM2', 'ST_LEN', 'F1')
-                    def cap2():
-                        self.copiar('LIM2', 'ST_LEN')
-                    self.si('F1', cap2)
-                self.si('ST_DPOSOK', preparar)
-                self.si_cero('ST_DPOSOK', lambda: b.clear(c['ST_LEN']))
-                self._hook_cifrado_stream_bf('stream', num_nombre,
-                                             'ST_DPOS', 'ST_LEN')
-                # Camino rápido: un único /Filter FlateDecode/Fl sin
-                # /DecodeParms -> flate.py en streaming (hasta CONTENT_MAX).
-                self.es_flate_simple('ST_OFF', 'ST_FLATE')
-                def comprimido_fast():
-                    b.clear(FLATE_IDX)
-                    b.clear(FLATE_TMP)
-                    if self.rango is not None:
-                        def con_rango_fl():
-                            self._preparar_lectura_rango('ST_DPOS')
-                        def sin_rango_fl():
-                            b.clear(FLATE_IDX)
-                            b.clear(FLATE_TMP)
-                            b.copy(c['ST_DPOS'], FLATE_IDX, FLATE_TMP)
-                        self._si_addr(self.rango, con_rango_fl)
-                        self._si_cero_addr(self.rango, sin_rango_fl)
-                    else:
-                        b.copy(c['ST_DPOS'], FLATE_IDX, FLATE_TMP)
-                    b.clear(CONT_IDX)
-                    b.clear(CONT_AUX)
-                    b.copy(c['CLEN'], CONT_IDX, CONT_AUX)
-                    b.clear(CONT_AUX)
-                    def consumir(bb, C):
-                        bb.clear(c['LIM1'])
-                        bb.lt(CONT_IDX, c['CONT_CAP'], c['LIM1'],
-                              c['T0'], c['T1'], c['T2'], scratch=c['T3'])
-                        bb.clear(c['LIM2'])
-                        bb.not_(c['LIM1'], c['LIM2'], c['T0'])
-                        def escribe():
-                            indice.escribir_idx(bb, corredor=CONT_A,
-                                                base=CONT_BASE, idx=CONT_IDX,
-                                                val=C['BYTE'], tmp=CONT_TMP)
-                            bb.add(CONT_IDX, 1)
-                        bb.if_(c['LIM1'], escribe)
-                        def para():
-                            bb.clear(C['LEN'])
-                            bb.clear(C['EMIT_CONT'])
-                            bb.clear(C['ACTIVO'])
-                        bb.if_(c['LIM2'], para)
-                    def lee_entrada(bb, C, out):
-                        def con_rango_byte():
-                            self._emitir_byte_rango(bb, out, None)
-                        def sin_rango_byte():
-                            inflate.leer_dinamico(bb, PDF_BASE, FLATE_IDX,
-                                                  out, FLATE_TMP)
-                            bb.sub(out, 1)
-                            bb.add(FLATE_IDX, 1)
-                        if self.rango is not None:
-                            self._si_addr(self.rango, con_rango_byte)
-                            self._si_cero_addr(self.rango, sin_rango_byte)
-                        else:
-                            sin_rango_byte()
-                    flate.emitir_flate(b, buffer=False, consumir=consumir,
-                                       base_fis=FLATE_OFF,
-                                       entrada_leer=lee_entrada)
-                    b.clear(c['CLEN'])
-                    b.clear(CONT_AUX)
-                    b.copy(CONT_IDX, c['CLEN'], CONT_AUX)
-                    b.clear(CONT_AUX)
-                self.si('ST_FLATE', comprimido_fast)
-
-                def plano():
-                    self.copiar('ST_DPOS', 'ST_SRC')
-                    self.copiar('CLEN', 'ST_DST')
-                    self.copiar('ST_LEN', 'ST_REM')
-                    def copia():
-                        self.leer_pdf('ST_SRC', 'ST_C')
-                        self.contenido_escribir('ST_DST', 'ST_C')
-                        b.add(c['ST_SRC'], 1)
-                        b.add(c['ST_DST'], 1)
-                        b.sub(c['ST_REM'], 1)
-                    b.while_(c['ST_REM'], copia)
-                    self.copiar('ST_DST', 'CLEN')
-
-                def generico():
-                    self.emitir_pipeline('ST_OFF', 'ST_DPOS', 'ST_LEN')
-                    def okpipe():
-                        self.volcar_flat_a_contenido()
-                    self.si('FT_OK', okpipe)
-                    self.si('FT_SIN', plano)
-                self.si_cero('ST_FLATE', generico)
-            self.si('ST_FOUND', hay_stream)
-        self.si('ST_OK', hay_off)
 
     def recorrer_paginas(self):
         b = self.b
@@ -5373,7 +5653,7 @@ class Parser:
             self.fallo_pagina()
         self.buscar_off('ROOT', 'OFF', 'OKOFF')
         def raiz_ok():
-            self.scan_key('OFF', b'/Pages', b'endobj', 'TN_POS', 'TN_FOUND')
+            self.scan_key_dict('OFF', b'/Pages', 'TN_POS', 'TN_FOUND')
             def hay_pages():
                 self.parsear_ref('TN_POS', 'PAGES', 'R_OK1')
                 def pages_ok():
@@ -5387,8 +5667,8 @@ class Parser:
                             self.tipo_por_offset('NP_OFF', 'NP_TYPE')
                             self.igual('NP_TYPE', 2, 'NP_F1')
                             def es_pages():
-                                self.scan_key('NP_OFF', b'/Count', b'endobj',
-                                              'NP_POS', 'NP_FOUND')
+                                self.scan_key_dict('NP_OFF', b'/Count',
+                                                   'NP_POS', 'NP_FOUND')
                                 def hay_cnt():
                                     self.leer_entero('NP_POS', 'NPAGES', 'NP_OK2')
                                 self.si('NP_FOUND', hay_cnt)
@@ -5405,19 +5685,15 @@ class Parser:
                         b.clear(c['T4'])
                         b.copy(self.pagina, c['TARGET'], c['T4'])
                         b.clear(c['T4'])
-                        self.poner('STEPS', tarjetas.LIMITE_ARBOL_PASOS)
+                        self.ciclo_empieza('CA')
                         b.set(c['OUT'], 1)
                         b.set(c['RUN'], 1)
                         def paso():
                             self.poner('RUN', 1)
-                            self.es_cero('STEPS', 'F1')
+                            self.ciclo_paso('CA', 'CUR', 'F1')
                             def agota():
                                 self.fallo_pagina()
                             self.si('F1', agota)
-                            self.no('F1', 'F2')
-                            def decrementa():
-                                b.sub(c['STEPS'], 1)
-                            self.si('F2', decrementa)
                             self.si('RUN', lambda: (self.buscar_off('CUR', 'OFF', 'OKOFF')))
                             self.es_cero('OKOFF', 'F1')
                             def no_off():
@@ -5455,9 +5731,10 @@ class Parser:
             self.igual('TYPE', 2, 'F1')
             def rama():
                 self.saltar_ws('OFF')
-                self.scan_key('OFF', b'/Kids', b'endobj', 'K_POS', 'K_FOUND')
+                self.scan_key_dict('OFF', b'/Kids', 'K_POS', 'K_FOUND')
                 def hay_kids():
                     self.saltar_ws('K_POS')
+                    self.resolver_ref_en('K_POS')
                     self.leer_pdf('K_POS', 'K_C')
                     self.igual('K_C', 91, 'K_F1')
                     def corchete():
@@ -5482,10 +5759,6 @@ class Parser:
                                 self.no('F1', 'F2')
                                 def ref_ok():
                                     self.buscar_off('K_REF', 'K_KIDOFF', 'K_OK2')
-                                    self.es_cero('K_OK2', 'F2')
-                                    def mal2():
-                                        self.fallo_pagina()
-                                    self.si('F2', mal2)
                                     self.si('K_OK2', lambda: self.tipo_por_offset('K_KIDOFF', 'K_TYPE'))
                                     self.si('K_OK2', self.procesar_kid)
                                 self.si('F2', ref_ok)
@@ -5526,7 +5799,7 @@ class Parser:
         def de_paginas():
             self.igual('K_TYPE', 2, 'F1')
             def rama():
-                self.scan_key('K_KIDOFF', b'/Count', b'endobj', 'K_CN_POS', 'K_CN_FOUND')
+                self.scan_key_dict('K_KIDOFF', b'/Count', 'K_CN_POS', 'K_CN_FOUND')
                 self.poner('K_CNT', 0)
                 def hay_cnt():
                     self.leer_entero('K_CN_POS', 'K_CNT', 'K_OK3')
@@ -5535,17 +5808,17 @@ class Parser:
                         self.fallo_pagina()
                     self.si('F2', mal)
                     def no_ciclo():
-                        # Un /Kids que se apunta a si mismo no debe bajar.
-                        self.igual_celdas('K_REF', 'CUR', 'K_F1')
-                        def ciclo():
-                            self.fallo_pagina()
-                        self.si('K_F1', ciclo)
-                        self.si_cero('K_F1', self.compara_cnt)
+                        # Un /Kids que se apunta a si mismo se salta: la
+                        # página puede ser otro hijo.
+                        self.igual_celdas('K_REF', 'CUR', 'K_F7')
+                        self.si_cero('K_F7', self.compara_cnt)
                     self.si('K_OK3', no_ciclo)
                 self.si('K_CN_FOUND', hay_cnt)
                 self.es_cero('K_CN_FOUND', 'F1')
                 def sin_cnt():
-                    self.fallo_pagina()
+                    # Sin /Count se baja: la página puede estar ahí.
+                    self.copiar('TARGET', 'K_CNT')
+                    self.compara_cnt()
                 self.si('F1', sin_cnt)
             self.si('F1', rama)
         def otro():
@@ -5610,15 +5883,21 @@ class Parser:
         b.clear(c['X_TMP'])
 
     def _hash_paso(self, hash_nombre, acc_nombre, tmp_nombre, ch_nombre):
-        """hash = (hash * 33 + ch) mod 2^64; ch es el byte crudo."""
+        """hash = (hash * 257 + ch) mod 2^64: ver color_pdf.resumen_nombre."""
         b = self.b
         c = self.c
         b.clear(c[acc_nombre])
-        for _ in range(33):
+        for _ in range(16):
             b.copy(c[hash_nombre], c[acc_nombre], c[tmp_nombre])
-        b.copy(c[ch_nombre], c[acc_nombre], c[tmp_nombre])
-        b.clear(c[hash_nombre])
-        b.copy(c[acc_nombre], c[hash_nombre], c[tmp_nombre])
+        for _ in range(16):
+            b.copy(c[acc_nombre], c[hash_nombre], c[tmp_nombre])
+        b.copy(c[ch_nombre], c[hash_nombre], c[tmp_nombre])
+        b.clear(c[acc_nombre])
+
+    def paso_resumen(self, ch_nombre, hash_nombre):
+        """Como _hash_paso, con las temporales de los recursos."""
+        self.b.clear(self.c['RT_C0'])
+        self._hash_paso(hash_nombre, 'RT_TMP', 'RT_C0', ch_nombre)
 
     def emitir_nombre_reset(self):
         """Empieza un nombre PDF (tras '/'): limpia su longitud y hash."""
@@ -5715,7 +5994,7 @@ class Parser:
     def buscar_nombre_ref(self, start_nombre, out_obj_nombre, ok_nombre):
         """Busca `/Nombre N 0 R` en el diccionario desde start_nombre.
 
-        Compara longitud y hash de 64 bits del nombre con NAME_LEN/NAME_HASH
+        Compara longitud y resumen del nombre con NAME_LEN/NAME_HASH
         (capturados por lector.py al leer el operando de `Do`).  Recorre como
         mucho 32768 bytes y no retrocede.
         """
@@ -5820,7 +6099,7 @@ class Parser:
         self.poner('RES_LOOP', 1)
         def vuelta():
             b.clear(c['RES_LOOP'])
-            self.scan_key('RES_OFF', b'/Resources', b'endobj', 'RES_POS', 'RES_FOUND')
+            self.scan_key_dict('RES_OFF', b'/Resources', 'RES_POS', 'RES_FOUND')
             # guardar el hallazgo en dos banderas porque if_ consume la suya
             b.clear(c['X_FLAG'])
             b.copy(c['RES_FOUND'], c['X_FLAG'], c['T4'])
@@ -5834,7 +6113,7 @@ class Parser:
             b.clear(c['X_TMP'])
             b.not_(c['X_OK'], c['X_TMP'], c['T4'])
             def no_encontrado():
-                self.scan_key('RES_OFF', b'/Parent', b'endobj', 'RES_POS', 'RES_FOUND')
+                self.scan_key_dict('RES_OFF', b'/Parent', 'RES_POS', 'RES_FOUND')
                 def hay_padre():
                     self.saltar_ws('RES_POS')
                     self.parsear_ref('RES_POS', 'DO_N', 'DO_OK')
@@ -5865,18 +6144,10 @@ class Parser:
 
     # ------------------------------------------------------------------
     # Extraccion runtime de /Resources: ExtGState, ColorSpace, Shading y
-    # Pattern.  Usan el hash polinomico mod 251 del nombre capturado por
-    # lector.py (RT_NHASH/RT_NLEN), igual que color_pdf.hash_nombre, para
-    # comparar nombres sin bucles O(hash 64 bits).
+    # Pattern.  RT_NHASH/RT_NLEN son el resumen (color_pdf.resumen_nombre) y
+    # la longitud del nombre buscado.  El módulo 251 solo queda para las
+    # tablas de codificación de las fuentes.
     # ------------------------------------------------------------------
-    @staticmethod
-    def _hash251_nombre(nombre):
-        datos = nombre if isinstance(nombre, bytes) else str(nombre).encode('latin-1')
-        h = 0
-        for ch in datos:
-            h = (h * 5 + ch) % 251
-        return h
-
     def _hash_mod251_paso(self, ch_cell, h_cell):
         """h = (5*h + ch) mod 251 en celdas BF (h y ch se conservan)."""
         b = self.b
@@ -5898,8 +6169,11 @@ class Parser:
         for n in ('RT_F1', 'RT_F2', 'RT_TMP', 'RT_C0'):
             b.clear(c[n]) if n != h_cell else None
 
-    def consumir_nombre_mod251(self, pos_nombre, out_len, out_hash, ok_nombre):
-        """Lee un nombre PDF (pos tras '/') acumulando longitud y hash mod 251."""
+    def consumir_nombre_mod251(self, pos_nombre, out_len, out_hash, ok_nombre,
+                               paso_hash=None):
+        """Lee un nombre PDF (pos tras '/') acumulando longitud y hash mod 251,
+        o el que vaya calculando `paso_hash(byte, hash)`."""
+        paso_hash = paso_hash or self._hash_mod251_paso
         b = self.b
         c = self.c
         self.poner(out_len, 0)
@@ -5914,7 +6188,7 @@ class Parser:
             def sigue():
                 self.menor(out_len, 'C32', 'RT_F3')
                 def paso():
-                    self._hash_mod251_paso('RT_C', out_hash)
+                    paso_hash('RT_C', out_hash)
                     b.add(c[out_len], 1)
                     b.add(c[pos_nombre], 1)
                     b.set(c['X_SCAN'], 1)
@@ -5928,11 +6202,11 @@ class Parser:
         for n in ('RT_C', 'RT_F1', 'RT_F2', 'RT_F3', 'X_SCAN'):
             b.clear(c[n])
 
-    def coincide_nombre_mod251(self, nombre, out_nombre):
-        """out = 1 si RT_NHASH == hash251(nombre) (nombres de operador)."""
+    def coincide_nombre(self, nombre, out_nombre):
+        """out = 1 si el nombre buscado es `nombre`"""
         b = self.b
         c = self.c
-        self.poner('RT_TMP', self._hash251_nombre(nombre))
+        self.poner('RT_TMP', resumen_nombre(nombre))
         self.celdas_iguales('RT_NHASH', 'RT_TMP', out_nombre)
         b.clear(c['RT_TMP'])
 
@@ -5967,9 +6241,18 @@ class Parser:
 
     def buscar_nombre_en_dict(self, start_nombre, out_pos, out_kind, ok_nombre):
         """Busca el nombre de RT_NHASH/RT_NLEN en el diccionario desde
-        start_nombre y devuelve la posicion del valor (out_pos)."""
+        start_nombre y devuelve la posicion del valor (out_pos).
+
+        Solo entre sus claves: ni valores ni diccionarios anidados, cuya
+        huella puede coincidir (/Gc73 y el /Type de un estado gráfico), y sin
+        pasar del `>>` que lo cierra.
+        """
         b = self.b
         c = self.c
+        # BN_ANT: 1 tras un `<` suelto, 2 tras un `>`; BN_VALOR: tras una clave
+        self._asegurar_celdas('BN_NIVEL', 'BN_ANT', 'BN_VALOR', 'BN_F')
+        for n in ('BN_NIVEL', 'BN_ANT', 'BN_VALOR'):
+            self.poner(n, 0)
         self.poner(ok_nombre, 0)
         self.poner(out_pos, 0)
         self.poner(out_kind, 0)
@@ -5984,15 +6267,61 @@ class Parser:
                 self.leer_pdf('RT_POS', 'RT_C')
                 b.add(c['RT_POS'], 1)
                 b.add(c['RT_CNT'], 1)
+
+                def baja():
+                    b.sub(c['BN_NIVEL'], 1)
+                    self.es_cero('BN_NIVEL', 'RT_F1')
+                    b.if_(c['RT_F1'], lambda: self.copiar('RT_MAX', 'RT_CNT'))
+                for ch, marca in ((60, 1), (62, 2)):
+                    self.igual('RT_C', ch, 'RT_F2')
+
+                    def es(marca=marca):
+                        self.igual('BN_ANT', marca, 'RT_F3')
+                        self.no('RT_F3', 'RT_F4')
+
+                        def par():
+                            self.poner('BN_ANT', 0)
+                            if marca == 1:
+                                b.add(c['BN_NIVEL'], 1)
+                                self.poner('BN_VALOR', 0)
+                            else:
+                                baja()
+                        b.if_(c['RT_F4'],
+                              lambda: self.poner('BN_ANT', 2 + marca))
+                        b.if_(c['RT_F3'], par)
+                    b.if_(c['RT_F2'], es)
+                # 3 y 4 son 1 y 2 recién puestos; lo demás borra la marca
+                self.copiar('BN_ANT', 'BN_F')
+                self.poner('BN_ANT', 0)
+                for v in (3, 4):
+                    self.igual('BN_F', v, 'RT_F2')
+                    b.if_(c['RT_F2'], lambda v=v: self.poner('BN_ANT', v - 2))
+                self.igual('RT_C', 91, 'RT_F2')
+                b.if_(c['RT_F2'], lambda: b.add(c['BN_NIVEL'], 1))
+                self.igual('RT_C', 93, 'RT_F2')
+                b.if_(c['RT_F2'], lambda: b.sub(c['BN_NIVEL'], 1))
                 self.igual('RT_C', 47, 'RT_F2')
+                # un valor que no es un nombre también acaba el turno del valor
+                self.menor('RT_C', 'C33', 'RT_F3')
+                b.clear(c['T4'])
+                b.copy(c['RT_F2'], c['RT_F3'], c['T4'])
+                self.es_cero('RT_F3', 'RT_F4')
+                b.if_(c['RT_F4'], lambda: self.poner('BN_VALOR', 0))
+                b.clear(c['RT_F3'])
+
                 def barra():
                     # RT_POS ya quedo tras la barra; el resultado de consumir
                     # el nombre no debe compartir celda con ok_nombre (que
                     # significa "encontrado el nombre buscado").
                     self.consumir_nombre_mod251('RT_POS', 'RT_LEN', 'RT_HASH',
-                                                'RT_OK2')
-                    b.clear(c['RT_F3'])
-                    self.celdas_iguales('RT_LEN', 'RT_NLEN', 'RT_F3')
+                                                'RT_OK2', self.paso_resumen)
+                    # una clave es un nombre del primer nivel que no es valor
+                    self.igual('BN_NIVEL', 1, 'RT_F3')
+                    self.es_cero('BN_VALOR', 'RT_F4')
+                    self.y('RT_F3', 'RT_F4', 'BN_F')
+                    self.copiar('BN_F', 'BN_VALOR')
+                    self.celdas_iguales('RT_LEN', 'RT_NLEN', 'RT_F4')
+                    self.y('BN_F', 'RT_F4', 'RT_F3')
                     def len_ok():
                         b.clear(c['RT_F4'])
                         self.celdas_iguales('RT_HASH', 'RT_NHASH', 'RT_F4')
@@ -6023,7 +6352,7 @@ class Parser:
                 b.clear(c[n])
 
     def emitir_localizar_recurso_runtime(self, tipo_bytes,
-                                         res_cell='RT_RES'):
+                                         res_cell='RT_RES', anidado=False):
         """Busca `/tipo << ... >>` en recursos activos y el nombre actual
         (RT_NHASH/RT_NLEN).  Salidas: RT_OK=1, RT_OBJ (offset de objeto si
         RT_KIND=0 o posicion del token inline si RT_KIND=1)."""
@@ -6032,8 +6361,15 @@ class Parser:
         for n in ('RT_OK', 'RT_OK2', 'RT_OBJ', 'RT_KIND', 'RT_DICT',
                   'RT_VALPOS', 'RT_POS', 'RT_FOUND'):
             b.clear(c[n])
-        self.scan_key(res_cell, b'/' + tipo_bytes, b'endobj', 'RT_POS',
-                      'RT_FOUND')
+        # solo las claves del propio diccionario: /Pattern o /Font también
+        # aparecen como valor dentro de los demás recursos
+        # (`anidado`: res_cell es el objeto que contiene el /Resources)
+        if anidado:
+            self.scan_key(res_cell, b'/' + tipo_bytes, b'endobj', 'RT_POS',
+                          'RT_FOUND')
+        else:
+            self.scan_key_dict(res_cell, b'/' + tipo_bytes, 'RT_POS',
+                               'RT_FOUND')
         def hay_clave():
             self.saltar_ws('RT_POS')
             self.resolver_valor_dict('RT_POS', 'RT_DICT', 'RT_OK')
@@ -6154,73 +6490,65 @@ class Parser:
         self._rt_ext_leer_fijo(pos_nombre, 'RT_S', 'RT_M')
         self._rt_ext_fijo_a_uint('RT_M', out_nombre, 'RT_S')
 
-    def _rt_ext_leer_dash(self, pos_nombre):
-        """Lee `/D [[...] phase]` inline -> RT_D_N, RT_D_Sk/Mk, RT_D_PS/PM."""
+
+    def fin_de_dict(self, pos_nombre, out_nombre):
+        """out = posición tras el `>>` que cierra el diccionario de pos.
+
+        `pos` puede ser el objeto o el propio `<<`.  Si no cierra, LEN.
+        """
         b = self.b
         c = self.c
-        self.poner('RT_D_N', 0)
-        self.poner('RT_D_PS', 0)
-        self.poner('RT_D_PM', 0)
-        for k in range(5):
-            self.poner('RT_D_S%d' % k, 0)
-            self.poner('RT_D_M%d' % k, 0)
-        self.saltar_ws(pos_nombre)
-        self.leer_pdf(pos_nombre, 'RT_C')
-        self.igual('RT_C', 91, 'RT_F1')
-        def es_array():
-            b.add(c[pos_nombre], 1)
-            b.set(c['RT_Q2'], 1)
-            self.poner('RT_Q3', 0)
-            def paso():
-                b.clear(c['RT_Q2'])
-                self.saltar_ws(pos_nombre)
-                self.leer_pdf(pos_nombre, 'RT_C')
-                self.igual('RT_C', 93, 'RT_F1')
-                self.copiar('RT_F1', 'RT_XF0')
-                def cierra():
-                    b.add(c[pos_nombre], 1)
-                    self._rt_ext_leer_fijo(pos_nombre, 'RT_D_PS', 'RT_D_PM')
-                self.si('RT_XF0', cierra)
-                self.no('RT_XF0', 'RT_XF2')
-                self.copiar('RT_XF2', 'RT_XF3')
-                def elemento():
-                    self._rt_ext_leer_fijo(pos_nombre, 'RT_S', 'RT_M')
-                    self.copiar('RT_OK', 'RT_XF1')
-                    def con_num():
-                        self.poner('RT_CNT', 5)
-                        self.menor('RT_D_N', 'RT_CNT', 'RT_F3')
-                        def guarda():
-                            for k in range(5):
-                                self.igual('RT_D_N', k, 'RT_F4')
-                                def copia(k=k):
-                                    self.copiar('RT_S', 'RT_D_S%d' % k)
-                                    self.copiar('RT_M', 'RT_D_M%d' % k)
-                                self.si('RT_F4', copia)
-                            b.add(c['RT_D_N'], 1)
-                        self.si('RT_F3', guarda)
-                        b.set(c['RT_Q2'], 1)
-                    def sin_num():
-                        b.add(c[pos_nombre], 1)
-                        b.set(c['RT_Q2'], 1)
-                    self.si('RT_XF1', con_num)
-                    self.si_cero('RT_XF1', sin_num)
-                self.si('RT_XF3', elemento)
-                b.add(c['RT_Q3'], 1)
-                self.poner('RT_MAX', 64)
-                self.menor('RT_Q3', 'RT_MAX', 'RT_F1')
-                def sigue():
-                    b.set(c['RT_Q2'], 1)
-                self.si('RT_Q2', sigue)
-                self.no('RT_F1', 'RT_F2')
-                def corta():
-                    b.clear(c['RT_Q2'])
-                self.si('RT_F2', corta)
-            b.while_(c['RT_Q2'], paso)
-        self.si('RT_F1', es_array)
-        for n in ('RT_Q1', 'RT_Q2', 'RT_Q3', 'RT_CNT', 'RT_F1', 'RT_F2',
-                  'RT_F3', 'RT_F4', 'RT_OK', 'RT_XF0', 'RT_XF1', 'RT_XF2',
-                  'RT_XF3'):
-            b.clear(c[n])
+        self._asegurar_celdas('FD_NIVEL', 'FD_SIGUE', 'FD_ANT', 'FD_C')
+        self.copiar(pos_nombre, out_nombre)
+        self.poner('FD_NIVEL', 0)
+        self.poner('FD_ANT', 0)
+        self.poner('FD_SIGUE', 1)
+
+        def paso():
+            b.clear(c['FD_SIGUE'])
+            self.menor(out_nombre, 'LEN', 'F1')
+
+            def dentro():
+                b.set(c['FD_SIGUE'], 1)
+                self.leer_pdf(out_nombre, 'FD_C')
+                b.add(c[out_nombre], 1)
+                # FD_ANT: 1 tras un `<` suelto, 2 tras un `>` suelto
+                for ch, marca in ((60, 1), (62, 2)):
+                    self.igual('FD_C', ch, 'F1')
+
+                    def es(marca=marca):
+                        self.igual('FD_ANT', marca, 'F2')
+                        self.no('F2', 'F3')
+
+                        def par():
+                            b.clear(c['FD_ANT'])
+                            b.clear(c['FD_C'])
+                            if marca == 1:
+                                b.add(c['FD_NIVEL'], 1)
+                            else:
+                                b.sub(c['FD_NIVEL'], 1)
+                                self.es_cero('FD_NIVEL', 'F3')
+                                b.if_(c['F3'], lambda: b.clear(c['FD_SIGUE']))
+                        b.if_(c['F3'], lambda: (b.clear(c['FD_ANT']),
+                                                b.set(c['FD_ANT'], 2 + marca)))
+                        b.if_(c['F2'], par)
+                    b.if_(c['F1'], es)
+                # 3 y 4 son 1 y 2 recién puestos; lo demás borra la marca
+                self.copiar('FD_ANT', 'FD_C')
+                b.clear(c['FD_ANT'])
+                for v in (3, 4):
+                    self.igual('FD_C', v, 'F1')
+                    b.if_(c['F1'], lambda v=v: b.set(c['FD_ANT'], v - 2))
+            b.if_(c['F1'], dentro)
+        b.while_(c['FD_SIGUE'], paso)
+
+    def scan_key_en(self, fin_nombre, *args):
+        """scan_key sin pasar de la posición `fin_nombre`."""
+        self._asegurar_celdas('FD_LEN')
+        self.copiar('LEN', 'FD_LEN')
+        self.copiar(fin_nombre, 'LEN')
+        self.scan_key(*args)
+        self.copiar('FD_LEN', 'LEN')
 
     def emitir_extraer_extgstate_runtime(self, ca_fill, ca_stroke, bm_out,
                                          smask_out, res_cell='RT_RES'):
@@ -6230,9 +6558,7 @@ class Parser:
         las celdas indicadas. Las celdas RT_CA_SET/RT_CA2_SET/RT_BM_SET/
         RT_SM_SET indican que la clave estaba presente: una entrada de
         ExtGState solo cambia los parametros que especifica. RT_SM_NONE=1 si
-        /SMask es /None (o su diccionario declara /S /None). Para Luminosity
-        lee el grupo /G y deja su valor 0..255 en RT_SMVAL (soporta /G
-        indirecto, stream FlateDecode y colores g/rg/RG/G).
+        /SMask es /None. Si es un diccionario, ver emitir_extraer_smask_runtime.
         """
         self._asegurar_celdas(
             'RT_F5', 'RT_F6', 'RT_F7', 'RT_F8', 'RT_T4',
@@ -6248,15 +6574,16 @@ class Parser:
             'RT_SM_T10', 'RT_SM_T11', 'RT_SM_T12', 'RT_SM_T13',
             'RT_SM_T14', 'RT_SM_T15', 'RT_SM_T16', 'RT_SM_T17',
             'RT_SM_T18', 'RT_SM_T19', 'RT_SM_GO', 'RT_SM_FLAG',
-            'RT_SM_FLAG2', 'RT_SM_OUTER', 'RT_SM_DEC', 'RT_SM_DESC')
+            'RT_SM_FLAG2', 'RT_SM_OUTER', 'RT_SM_DEC', 'RT_SM_DESC',
+            'RT_GS_FIN')
         # El lector completo inyecta las celdas RT_* extendidas (prefijo
         # _EXTRA_PARSER_CELLS2); los Parser aislados de pruebas conservan la
         # extraccion clasica sin gastar celdas de estado.
         ext_completo = all(n in self.c for n in (
             'RT_LW_SET', 'RT_LC_V', 'RT_LJ_V', 'RT_ML_M', 'RT_RI_V',
             'RT_OP_V', 'RT_OPF_V', 'RT_OPM_V', 'RT_AIS_V', 'RT_TK_V',
-            'RT_FL_M', 'RT_SA_V', 'RT_D_SET', 'RT_D_N', 'RT_D_S4',
-            'RT_D_M4', 'RT_FONT_SET', 'RT_FONT_SS', 'RT_FONT_SM'))
+            'RT_FL_M', 'RT_SA_V', 'RT_D_SET', 'RT_D_POS', 'RT_LW_8',
+            'RT_FONT_OBJ', 'RT_FONT_SET', 'RT_FONT_SS', 'RT_FONT_SM'))
         b = self.b
         c = self.c
         self.poner('RT_SM_DESC', 0)
@@ -6281,9 +6608,10 @@ class Parser:
 
         def encontrado():
             self.poner('RT_VALIDO', 1)
+            self.fin_de_dict('RT_OBJ', 'RT_GS_FIN')
             for clave, destino, flag in ((b'/ca', ca_fill, 'RT_CA_SET'),
                                          (b'/CA', ca_stroke, 'RT_CA2_SET')):
-                self.scan_key('RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
                 def hay(destino=destino, flag=flag):
                     self.poner(flag, 1)
                     self.emitir_leer_numero_byte_runtime('RT_POS', destino)
@@ -6292,24 +6620,25 @@ class Parser:
             if ext_completo:
                 # --- ExtGState completo (v0.19) -----------------------------
                 def scan_fijo(clave, flag, s_out, m_out):
-                    self.scan_key('RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                    self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
                     def hay():
                         self.poner(flag, 1)
                         self._rt_ext_leer_fijo('RT_POS', s_out, m_out)
                     self.si('RT_FOUND', hay)
                 def scan_bool(clave, flag, v_out):
-                    self.scan_key('RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                    self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
                     def hay():
                         self.poner(flag, 1)
                         self._rt_ext_leer_bool('RT_POS', v_out)
                     self.si('RT_FOUND', hay)
                 def scan_uint(clave, flag, v_out):
-                    self.scan_key('RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                    self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
                     def hay():
                         self.poner(flag, 1)
                         self._rt_ext_leer_entero_en('RT_POS', v_out)
                     self.si('RT_FOUND', hay)
                 scan_fijo(b'/LW', 'RT_LW_SET', 'RT_LW_S', 'RT_LW_M')
+                self.si('RT_LW_SET', lambda: self.copiar('MAT_V8', 'RT_LW_8'))
                 scan_uint(b'/LC', 'RT_LC_SET', 'RT_LC_V')
                 scan_uint(b'/LJ', 'RT_LJ_SET', 'RT_LJ_V')
                 scan_fijo(b'/ML', 'RT_ML_SET', 'RT_ML_S', 'RT_ML_M')
@@ -6321,7 +6650,7 @@ class Parser:
                 scan_bool(b'/TK', 'RT_TK_SET', 'RT_TK_V')
                 scan_bool(b'/SA', 'RT_SA_SET', 'RT_SA_V')
                 # /RI: nombre de intención de color
-                self.scan_key('RT_OBJ', b'/RI', b'endobj', 'RT_POS', 'RT_FOUND')
+                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/RI', b'endobj', 'RT_POS', 'RT_FOUND')
                 def hay_ri():
                     self.poner('RT_RI_SET', 1)
                     self.poner('RT_RI_V', 0)
@@ -6343,13 +6672,14 @@ class Parser:
                     self.si('RT_F1', barra)
                 self.si('RT_FOUND', hay_ri)
                 # /D: array de intervalos + fase
-                self.scan_key('RT_OBJ', b'/D', b'endobj', 'RT_POS', 'RT_FOUND')
+                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/D', b'endobj', 'RT_POS', 'RT_FOUND')
                 def hay_d():
-                    self.poner('RT_D_SET', 1)
-                    self._rt_ext_leer_dash('RT_POS')
+                    self.saltar_ws('RT_POS')
+                    self.consumir_palabra('RT_POS', b'[', 'RT_D_SET')
+                    self.copiar('RT_POS', 'RT_D_POS')
                 self.si('RT_FOUND', hay_d)
-                # /Font [ nombre tamaño ]
-                self.scan_key('RT_OBJ', b'/Font', b'endobj', 'RT_POS', 'RT_FOUND')
+                # /Font [ referencia tamaño ]
+                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/Font', b'endobj', 'RT_POS', 'RT_FOUND')
                 def hay_font():
                     self.poner('RT_FONT_SET', 0)
                     self.saltar_ws('RT_POS')
@@ -6358,23 +6688,19 @@ class Parser:
                     def abre():
                         b.add(c['RT_POS'], 1)
                         self.saltar_ws('RT_POS')
-                        self.leer_pdf('RT_POS', 'RT_C')
-                        self.igual('RT_C', 47, 'RT_F1')
-                        def nombre():
-                            b.add(c['RT_POS'], 1)
-                            self.consumir_nombre_mod251(
-                                'RT_POS', 'RT_FONT_LEN', 'RT_FONT_HASH', 'RT_OK')
-                            def ok_nom():
-                                self.saltar_ws('RT_POS')
-                                self._rt_ext_leer_fijo('RT_POS', 'RT_FONT_SS',
-                                                       'RT_FONT_SM')
-                                self.poner('RT_FONT_SET', 1)
-                            self.si('RT_OK', ok_nom)
-                        self.si('RT_F1', nombre)
+                        self.parsear_ref('RT_POS', 'DO_N', 'DO_OK')
+
+                        def es_ref():
+                            self.buscar_off('DO_N', 'RT_FONT_OBJ',
+                                            'RT_FONT_SET')
+                            self._rt_ext_leer_fijo('RT_POS', 'RT_FONT_SS',
+                                                   'RT_FONT_SM')
+                            self.copiar('MAT_V8', 'RT_FONT_SM')
+                        self.si('DO_OK', es_ref)
                     self.si('RT_F1', abre)
                 self.si('RT_FOUND', hay_font)
             # /BM: nombre o array; se elige el primero soportado.
-            self.scan_key('RT_OBJ', b'/BM', b'endobj', 'RT_POS', 'RT_FOUND')
+            self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/BM', b'endobj', 'RT_POS', 'RT_FOUND')
             def hay_bm():
                 self.poner('RT_BM_SET', 1)
                 self.poner(bm_out, 0)
@@ -6386,7 +6712,8 @@ class Parser:
                 self.si('RT_F1', abre)
                 self.poner('RT_CNT', 16)
                 self.poner('RT_SM_W', 0)
-                nombres_bm = ((b'Normal', 0), (b'Multiply', 1),
+                nombres_bm = ((b'Normal', 0), (b'Compatible', 0),
+                              (b'Multiply', 1),
                               (b'Screen', 2), (b'Overlay', 3),
                               (b'Darken', 4), (b'Lighten', 5),
                               (b'ColorDodge', 6), (b'ColorBurn', 7),
@@ -6440,7 +6767,7 @@ class Parser:
                 b.while_(c['RT_CNT'], paso_bm)
             self.si('RT_FOUND', hay_bm)
             # /SMask
-            self.scan_key('RT_OBJ', b'/SMask', b'endobj', 'RT_POS', 'RT_FOUND')
+            self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/SMask', b'endobj', 'RT_POS', 'RT_FOUND')
             def hay_smask():
                 self.poner('RT_SM_SET', 1)
                 self.poner('RT_SM_NONE', 0)
@@ -6467,8 +6794,7 @@ class Parser:
                                              'RT_OK2')
                     def ok():
                         self.emitir_pos_objeto_runtime('RT_SMPOS')
-                        self.emitir_extraer_smask_valor_runtime(
-                            'RT_SMPOS', 'RT_SMVAL')
+                        self.emitir_extraer_smask_runtime('RT_SMPOS')
                     self.si('RT_OK2', ok)
                 self.si('RT_F2', objeto_smask)
                 def anula():
@@ -6478,580 +6804,100 @@ class Parser:
         self.si('RT_OK', encontrado)
         self.poner('RT_OK', 0)
 
-    def emitir_extraer_smask_valor_runtime(self, pos_cell='RT_SMPOS',
-                                           out_cell='RT_SMVAL'):
-        """Valor 0..255 de un /SMask /S /Luminosity con grupo /G.
+    def emitir_extraer_smask_runtime(self, pos_cell='RT_SMPOS'):
+        """Lee un diccionario /SMask; quien pinta el grupo /G es el lector.
 
-        Detecta /S /None (deja RT_SM_NONE=1) y /S /Alpha (255). Para
-        /S /Luminosity localiza /G (inline o referencia), descomprime su
-        stream si es /Filter /FlateDecode (hasta SMASK_BUF_MAX bytes) o lo
-        copia tal cual, y recorre numeros y operadores g/G/rg/RG del
-        contenido. Calcula (77R+151G+28B+128)//256. Si no aparece ningun
-        operador de color (sombreados /Sh sh, imagenes, etc.) deja 255 para
-        no anular el objeto; cualquier fallo tambien deja 255.
+        RT_SM_DESC = 1 si hay un /G que ejecutar, con su objeto en RT_SM_OBJ;
+        RT_SMT = 1 luminosidad, 2 alfa; RT_MR, RT_MG y RT_MB, el fondo /BC en
+        RGB (negro si no consta); RT_SM_TR, dónde está el valor de /TR o 0.
         """
-        self._asegurar_celdas(
-            'RT_F5', 'RT_F6', 'RT_F7', 'RT_F8', 'RT_T4',
-            'RT_SMT', 'RT_MR', 'RT_MG', 'RT_MB',
-            'RT_Q0', 'RT_Q1', 'RT_Q2', 'RT_Q3',
-            'RT_SM_NONE', 'RT_SM_OFF', 'RT_SM_LEN', 'RT_SM_SRC',
-            'RT_SM_OBJ', 'RT_SM_DPOS', 'RT_SM_ANY', 'RT_SM_CUR',
-            'RT_SM_W', 'RT_SM_CAP',
-            'RT_SM_T0', 'RT_SM_T1', 'RT_SM_T2', 'RT_SM_T3', 'RT_SM_T4',
-            'RT_SM_T5', 'RT_SM_T6', 'RT_SM_T7', 'RT_SM_T8', 'RT_SM_T9',
-            'RT_SM_T10', 'RT_SM_T11', 'RT_SM_T12', 'RT_SM_T13',
-            'RT_SM_T14', 'RT_SM_T15', 'RT_SM_T16', 'RT_SM_T17',
-            'RT_SM_T18', 'RT_SM_T19', 'RT_SM_GO', 'RT_SM_FLAG',
-            'RT_SM_FLAG2', 'RT_SM_OUTER', 'RT_SM_DEC', 'RT_SM_DESC')
         b = self.b
         c = self.c
-        self.poner('RT_SM_DESC', 0)
-        from pdfparse import SMASK_BUF_BASE, SMASK_BUF_MAX
-        T = ['RT_SM_T%d' % i for i in range(20)]
-        for nm, val in (('C64', 64), ('C96', 96), ('C100', 100),
-                        ('C123', 123)):
-            self.poner(nm, val)
-        self.poner(out_cell, 255)
-        self.poner('RT_SMT', 0)
-        self.scan_key(pos_cell, b'/S', b'endobj', 'RT_POS', 'RT_FOUND')
-        def hay_s():
-            self.saltar_ws('RT_POS')
+        self._asegurar_celdas(
+            'RT_SMT', 'RT_MR', 'RT_MG', 'RT_MB', 'RT_Q0', 'RT_Q1', 'RT_Q2',
+            'RT_Q3', 'RT_SM_OBJ', 'RT_SM_DESC', 'RT_SM_FIN', 'RT_SM_NC',
+            'RT_SM_TR')
+        for n in ('RT_SM_TR', 'RT_SM_DESC', 'RT_SM_OBJ', 'RT_MR', 'RT_MG', 'RT_MB'):
+            self.poner(n, 0)
+        self.poner('RT_SMT', 1)
+        self.fin_de_dict(pos_cell, 'RT_SM_FIN')
+
+        def clave(nombre, cuerpo):
+            self.scan_key_en('RT_SM_FIN', pos_cell, nombre, b'endobj',
+                             'RT_POS', 'RT_FOUND')
+            self.si('RT_FOUND', lambda: (self.saltar_ws('RT_POS'), cuerpo()))
+
+        def tipo():
             self.leer_pdf('RT_POS', 'RT_C')
             self.igual('RT_C', 47, 'RT_F1')
+
             def barra():
                 b.add(c['RT_POS'], 1)
-                self.copiar('RT_POS', 'RT_TMP')
-                self.consumir_palabra('RT_TMP', b'Alpha', 'RT_OK')
-                def alpha():
-                    self.poner('RT_SMT', 1)
-                self.si('RT_OK', alpha)
-                self.copiar('RT_POS', 'RT_TMP')
-                self.consumir_palabra('RT_TMP', b'None', 'RT_OK')
-                def none_():
-                    self.poner('RT_SM_NONE', 1)
-                    b.clear(c[out_cell])
-                self.si('RT_OK', none_)
+                self.consumir_palabra('RT_POS', b'Alpha', 'RT_OK')
+                self.si('RT_OK', lambda: self.poner('RT_SMT', 2))
             self.si('RT_F1', barra)
-        self.si('RT_FOUND', hay_s)
+        clave(b'/S', tipo)
 
-        def luminosidad():
-            self.scan_key(pos_cell, b'/G', b'endobj', 'RT_POS', 'RT_FOUND')
-            def hay_g():
-                self.saltar_ws('RT_POS')
-                self.resolver_objeto_pdf('RT_POS', 'RT_OBJ', 'RT_KIND',
-                                         'RT_OK2')
-                def g_ok():
-                    self.emitir_pos_objeto_runtime('RT_SM_OBJ')
-                    self.scan_key('RT_SM_OBJ', b'stream', b'endobj',
-                                  'RT_POS', 'RT_FOUND')
-                    def hay_stream():
-                        self.leer_pdf('RT_POS', 'RT_C')
-                        self.igual('RT_C', 13, 'RT_F1')
-                        def cr():
-                            b.add(c['RT_POS'], 1)
-                            self.leer_pdf('RT_POS', 'RT_C')
-                            self.igual('RT_C', 10, 'RT_F2')
-                            def lf():
-                                b.add(c['RT_POS'], 1)
-                            self.si('RT_F2', lf)
-                        self.si('RT_F1', cr)
-                        self.es_cero('RT_F1', 'RT_F2')
-                        def no_cr():
-                            self.igual('RT_C', 10, 'RT_F3')
-                            def lf2():
-                                b.add(c['RT_POS'], 1)
-                            self.si('RT_F3', lf2)
-                        self.si('RT_F2', no_cr)
-                        self.copiar('RT_POS', 'RT_SM_DPOS')
-                        self.poner('ST_LEN', 0)
-                        self.poner('ST_LOK', 0)
-                        self.leer_longitud_clave('RT_SM_OBJ', 'ST_LEN',
-                                                 'ST_LOK')
-                        def sin_len():
-                            self.poner('ST_LEN', 512)
-                        self.si_cero('ST_LOK', sin_len)
-                        self.poner('RT_SM_CAP', SMASK_BUF_MAX)
-                        self.menor('ST_LEN', 'RT_SM_CAP', 'RT_F1')
-                        def cap():
-                            self.poner('ST_LEN', SMASK_BUF_MAX)
-                        self.si_cero('RT_F1', cap)
-                        self.poner('RT_SM_OFF', 0)
-                        self.poner('RT_SM_LEN', 0)
-                        self.es_flate_simple('RT_SM_OBJ', 'ST_FLATE')
-                        def flate_():
-                            self.copiar('RT_SM_DPOS', 'ST_DPOS')
-                            self._flujo_flate(SMASK_BUF_BASE, 'RT_SM_OFF',
-                                              'RT_SM_LEN',
-                                              max_salida=SMASK_BUF_MAX)
-                        self.si('ST_FLATE', flate_)
-                        def plano_():
-                            self.copiar('RT_SM_DPOS', 'ST_SRC')
-                            self.poner('RT_SM_OFF', 0)
-                            def copia_bucle():
-                                self.leer_pdf('ST_SRC', 'ST_C')
-                                self.dyn_escribir(SMASK_BUF_BASE,
-                                                  'RT_SM_OFF', 'ST_C')
-                                b.add(c['ST_SRC'], 1)
-                                b.add(c['RT_SM_OFF'], 1)
-                                b.sub(c['ST_LEN'], 1)
-                            b.while_(c['ST_LEN'], copia_bucle)
-                            self.copiar('RT_SM_OFF', 'RT_SM_LEN')
-                        self.si_cero('ST_FLATE', plano_)
-                        for n in ('RT_MR', 'RT_MG', 'RT_MB',
-                                  'RT_Q0', 'RT_Q1', 'RT_Q2', 'RT_Q3'):
-                            self.poner(n, 0)
-                        self.poner('RT_SM_ANY', 0)
-                        self.poner('RT_SM_W', 0)
+        def fondo():
+            self.leer_pdf('RT_POS', 'RT_C')
+            self.igual('RT_C', 91, 'RT_F1')
 
-                        def lee_buf(pos, out):
-                            self.dyn_leer(SMASK_BUF_BASE, pos, out)
+            def abre():
+                b.add(c['RT_POS'], 1)
+                self.poner('RT_SM_NC', 0)
+                for i in range(4):
+                    self.poner('RT_Q%d' % i, 0)
+                for i in range(4):
+                    self.leer_num_fijo('RT_POS', 'RT_S', 'RT_M', 'RT_OK')
+                    self.saltar_ws('RT_POS')
 
-                        def salta_ws(pos):
-                            self.poner(T[14], 64)
-                            self.poner(T[11], 1)
-                            def ws_loop():
-                                self.menor(pos, 'RT_SM_LEN', 'RT_SM_FLAG')
-                                def mira():
-                                    lee_buf(pos, T[0])
-                                    self.poner(T[13], 0)
-                                    for chv in (32, 10, 13, 9, 12):
-                                        self.igual(T[0], chv, T[1])
-                                        def marca():
-                                            self.poner(T[13], 1)
-                                        self.si(T[1], marca)
-                                    def avanza():
-                                        b.add(c[pos], 1)
-                                    self.si(T[13], avanza)
-                                    def para():
-                                        self.poner(T[11], 0)
-                                    self.es_cero(T[13], T[12])
-                                    self.si(T[12], para)
-                                self.si('RT_SM_FLAG', mira)
-                                def sin():
-                                    self.poner(T[11], 0)
-                                self.es_cero('RT_SM_FLAG', T[12])
-                                self.si(T[12], sin)
-                                b.sub(c[T[14]], 1)
-                                self.es_cero(T[14], T[12])
-                                self.si(T[12], sin)
-                            b.while_(c[T[11]], ws_loop)
+                    def vale(i=i):
+                        b.add(c['RT_SM_NC'], 1)
+                        self.fijo_a_byte_runtime('RT_S', 'RT_M', 'RT_Q%d' % i)
+                    self.si('RT_OK', vale)
+                RGB = ('RT_MR', 'RT_MG', 'RT_MB')
 
-                        def es_digito(ch, out):
-                            self.menor(ch, 'C48', T[13])
-                            def si_menor():
-                                self.poner(out, 0)
-                            self.si(T[13], si_menor)
-                            self.es_cero(T[13], T[14])
-                            def no_menor():
-                                self.menor(ch, 'C58', T[13])
-                                self.poner(out, 1)
-                                def no():
-                                    self.poner(out, 0)
-                                self.si_cero(T[13], no)
-                            self.si(T[14], no_menor)
+                def gris():
+                    for d in RGB:
+                        self.copiar('RT_Q0', d)
 
-                        def es_letra(ch, out):
-                            self.menor(ch, 'C91', T[13])
-                            self.menor('C64', ch, T[14])
-                            self.y(T[13], T[14], T[15])
-                            self.menor(ch, 'C123', T[13])
-                            self.menor('C96', ch, T[14])
-                            self.y(T[13], T[14], T[12])
-                            self.o(T[15], T[12], out)
+                def rgb():
+                    for i, d in enumerate(RGB):
+                        self.copiar('RT_Q%d' % i, d)
 
-                        def es_alnum(ch, out):
-                            es_digito(ch, T[16])
-                            es_letra(ch, T[17])
-                            self.o(T[16], T[17], out)
+                def cmyk():
+                    # 255 - min(255, c + k)
+                    for i, d in enumerate(RGB):
+                        self.sumar('RT_Q3', 'RT_Q%d' % i)
+                        self.menor('RT_Q%d' % i, 'C255', 'RT_F2')
 
-                        def peek(pos, off, out):
-                            self.poner(T[13], 0)
-                            self.copiar(pos, T[13])
-                            for _ in range(off):
-                                b.add(c[T[13]], 1)
-                            self.menor(T[13], 'RT_SM_LEN', T[14])
-                            self.poner(out, 0)
-                            def lee():
-                                lee_buf(T[13], out)
-                            self.si(T[14], lee)
+                        def resta(i=i, d=d):
+                            self.poner(d, 255)
+                            self.restar(d, 'RT_Q%d' % i)
+                        self.si('RT_F2', resta)
+                for n, f in ((1, gris), (3, rgb), (4, cmyk)):
+                    self.igual('RT_SM_NC', n, 'RT_F1')
+                    self.si('RT_F1', f)
+            self.si('RT_F1', abre)
+        clave(b'/BC', fondo)
 
-                        def salta_hasta_ws(pos):
-                            self.poner(T[5], 64)
-                            self.poner(T[6], 1)
-                            def loop():
-                                self.menor(pos, 'RT_SM_LEN', 'RT_SM_FLAG')
-                                def mira():
-                                    lee_buf(pos, T[0])
-                                    self.poner(T[13], 0)
-                                    for chv in (32, 10, 13, 9, 12,
-                                                47, 91, 93, 60, 62, 40, 41):
-                                        self.igual(T[0], chv, T[1])
-                                        def marca():
-                                            self.poner(T[13], 1)
-                                        self.si(T[1], marca)
-                                    def para():
-                                        self.poner(T[6], 0)
-                                    self.si(T[13], para)
-                                    def avanza():
-                                        b.add(c[pos], 1)
-                                    self.es_cero(T[13], T[1])
-                                    self.si(T[1], avanza)
-                                self.si('RT_SM_FLAG', mira)
-                                def sin():
-                                    self.poner(T[6], 0)
-                                self.es_cero('RT_SM_FLAG', T[1])
-                                self.si(T[1], sin)
-                                b.sub(c[T[5]], 1)
-                                self.es_cero(T[5], T[1])
-                                self.si(T[1], sin)
-                            b.while_(c[T[6]], loop)
+        def transferencia():
+            self.leer_pdf('RT_POS', 'RT_C')
+            self.igual('RT_C', 47, 'RT_F1')     # /Identity
+            self.si_cero('RT_F1', lambda: self.copiar('RT_POS', 'RT_SM_TR'))
+        clave(b'/TR', transferencia)
 
-                        def skip_word(pos):
-                            b.add(c[pos], 1)
-                            self.poner(T[5], 16)
-                            self.poner(T[6], 1)
-                            def loop():
-                                self.menor(pos, 'RT_SM_LEN', 'RT_SM_FLAG')
-                                def mira():
-                                    lee_buf(pos, T[0])
-                                    es_alnum(T[0], T[18])
-                                    def toma():
-                                        b.add(c[pos], 1)
-                                    self.si(T[18], toma)
-                                    def para():
-                                        self.poner(T[6], 0)
-                                    self.es_cero(T[18], T[19])
-                                    self.si(T[19], para)
-                                self.si('RT_SM_FLAG', mira)
-                                def sin():
-                                    self.poner(T[6], 0)
-                                self.es_cero('RT_SM_FLAG', T[19])
-                                self.si(T[19], sin)
-                                b.sub(c[T[5]], 1)
-                                self.es_cero(T[5], T[19])
-                                self.si(T[19], sin)
-                            b.while_(c[T[6]], loop)
+        def grupo():
+            self.resolver_objeto_pdf('RT_POS', 'RT_SM_OBJ', 'RT_KIND',
+                                     'RT_OK2')
 
-                        def parse_numero(pos, out_byte):
-                            salta_ws(pos)
-                            self.poner(T[6], 0)       # signo
-                            self.poner(T[2], 0)       # parte entera
-                            self.poner(T[3], 0)       # fraccion
-                            self.poner(T[4], 0)       # digitos frac
-                            self.poner(T[5], 0)       # punto visto
-                            self.poner(T[7], 1)       # activo
-                            self.poner('RT_SM_FLAG', 0)
-                            self.menor(pos, 'RT_SM_LEN', 'RT_SM_FLAG')
-                            def signo():
-                                lee_buf(pos, T[0])
-                                self.igual(T[0], 45, T[15])
-                                def menos():
-                                    self.poner(T[6], 1)
-                                    b.add(c[pos], 1)
-                                self.si(T[15], menos)
-                                self.igual(T[0], 43, T[15])
-                                def mas_():
-                                    b.add(c[pos], 1)
-                                self.si(T[15], mas_)
-                            self.si('RT_SM_FLAG', signo)
-                            for _ in range(8):
-                                def un_paso():
-                                    self.poner('RT_SM_FLAG', 0)
-                                    self.menor(pos, 'RT_SM_LEN', 'RT_SM_FLAG')
-                                    def con_byte():
-                                        lee_buf(pos, T[0])
-                                        es_digito(T[0], T[1])
-                                        def digito():
-                                            b.sub(c[T[0]], 48)
-                                            def entero():
-                                                self.poner(T[15], 0)
-                                                for _ in range(10):
-                                                    self.sumar(T[2], T[15])
-                                                self.poner(T[2], 0)
-                                                self.sumar(T[15], T[2])
-                                                self.sumar(T[0], T[2])
-                                                b.add(c[pos], 1)
-                                                self.menor('C100', T[2], T[15])
-                                                def capa():
-                                                    self.poner(T[2], 100)
-                                                self.si(T[15], capa)
-                                            def fraccion():
-                                                self.menor(T[4], 'C3', T[15])
-                                                def acumula():
-                                                    self.poner(T[13], 0)
-                                                    for _ in range(10):
-                                                        self.sumar(T[3], T[13])
-                                                    self.poner(T[3], 0)
-                                                    self.sumar(T[13], T[3])
-                                                    self.sumar(T[0], T[3])
-                                                    b.add(c[T[4]], 1)
-                                                    b.add(c[pos], 1)
-                                                self.si(T[15], acumula)
-                                            self.es_cero(T[5], T[15])
-                                            self.si(T[15], entero)
-                                            self.es_cero(T[5], T[15])
-                                            self.si_cero(T[15], fraccion)
-                                        self.si(T[1], digito)
-                                        def no_dig():
-                                            self.igual(T[0], 46, 'RT_SM_FLAG')
-                                            def punto():
-                                                self.es_cero(T[5], T[15])
-                                                def marca():
-                                                    self.poner(T[5], 1)
-                                                    b.add(c[pos], 1)
-                                                self.si(T[15], marca)
-                                                def ya_punto():
-                                                    self.poner(T[7], 0)
-                                                self.es_cero(T[5], 'RT_SM_FLAG2')
-                                                self.si('RT_SM_FLAG2', ya_punto)
-                                            self.si('RT_SM_FLAG', punto)
-                                            def otro():
-                                                self.poner(T[7], 0)
-                                            self.es_cero('RT_SM_FLAG', T[15])
-                                            self.si(T[15], otro)
-                                        self.si_cero(T[1], no_dig)
-                                    def sin_byte():
-                                        self.poner(T[7], 0)
-                                    self.si('RT_SM_FLAG', con_byte)
-                                    self.es_cero('RT_SM_FLAG', T[15])
-                                    self.si(T[15], sin_byte)
-                                self.si(T[7], un_paso)
-                            self.poner(out_byte, 0)
-                            self.es_cero(T[6], T[15])
-                            def positivo():
-                                def con_entera():
-                                    self.poner(out_byte, 255)
-                                def solo_frac():
-                                    self.poner(T[7], 0)
-                                    for _ in range(256):
-                                        self.sumar(T[3], T[7])
-                                    self.poner(T[9], 1)
-                                    for ndv in (1, 2, 3):
-                                        self.igual(T[4], ndv, T[15])
-                                        def den(ndv=ndv):
-                                            self.poner(T[9], 10 ** ndv)
-                                        self.si(T[15], den)
-                                    self.poner(T[8], 0)
-                                    self.poner('RT_SM_CUR', 1)
-                                    def divide():
-                                        self.menor(T[7], T[9], T[15])
-                                        def para():
-                                            b.clear(c['RT_SM_CUR'])
-                                        self.si(T[15], para)
-                                        def resta():
-                                            self.restar(T[7], T[9])
-                                            b.add(c[T[8]], 1)
-                                        self.es_cero(T[15], T[10])
-                                        self.si(T[10], resta)
-                                        self.menor('C255', T[8], T[15])
-                                        def tope():
-                                            self.poner(T[8], 255)
-                                            b.clear(c['RT_SM_CUR'])
-                                        self.si(T[15], tope)
-                                    b.while_(c['RT_SM_CUR'], divide)
-                                    self.poner(out_byte, 0)
-                                    self.sumar(T[8], out_byte)
-                                self.si(T[2], con_entera)
-                                self.es_cero(T[2], T[13])
-                                self.si(T[13], solo_frac)
-                            self.si(T[15], positivo)
-
-                        # Bucle de tokens del contenido del grupo.
-                        self.poner('RT_POS', 0)
-                        self.poner('RT_SM_GO', 1)
-                        def token_paso():
-                            salta_ws('RT_POS')
-                            self.poner('RT_SM_OUTER', 0)
-                            self.menor('RT_POS', 'RT_SM_LEN', 'RT_SM_OUTER')
-                            def dentro():
-                                lee_buf('RT_POS', T[0])
-                                es_digito(T[0], T[1])
-                                self.igual(T[0], 43, T[2])
-                                self.igual(T[0], 45, T[3])
-                                self.igual(T[0], 46, T[4])
-                                self.poner('RT_SM_DEC', 0)
-                                self.o('RT_SM_DEC', T[1], 'RT_SM_DEC')
-                                self.o('RT_SM_DEC', T[2], 'RT_SM_DEC')
-                                self.o('RT_SM_DEC', T[3], 'RT_SM_DEC')
-                                self.o('RT_SM_DEC', T[4], 'RT_SM_DEC')
-                                def numerico():
-                                    parse_numero('RT_POS', T[11])
-                                    self.poner(T[13], 0)
-                                    self.sumar('RT_Q1', T[13])
-                                    self.poner('RT_Q2', 0)
-                                    self.sumar(T[13], 'RT_Q2')
-                                    self.poner(T[13], 0)
-                                    self.sumar('RT_Q0', T[13])
-                                    self.poner('RT_Q1', 0)
-                                    self.sumar(T[13], 'RT_Q1')
-                                    self.poner('RT_Q0', 0)
-                                    self.sumar(T[11], 'RT_Q0')
-                                    self.poner('RT_SM_W', 1)
-                                def resto():
-                                    self.igual(T[0], 47, 'RT_SM_FLAG')
-                                    def nombre():
-                                        b.add(c['RT_POS'], 1)
-                                        salta_hasta_ws('RT_POS')
-                                        self.poner('RT_SM_W', 0)
-                                    self.si('RT_SM_FLAG', nombre)
-                                    def no_nombre():
-                                        self.igual(T[0], 40, 'RT_SM_FLAG')
-                                        self.igual(T[0], 60, T[14])
-                                        self.o('RT_SM_FLAG', T[14], 'RT_SM_FLAG')
-                                        def cadena():
-                                            b.add(c['RT_POS'], 1)
-                                            self.poner(T[5], 128)
-                                            self.poner(T[6], 1)
-                                            def salta_cad():
-                                                self.poner('RT_SM_FLAG2', 0)
-                                                self.menor('RT_POS', 'RT_SM_LEN', 'RT_SM_FLAG2')
-                                                def mira():
-                                                    lee_buf('RT_POS', T[1])
-                                                    b.add(c['RT_POS'], 1)
-                                                    self.igual(T[1], 41, T[2])
-                                                    self.igual(T[1], 62, T[3])
-                                                    self.o(T[2], T[3], T[4])
-                                                    def para():
-                                                        self.poner(T[6], 0)
-                                                    self.si(T[4], para)
-                                                self.si('RT_SM_FLAG2', mira)
-                                                def sin():
-                                                    self.poner(T[6], 0)
-                                                self.es_cero('RT_SM_FLAG2', T[13])
-                                                self.si(T[13], sin)
-                                                b.sub(c[T[5]], 1)
-                                                self.es_cero(T[5], T[13])
-                                                self.si(T[13], sin)
-                                            b.while_(c[T[6]], salta_cad)
-                                            self.poner('RT_SM_W', 0)
-                                        self.si('RT_SM_FLAG', cadena)
-                                        def no_cad():
-                                            es_letra(T[0], 'RT_SM_FLAG')
-                                            def palabra():
-                                                self.poner('RT_SM_FLAG2', 0)
-                                                self.igual(T[0], 103, T[1])
-                                                self.igual(T[0], 71, T[2])
-                                                self.o(T[1], T[2], 'RT_SM_FLAG')
-                                                def gray():
-                                                    peek('RT_POS', 1, T[10])
-                                                    es_alnum(T[10], T[18])
-                                                    def no_al():
-                                                        self.poner('RT_MR', 0)
-                                                        self.sumar('RT_Q0', 'RT_MR')
-                                                        self.poner('RT_MG', 0)
-                                                        self.sumar('RT_Q0', 'RT_MG')
-                                                        self.poner('RT_MB', 0)
-                                                        self.sumar('RT_Q0', 'RT_MB')
-                                                        self.poner('RT_SM_ANY', 1)
-                                                        b.add(c['RT_POS'], 1)
-                                                        self.poner('RT_SM_W', 0)
-                                                        self.poner('RT_SM_FLAG2', 1)
-                                                    self.es_cero(T[18], T[19])
-                                                    self.si(T[19], no_al)
-                                                self.si('RT_SM_FLAG', gray)
-                                                def no_gray():
-                                                    self.igual(T[0], 114, 'RT_SM_FLAG')
-                                                    def rgb():
-                                                        peek('RT_POS', 1, T[10])
-                                                        self.igual(T[10], 103, T[2])
-                                                        self.igual(T[10], 71, T[3])
-                                                        self.o(T[2], T[3], T[4])
-                                                        def dos():
-                                                            peek('RT_POS', 2, T[10])
-                                                            es_alnum(T[10], T[18])
-                                                            def no_al():
-                                                                self.poner('RT_MR', 0)
-                                                                self.sumar('RT_Q2', 'RT_MR')
-                                                                self.poner('RT_MG', 0)
-                                                                self.sumar('RT_Q1', 'RT_MG')
-                                                                self.poner('RT_MB', 0)
-                                                                self.sumar('RT_Q0', 'RT_MB')
-                                                                self.poner('RT_SM_ANY', 1)
-                                                                b.add(c['RT_POS'], 2)
-                                                                self.poner('RT_SM_W', 0)
-                                                                self.poner('RT_SM_FLAG2', 1)
-                                                            self.es_cero(T[18], T[19])
-                                                            self.si(T[19], no_al)
-                                                        self.si(T[4], dos)
-                                                    self.si('RT_SM_FLAG', rgb)
-                                                self.es_cero('RT_SM_FLAG', T[13])
-                                                self.si(T[13], no_gray)
-                                                self.es_cero('RT_SM_FLAG2', T[13])
-                                                def no_exito():
-                                                    skip_word('RT_POS')
-                                                    self.poner('RT_SM_W', 0)
-                                                self.si(T[13], no_exito)
-                                            self.si('RT_SM_FLAG', palabra)
-                                            def no_letra():
-                                                b.add(c['RT_POS'], 1)
-                                                self.poner('RT_SM_W', 0)
-                                            self.es_cero('RT_SM_FLAG', T[13])
-                                            self.si(T[13], no_letra)
-                                        self.si_cero('RT_SM_FLAG', no_cad)
-                                    self.si_cero('RT_SM_FLAG', no_nombre)
-                                self.si('RT_SM_DEC', numerico)
-                                self.es_cero('RT_SM_DEC', T[13])
-                                self.si(T[13], resto)
-                            self.si('RT_SM_OUTER', dentro)
-                            self.es_cero('RT_SM_OUTER', T[14])
-                            def fuera():
-                                b.clear(c['RT_SM_GO'])
-                            self.si(T[14], fuera)
-
-                        self.poner('RT_F5', 8192)
-                        def paso_bucle():
-                            self.poner('RT_SM_FLAG2', 0)
-                            self.menor('RT_POS', 'RT_SM_LEN', 'RT_SM_FLAG2')
-                            def dentro():
-                                token_paso()
-                            self.si('RT_SM_FLAG2', dentro)
-                            b.sub(c['RT_F5'], 1)
-                            self.es_cero('RT_F5', T[13])
-                            def para():
-                                b.clear(c['RT_SM_GO'])
-                            self.si(T[13], para)
-                        b.while_(c['RT_SM_GO'], paso_bucle)
-                        def hay_color():
-                            self.poner(T[7], 0)
-                            for can, w in (('RT_MR', 77), ('RT_MG', 151),
-                                           ('RT_MB', 28)):
-                                for _ in range(w):
-                                    self.sumar(can, T[7])
-                            b.add(c[T[7]], 128)
-                            self.poner(T[8], 0)
-                            self.poner('RT_SM_CUR', 1)
-                            def div():
-                                self.menor(T[7], 'C256', T[15])
-                                def para():
-                                    b.clear(c['RT_SM_CUR'])
-                                self.si(T[15], para)
-                                def resta():
-                                    b.sub(c[T[7]], 256)
-                                    b.add(c[T[8]], 1)
-                                self.es_cero(T[15], T[10])
-                                self.si(T[10], resta)
-                            b.while_(c['RT_SM_CUR'], div)
-                            b.clear(c[out_cell])
-                            self.sumar(T[8], out_cell)
-                        self.si('RT_SM_ANY', hay_color)
-                        # Tras consumir los colores (RT_Q/MR/MG/MB ya no se
-                        # usan), buscar /Nombre sh y crear descriptor SMask.
-                        # Solo si el /G no fue un relleno solido (sin
-                        # operadores de color): /Nombre sh.
-                        self.es_cero('RT_SM_ANY', 'IFC')
-                        def solo_sombreado():
-                            import smask_parser as _smsp
-                            _smsp.emitir_extraer_smask_gradiente_runtime(
-                                self, g_obj='RT_SM_OBJ', out_desc='RT_SM_DESC')
-                        b.if_(c['IFC'], solo_sombreado)
-                    self.si('RT_FOUND', hay_stream)
-                self.si('RT_OK2', g_ok)
-            self.si('RT_FOUND', hay_g)
-
-        self.si_cero('RT_SMT', luminosidad)
-        for n in ('RT_F1', 'RT_F2', 'RT_F3', 'RT_F4', 'RT_F5', 'RT_F6',
-                  'RT_F7', 'RT_F8', 'RT_OK', 'RT_OK2', 'RT_FOUND',
-                  'RT_POS', 'RT_TMP', 'RT_S', 'RT_M'):
+            def ok():       # un stream siempre es indirecto
+                self.es_cero('RT_KIND', 'RT_F1')
+                self.si('RT_F1', lambda: self.poner('RT_SM_DESC', 1))
+            self.si('RT_OK2', ok)
+        clave(b'/G', grupo)
+        for n in ('RT_F1', 'RT_F2', 'RT_OK', 'RT_OK2', 'RT_FOUND', 'RT_POS',
+                  'RT_S', 'RT_M'):
             b.clear(c[n])
 
     def emitir_extraer_colorspace_runtime(self, tipo_out, ncomp_out,
@@ -7062,7 +6908,7 @@ class Parser:
         6=Pattern (Lab/CalRGB salen como 1 por compatibilidad historica).
         `ncomp_out` = componentes esperados; `valido_out` = 1 si se resolvio.
         Ademas deja en RT_CS_DESC la posicion del descriptor PDF para que
-        `color_bf_runtime.aplicar_colorspace_runtime` evalue en runtime la
+        `funcion_lee` evalue en runtime la
         paleta Indexed, la tintTransform Type2/Type4 (Separation/DeviceN) y
         la conversion Lab -> sRGB.
         """
@@ -7074,7 +6920,7 @@ class Parser:
         b.clear(c[valido_out])
         b.clear(c['RT_CS_DESC'])
         # /Pattern directo (no suele estar en /ColorSpace recurso)
-        self.coincide_nombre_mod251('Pattern', 'RT_F1')
+        self.coincide_nombre('Pattern', 'RT_F1')
         def es_pattern_directo():
             self.poner(tipo_out, 6)
             self.poner(ncomp_out, 3)
@@ -7190,9 +7036,9 @@ class Parser:
                     for nombre in nombres:
                         self.copiar('RT_F5', 'RT_NHASH')
                         self.copiar('RT_F6', 'RT_NLEN')
-                        self.coincide_nombre_mod251(nombre, 'RT_F1')
+                        self.coincide_nombre(nombre, 'RT_F1')
                         def intenta(clave=clave, tipo=tipo, ncomp=ncomp):
-                            self.poner('RT_NHASH', self._hash251_nombre(clave))
+                            self.poner('RT_NHASH', resumen_nombre(clave))
                             self.poner('RT_NLEN', len(clave))
                             self.emitir_localizar_recurso_runtime(
                                 b'ColorSpace', res_cell)
@@ -7242,7 +7088,7 @@ class Parser:
         """dest = entero tras la clave del diccionario (o defecto)."""
         b = self.b
         self.poner(dest, defecto)
-        self.scan_key(dict_pos, clave, b'stream', 'RT_SH1', 'RT_SH14')
+        self.scan_key_dict(dict_pos, clave, 'RT_SH1', 'RT_SH14')
         def hay():
             self.saltar_ws('RT_SH1')
             self.leer_entero('RT_SH1', dest, 'RT_SH3', decimales=False)
@@ -7289,8 +7135,7 @@ class Parser:
         b = self.b
         c = self.c
         self.poner(out_ncomp, 3)
-        self.scan_key(dict_pos, b'/ColorSpace', b'stream', 'RT_SH1',
-                      'RT_SH14')
+        self.scan_key_dict(dict_pos, b'/ColorSpace', 'RT_SH1', 'RT_SH14')
         def hay():
             self.saltar_ws('RT_SH1')
             self.leer_pdf('RT_SH1', 'RT_SH25')
@@ -7675,7 +7520,7 @@ class Parser:
         self.poner('ML_FLAG', 1)
         # cota de longitud: la cola de PDF_BASE aloja los buffers de malla
         self.poner('ML_TMP', int(PDF_MAX) + 1)
-        self.menor('LEN', 'ML_TMP', 'ML_TMP2')
+        self.menor('LENR', 'ML_TMP', 'ML_TMP2')
         self.y('ML_FLAG', 'ML_TMP2', 'ML_FLAG')
         self._rt_sh_clave_ncomp(dict_pos, 'RT_SH7')
         self._rt_sh_clave_entero(dict_pos, b'/ShadingType', 'RT_SH5', 2)
@@ -7765,9 +7610,9 @@ class Parser:
                 def sin_len(): self.poner('ST_LEN', 0)
                 self.si_cero('ST_LOK', sin_len)
                 # acotar a los bytes que quedan en el PDF
-                self.menor('ST_DPOS', 'LEN', 'ML_FLAG')
+                self.menor('ST_DPOS', 'LENR', 'ML_FLAG')
                 def con_dpos():
-                    self.copiar('LEN', 'LIM1')
+                    self.copiar('LENR', 'LIM1')
                     self.restar('LIM1', 'ST_DPOS')
                     self.menor('LIM1', 'ST_LEN', 'ML_TMP')
                     def cap(): self.copiar('LIM1', 'ST_LEN')
@@ -7876,7 +7721,8 @@ class Parser:
         """Lee un numero PDF con decimales como coma fija 8.8 con signo.
 
         out_s = 0/1 (signo), out_m = magnitud en 1/256 (Q8.8), ok=1 si hay
-        digitos.  Acepta hasta tres decimales y redondea al 1/256 inferior.
+        digitos.  Usa tres decimales y redondea al 1/256 inferior; el valor
+        con ocho decimales queda en MAT_V8 (en 1/10^8, sin signo).
         Deja pos en el primer byte no consumido (espacio o delimitador).
         """
         b = self.b
@@ -7887,6 +7733,9 @@ class Parser:
         self.poner('MAT_FRAC', 0)
         self.poner('MAT_CNT', 0)
         self.poner('MAT_ANY', 0)
+        self._asegurar_celdas('MAT_V8', 'MAT_D8')
+        self.poner('MAT_V8', 0)
+        self.poner('MAT_D8', 8)
         self.leer_pdf(pos_nombre, 'DO_C')
         self.igual('DO_C', 45, 'F1')
         def menos():
@@ -7908,6 +7757,7 @@ class Parser:
                 b.copy(c['DO_C'], c['MAT_DIG'], c['T4'])
                 b.sub(c['MAT_DIG'], 48)
                 self.mul10_sumar('MAT_INT', 'MAT_DIG')
+                self.mul10_sumar('MAT_V8', 'MAT_DIG')
                 self.poner('MAT_ANY', 1)
                 b.add(c[pos_nombre], 1)
                 b.set(c['DO_SCAN'], 1)
@@ -7922,24 +7772,28 @@ class Parser:
             b.set(c['DO_SCAN'], 1)
             def frac_loop():
                 b.clear(c['DO_SCAN'])
-                self.menor('MAT_CNT', 'C3', 'F2') if False else None
-                # comparar MAT_CNT < 3 con una celda constante C32? usamos temp
-                self.poner('MAT_TMP', 3)
-                self.menor('MAT_CNT', 'MAT_TMP', 'F2')
-                def dentro():
-                    self.leer_pdf(pos_nombre, 'DO_C')
-                    self.es_digito('DO_C', 'X_OK')
-                    def dig():
-                        b.clear(c['MAT_DIG'])
-                        b.copy(c['DO_C'], c['MAT_DIG'], c['T4'])
-                        b.sub(c['MAT_DIG'], 48)
+                self.leer_pdf(pos_nombre, 'DO_C')
+                self.es_digito('DO_C', 'X_OK')
+                def dig():
+                    b.clear(c['MAT_DIG'])
+                    b.copy(c['DO_C'], c['MAT_DIG'], c['T4'])
+                    b.sub(c['MAT_DIG'], 48)
+                    self.poner('MAT_TMP', 3)
+                    self.menor('MAT_CNT', 'MAT_TMP', 'F2')
+                    def primeros():
                         self.mul10_sumar('MAT_FRAC', 'MAT_DIG')
                         b.add(c['MAT_CNT'], 1)
-                        self.poner('MAT_ANY', 1)
-                        b.add(c[pos_nombre], 1)
-                        b.set(c['DO_SCAN'], 1)
-                    b.if_(c['X_OK'], dig)
-                b.if_(c['F2'], dentro)
+                    b.if_(c['F2'], primeros)
+                    def cabe():
+                        self.mul10_sumar('MAT_V8', 'MAT_DIG')
+                        b.sub(c['MAT_D8'], 1)
+                    self.si('MAT_D8', cabe)
+                    # los que no caben también se consumen: si no, se leerían
+                    # como el número siguiente
+                    self.poner('MAT_ANY', 1)
+                    b.add(c[pos_nombre], 1)
+                    b.set(c['DO_SCAN'], 1)
+                b.if_(c['X_OK'], dig)
             b.while_(c['DO_SCAN'], frac_loop)
             # rellenar a 3 digitos
             for _ in range(3):
@@ -7951,6 +7805,11 @@ class Parser:
                     b.add(c['MAT_CNT'], 1)
                 b.if_(c['F2'], pad)
         b.if_(c['F1'], punto)
+        def rellena():
+            self.poner('MAT_TMP', 0)
+            self.mul10_sumar('MAT_V8', 'MAT_TMP')
+            b.sub(c['MAT_D8'], 1)
+        b.while_(c['MAT_D8'], rellena)
         # convert to fixed: int*256 + (frac*256)//1000
         self.copiar('MAT_INT', 'MAT_M')
         for _ in range(8):
@@ -7995,570 +7854,519 @@ class Parser:
             b.clear(c[n])
 
     # ------------------------------------------------------------------
-    # OCG runtime (ISO 32000-1 8.11): /OCProperties, /Properties y pila
-    # BMC/BDC/EMC.  La tabla de visibles vive en la region lineal OCG_*.
+    # Contenido opcional (ISO 32000-1, 8.11).  La tabla OCG_TAB guarda
+    # 2 * número de objeto + visible en la ranura `número mod OCG_TAB_N`, o en
+    # la primera libre que la siga; 0 es ranura libre.
     # ------------------------------------------------------------------
-    def _ocg_tab_leer(self, idx_nombre, out_nombre):
-        indice.leer_idx(self.b, corredor=OCG_TABLA_CORR,
-                        base=OCG_TABLA_BASE, idx=self.c[idx_nombre],
-                        out=self.c[out_nombre], tmp=OCG_TABLA_TMP)
-
-    def _ocg_tab_escribir(self, idx_nombre, val_nombre):
-        indice.escribir_idx(self.b, corredor=OCG_TABLA_CORR,
-                            base=OCG_TABLA_BASE, idx=self.c[idx_nombre],
-                            val=self.c[val_nombre], tmp=OCG_TABLA_TMP)
-
-    def _ocg_copiar(self, src_nombre, dst_nombre):
-        """dst = src usando T4 como temporal a cero (no OCG_TMP*)."""
-        b = self.b
-        c = self.c
-        b.clear(c['T4'])
-        b.clear(c[dst_nombre])
-        b.copy(c[src_nombre], c[dst_nombre], c['T4'])
-
     def emitir_ocg_init(self):
-        """Limpia el estado OCG de la pagina y deja la tabla vacia."""
+        """Limpia el estado OCG de la página; la tabla se conserva."""
         import ocg as _ocg_mod
-        b = self.b
-        c = self.c
-        _ocg_mod.IntegracionOCGBF(c).emitir_iniciar_bf(b, activo=0,
-                                                       base_on=1)
-        for n in ('OCG_OP_EST', 'OCG_GATE_TMP', 'OCG_TABLA_N', 'OCG_POS',
-                  'OCG_FOUND', 'OCG_CAT_OFF', 'OCG_CAT_OK', 'OCG_OCPROPS',
-                  'OCG_CONFIG', 'OCG_OK', 'OCG_OK2', 'OCG_CFG_POS',
-                  'OCG_REF_NUM', 'OCG_REF_OK', 'OCG_I', 'OCG_IDX', 'OCG_OBJ',
-                  'OCG_VIS', 'OCG_FOUND_TAB', 'OCG_OFF', 'OCG_ADDR',
-                  'OCG_VAL', 'OCG_POL', 'OCG_RECURSOS', 'OCG_PROPS_OFF',
-                  'OCG_PROP_OBJ', 'OCG_PROP_OK', 'OCG_PREV_LEN',
-                  'OCG_PREV_HASH', 'OCG_ANY_ON', 'OCG_ANY_OFF', 'OCG_COUNT',
-                  'OCG_REST', 'OCG_TMPPOS', 'OCG_TMPA', 'OCG_TMPB',
-                  'OCG_TMPC', 'OCG_TMPD', 'OCG_TMPE', 'OCG_TMPF', 'OCG_TMPG',
-                  'OCG_TMPH', 'OCG_PREV2', 'FORM_OCULTO'):
-            if n in c:
-                b.clear(c[n])
-        self.poner('OCG_TABLA_N', 0)
-        self.poner('OCG_ACTIVO', 0)
+        _ocg_mod.IntegracionOCGBF(self.c).emitir_iniciar_bf(
+            self.b, activo=0, base_on=1)
+        for n in ('OCG_PREV_LEN', 'OCG_PREV_HASH', 'OCG_PREV2',
+                  'FORM_OCULTO', 'OCG_ACTIVO'):
+            self.poner(n, 0)
         self.poner('OCG_BASE_ON', 1)
         self.poner('OCG_VISIBLE', 1)
-        self.poner('OCG_TABLA_N', 0)
 
-    def emitir_ocg_vis_objeto(self, offset_nombre, vis_nombre):
-        """vis_nombre = visibilidad (1/0) de un OCG por offset de objeto.
-
-        Por defecto 1 (un objeto que no esta en /OCProperties se considera
-        visible).  Busca el offset en la tabla lineal de OCGs.
-        """
+    def _ocg_ranura(self, num):
+        """OCG_IDX = ranura de `num`; OCG_FOUND_TAB = está; OCG_VAL = visible."""
         b = self.b
         c = self.c
-        self.poner(vis_nombre, 1)
+        self.poner('OCG_OFF', 0)
+        self.sumar(num, 'OCG_OFF')
+        self.sumar(num, 'OCG_OFF')
+        self.copiar(num, 'OCG_IDX')
+        self.poner('OCG_TMPH', OCG_TAB_N)
         self.poner('OCG_FOUND_TAB', 0)
-        self.poner('OCG_I', 0)
-        b.set(c['OCG_COUNT'], 1)
-        def vuelta():
-            b.clear(c['OCG_COUNT'])
-            self.menor('OCG_I', 'OCG_TABLA_N', 'OCG_OK')
-            def dentro():
-                # tabla de pares (offset, visible): indice = 2 * OCG_I
-                self._ocg_copiar('OCG_I', 'OCG_IDX')
-                b.clear(c['T4'])
-                b.copy(c['OCG_I'], c['OCG_IDX'], c['T4'])
-                self._ocg_tab_leer('OCG_IDX', 'OCG_VAL')
-                self.celdas_iguales('OCG_VAL', offset_nombre, 'OCG_OK2')
-                def match():
-                    self.poner('OCG_FOUND_TAB', 1)
+
+        def modulo():
+            self.menor('OCG_IDX', 'OCG_TMPH', 'OCG_OK2')
+            self.no('OCG_OK2', 'OCG_OK')
+        modulo()
+        b.while_(c['OCG_OK'], lambda: (self.restar('OCG_IDX', 'OCG_TMPH'),
+                                       modulo()))
+        b.set(c['OCG_OK'], 1)
+
+        def mira():
+            b.clear(c['OCG_OK'])
+            self.dyn_leer(OCG_TAB, 'OCG_IDX', 'OCG_VAL')
+
+            def ocupada():
+                self.poner('OCG_OK', 1)
+                self.restar('OCG_VAL', 'OCG_OFF')
+                for v in (0, 1):
+                    self.igual('OCG_VAL', v, 'OCG_OK2')
+                    self.si('OCG_OK2', lambda: (
+                        self.poner('OCG_FOUND_TAB', 1),
+                        self.poner('OCG_OK', 0)))
+
+                def otra():
                     b.add(c['OCG_IDX'], 1)
-                    self._ocg_tab_leer('OCG_IDX', vis_nombre)
-                self.si('OCG_OK2', match)
-                self.es_cero('OCG_FOUND_TAB', 'OCG_OK')
-                def sigue():
-                    b.add(c['OCG_I'], 1)
-                    b.set(c['OCG_COUNT'], 1)
-                self.si('OCG_OK', sigue)
-            self.si('OCG_OK', dentro)
-        b.while_(c['OCG_COUNT'], vuelta)
+                    self.celdas_iguales('OCG_IDX', 'OCG_TMPH', 'OCG_OK2')
+                    self.si('OCG_OK2', lambda: self.poner('OCG_IDX', 0))
+                self.si('OCG_OK', otra)
+            self.si('OCG_VAL', ocupada)
+        b.while_(c['OCG_OK'], mira)
 
-    def _ocg_eval_acumula(self):
-        """Parsea una ref de OCG en OCG_EVAL_ARR y acumula su visibilidad.
+    def _ocg_ver(self, num, vis):
+        """vis = estado del grupo `num`; 1 si no está en la tabla."""
+        self._ocg_ranura(num)
+        self.poner(vis, 1)
+        self.si('OCG_FOUND_TAB', lambda: self.copiar('OCG_VAL', vis))
 
-        Deja OCG_EVAL_OK=1 si la referencia se parseo (y avanza
-        OCG_EVAL_ARR); 0 si no.  Acumula en OCG_EVAL_ANY/ALL/ANYOFF/ALLOFF
-        y OCG_EVAL_COUNT.
+    def _ocg_fijar(self, num, vis):
+        """Apunta el estado `vis` (celda, 0 o 1) del grupo `num`."""
+        def hay_num():
+            self._ocg_ranura(num)
+
+            def nueva():
+                self.poner('OCG_TMPH', OCG_TAB_N - 1000)
+                self.menor('OCG_TABLA_N', 'OCG_TMPH', 'OCG_FOUND_TAB')
+                self.si('OCG_FOUND_TAB',
+                        lambda: self.b.add(self.c['OCG_TABLA_N'], 1))
+            self.si_cero('OCG_FOUND_TAB', nueva)
+
+            def escribe():
+                self.sumar(vis, 'OCG_OFF')
+                self.dyn_escribir(OCG_TAB, 'OCG_IDX', 'OCG_OFF')
+            self.si('OCG_FOUND_TAB', escribe)
+        self.si(num, hay_num)
+
+    def _ocg_objeto(self, num, pos, ok):
+        """pos = valor del objeto `num`; ok = 0 si no existe."""
+        self.buscar_off(num, 'RV_X', ok)
+        self.si(ok, lambda: self._saltar_cabecera_obj('RV_X', pos, ok))
+
+    def _ocg_lista(self, pos, num, accion, pref):
+        """accion() por cada referencia de la lista que hay en `pos`.
+
+        Vale un array, la referencia a un array o un solo grupo; lo que no sea
+        una referencia (null, por ejemplo) se salta.
         """
         b = self.b
         c = self.c
-        self.parsear_ref('OCG_EVAL_ARR', 'OCG_EVAL_REF', 'OCG_EVAL_OK')
-        def ok_ref():
-            self.buscar_off('OCG_EVAL_REF', 'OCG_EVAL_OFF', 'OCG_EVAL_TMP')
-            def off_ok():
-                self.emitir_ocg_vis_objeto('OCG_EVAL_OFF', 'OCG_EVAL_V')
-            def off_no():
-                self.poner('OCG_EVAL_V', 1)
-            self.si('OCG_EVAL_TMP', off_ok)
-            self.si_cero('OCG_EVAL_TMP', off_no)
-            b.add(c['OCG_EVAL_COUNT'], 1)
-            self.o('OCG_EVAL_ANY', 'OCG_EVAL_V', 'OCG_EVAL_ANY')
-            self.y('OCG_EVAL_ALL', 'OCG_EVAL_V', 'OCG_EVAL_ALL')
-            self.no('OCG_EVAL_V', 'OCG_EVAL_TMP')
-            self.o('OCG_EVAL_ANYOFF', 'OCG_EVAL_TMP', 'OCG_EVAL_ANYOFF')
-            self.y('OCG_EVAL_ALLOFF', 'OCG_EVAL_TMP', 'OCG_EVAL_ALLOFF')
-        self.si('OCG_EVAL_OK', ok_ref)
+        P, S, CH, F, Q = [pref + x for x in ('P', 'S', 'CH', 'F', 'Q')]
+        self._asegurar_celdas(P, S, CH, F, Q)
+        self.copiar(pos, P)
+        self.poner(S, 0)
+        self.copiar(P, Q)
+        self.parsear_ref(Q, num, F)
 
-    def emitir_ocg_eval_dict(self, dict_pos_nombre, vis_nombre):
-        """Evalua un OCMD (diccionario u objeto) en ``dict_pos_nombre``.
+        def indirecto():
+            self._ocg_objeto(num, P, CH)
 
-        Busca ``/OCGs`` y ``/P`` (``AllOn``, ``AnyOn``, ``AnyOff``, ``AllOff``;
-        por defecto ``AnyOn``).  Cada OCG referenciado se consulta en la tabla
-        lineal por su offset; una referencia que no esta en ``/OCGs`` de
-        ``/OCProperties`` se considera visible (tolerante).  Si no hay
-        ``/OCGs`` deja ``vis_nombre = 1``.  ``/VE`` no se evalua en runtime
-        (queda documentado; el camino Python si lo soporta).
+            def existe():
+                self.leer_pdf(P, CH)
+                self.igual(CH, 91, S)
+                self.si_cero(S, accion)
+            self.si(CH, existe)
+
+        def directo():
+            self.saltar_ws(P)
+            self.leer_pdf(P, CH)
+            self.igual(CH, 91, S)
+        self.si_cero(F, directo)
+        self.si(F, indirecto)
+        self.si(S, lambda: b.add(c[P], 1))
+
+        def elemento():
+            self.saltar_ws(P)
+            self.menor(P, 'LEN', S)
+
+            def dentro():
+                self.leer_pdf(P, CH)
+                self.igual(CH, 93, F)
+                self.si(F, lambda: self.poner(S, 0))
+
+                def lee():
+                    self.copiar(P, Q)
+                    self.parsear_ref(Q, num, F)
+                    self.si_cero(F, lambda: b.add(c[P], 1))
+                    self.si(F, lambda: (self.copiar(Q, P), accion()))
+                self.si(S, lee)
+            self.si(S, dentro)
+        b.while_(c[S], elemento)
+
+    def _ocg_ve(self, pos, vis, ok):
+        """Evalúa la expresión /VE de `pos`: [/And|/Or|/Not operandos…].
+
+        Los operandos son grupos u otras expresiones, directas o indirectas.
+        OCG_VE_* guarda por nivel el operador, lo acumulado y adónde volver.
+        ok = 0 si la expresión no vale o pasa de OCG_VE_MAX niveles.
         """
         b = self.b
         c = self.c
-        self.poner(vis_nombre, 1)
-        self.poner('OCG_EVAL_POL', 0)
-        self.poner('OCG_EVAL_DONE', 0)
-        # /P: nombre de politica (0 AnyOn, 1 AllOn, 2 AnyOff, 3 AllOff)
-        self.scan_key(dict_pos_nombre, b'/P', b'endobj', 'OCG_EVAL_POS',
-                      'OCG_EVAL_FOUND')
-        def hay_p():
-            self.saltar_ws('OCG_EVAL_POS')
-            self.leer_pdf('OCG_EVAL_POS', 'OCG_EVAL_CH')
-            self.igual('OCG_EVAL_CH', 47, 'OCG_EVAL_OK')
-            def barra():
-                b.add(c['OCG_EVAL_POS'], 1)
-                for palabra, pol in ((b'AllOn', 1), (b'AnyOff', 2),
-                                     (b'AllOff', 3)):
+        cel = ['OV_' + x for x in ('P', 'Q', 'D', 'OP', 'ACC', 'RET', 'V',
+                                   'GO', 'HAY', 'AB', 'CH', 'F', 'G', 'NUM')]
+        self._asegurar_celdas(*cel)
+        P, Q, D, OP, ACC, RET, V, GO, HAY, AB, CH, F, G, NUM = cel
+        self.copiar(pos, P)
+        self.poner(D, 0)
+        self.poner(ok, 0)
+        self.poner(GO, 1)
+
+        def corta():
+            self.poner(GO, 0)
+
+        def cierra():
+            self.dyn_leer(OCG_VE_OP, D, OP)
+            self.dyn_leer(OCG_VE_ACC, D, V)
+            self.dyn_leer(OCG_VE_RET, D, RET)
+            b.add(c[P], 1)
+
+            def baja():
+                self.poner(HAY, 1)
+                b.sub(c[D], 1)
+                self.si(RET, lambda: self.copiar(RET, P))
+            self.si_cero(D, corta)
+            self.si_cero(OP, corta)
+            self.si(GO, baja)
+
+        def referencia():
+            self.parsear_ref(P, NUM, F)
+
+            def es_ref():
+                self._ocg_ver(NUM, V)
+                self.copiar('OCG_FOUND_TAB', HAY)
+
+                def objeto():
+                    self._ocg_objeto(NUM, Q, F)
+
+                    def existe():
+                        self.leer_pdf(Q, CH)
+                        self.igual(CH, 60, HAY)
+                        self.igual(CH, 91, AB)
+                        self.si(AB, lambda: (self.copiar(P, RET),
+                                             self.copiar(Q, P)))
+                    self.si(F, existe)
+                self.si_cero(HAY, objeto)
+            self.si_cero(F, lambda: b.add(c[P], 1))
+            self.si(F, es_ref)
+
+        def abre():
+            b.add(c[D], 1)
+            b.add(c[P], 1)
+            self.saltar_ws(P)
+            self.poner(OP, 0)
+            self.poner(ACC, 1)
+            for i, palabra in enumerate((b'/And', b'/Or', b'/Not'), 1):
+                self.copiar(P, Q)
+                self.consumir_palabra(Q, palabra, F)
+                self.si(F, lambda i=i: (self.poner(OP, i),
+                                        self.poner(ACC, int(i != 2)),
+                                        self.copiar(Q, P)))
+            self.dyn_escribir(OCG_VE_OP, D, OP)
+            self.dyn_escribir(OCG_VE_ACC, D, ACC)
+            self.dyn_escribir(OCG_VE_RET, D, RET)
+            self.poner(G, OCG_VE_MAX)
+            self.menor(D, G, GO)
+
+        def valor():
+            def fin():
+                self.copiar(V, vis)
+                self.poner(ok, 1)
+                corta()
+
+            def acumula():
+                self.dyn_leer(OCG_VE_OP, D, OP)
+                self.dyn_leer(OCG_VE_ACC, D, ACC)
+                self.igual(OP, 1, F)
+                self.si(F, lambda: self.y(ACC, V, ACC))
+                self.igual(OP, 2, F)
+                self.si(F, lambda: self.o(ACC, V, ACC))
+                self.igual(OP, 3, F)
+                self.si(F, lambda: self.no(V, ACC))
+                self.dyn_escribir(OCG_VE_ACC, D, ACC)
+            self.si(D, acumula)
+            self.si_cero(D, fin)
+
+        def paso():
+            for n in (HAY, AB, RET, V):
+                self.poner(n, 0)
+            self.saltar_ws(P)
+            self.menor(P, 'LEN', GO)
+
+            def dentro():
+                self.leer_pdf(P, CH)
+                self.igual(CH, 91, AB)
+                self.igual(CH, 93, F)
+                self.es_digito(CH, G)
+                self.copiar(AB, OP)
+                self.sumar(F, OP)
+                self.sumar(G, OP)
+                self.si_cero(OP, lambda: b.add(c[P], 1))
+                self.copiar(F, OP)
+                self.si(G, referencia)
+                self.si(OP, cierra)
+                self.si(AB, abre)
+                self.copiar(D, F)
+                self.sumar(HAY, F)
+                self.si_cero(F, corta)
+                self.si(HAY, valor)
+            self.si(GO, dentro)
+        b.while_(c[GO], paso)
+
+    def _ocg_eval_dict(self, pos, vis):
+        """Evalúa el diccionario de `pos`: un OCMD, o un grupo sin estado."""
+        b = self.b
+        c = self.c
+        self._asegurar_celdas('OCG_EVAL_VE')
+        self.poner(vis, 1)
+        self.poner('OCG_EVAL_VE', 0)
+        self.scan_key_dict(pos, b'/VE', 'OCG_EVAL_POS', 'OCG_EVAL_FOUND')
+        self.si('OCG_EVAL_FOUND', lambda: self._ocg_ve(
+            'OCG_EVAL_POS', vis, 'OCG_EVAL_VE'))
+
+        def con_lista():
+            for n in ('OCG_EVAL_POL', 'OCG_EVAL_ANY', 'OCG_EVAL_ANYOFF'):
+                self.poner(n, 0)
+            self.scan_key_dict(pos, b'/P', 'OCG_EVAL_POS', 'OCG_EVAL_FOUND')
+
+            def politica():
+                self.saltar_ws('OCG_EVAL_POS')
+                for i, palabra in enumerate((b'/AllOn', b'/AnyOff',
+                                             b'/AllOff'), 1):
                     self.copiar('OCG_EVAL_POS', 'OCG_EVAL_TMP2')
                     self.consumir_palabra('OCG_EVAL_TMP2', palabra,
                                           'OCG_EVAL_OK')
-                    def pon(pol=pol):
-                        self.poner('OCG_EVAL_POL', pol)
-                    self.si('OCG_EVAL_OK', pon)
-            self.si('OCG_EVAL_OK', barra)
-        self.si('OCG_EVAL_FOUND', hay_p)
-        # /OCGs [...]
-        self.poner('OCG_EVAL_COUNT', 0)
-        self.poner('OCG_EVAL_ANY', 0)
-        self.poner('OCG_EVAL_ALL', 1)
-        self.poner('OCG_EVAL_ANYOFF', 0)
-        self.poner('OCG_EVAL_ALLOFF', 1)
-        self.scan_key(dict_pos_nombre, b'/OCGs', b'endobj', 'OCG_EVAL_POS',
-                      'OCG_EVAL_FOUND')
-        def hay_ocgs():
-            self.copiar('OCG_EVAL_POS', 'OCG_EVAL_ARR')
-            self.saltar_ws('OCG_EVAL_ARR')
-            self.leer_pdf('OCG_EVAL_ARR', 'OCG_EVAL_CH')
-            self.igual('OCG_EVAL_CH', 91, 'OCG_EVAL_REST')
-            def es_array():
-                b.add(c['OCG_EVAL_ARR'], 1)
-                self.poner('OCG_EVAL_DONE', 1)
-                self.poner('OCG_EVAL_LOOP', 1)
-                def vuelta():
-                    b.clear(c['OCG_EVAL_LOOP'])
-                    self.saltar_ws('OCG_EVAL_ARR')
-                    self.leer_pdf('OCG_EVAL_ARR', 'OCG_EVAL_CH')
-                    self.igual('OCG_EVAL_CH', 93, 'OCG_EVAL_OK')
-                    def cierra():
-                        b.add(c['OCG_EVAL_ARR'], 1)
-                    self.si('OCG_EVAL_OK', cierra)
-                    self.es_cero('OCG_EVAL_OK', 'OCG_EVAL_TMP')
-                    def elemento():
-                        self.menor('OCG_EVAL_COUNT', 'C64', 'OCG_EVAL_OK')
-                        def procesa():
-                            self._ocg_eval_acumula()
-                            # si era ref valida ya avanzo; si no, 1 byte
-                            self.si_cero('OCG_EVAL_OK', lambda: b.add(
-                                c['OCG_EVAL_ARR'], 1))
-                            b.set(c['OCG_EVAL_LOOP'], 1)
-                        self.si('OCG_EVAL_OK', procesa)
-                    self.si('OCG_EVAL_TMP', elemento)
-                b.while_(c['OCG_EVAL_LOOP'], vuelta)
-            self.si('OCG_EVAL_REST', es_array)
-            def unico():
-                self._ocg_eval_acumula()
-                self.si('OCG_EVAL_OK', lambda: self.poner(
-                    'OCG_EVAL_DONE', 1))
-            self.si_cero('OCG_EVAL_REST', unico)
-        self.si('OCG_EVAL_FOUND', hay_ocgs)
-        # seleccionar resultado segun /P solo si habia una lista valida
-        def sel():
-            def allon():
-                self.copiar('OCG_EVAL_ALL', vis_nombre)
-            def anyoff():
-                self.copiar('OCG_EVAL_ANYOFF', vis_nombre)
-            def alloff():
-                self.copiar('OCG_EVAL_ALLOFF', vis_nombre)
-            def anyon():
-                self.copiar('OCG_EVAL_ANY', vis_nombre)
-            self.igual('OCG_EVAL_POL', 1, 'OCG_EVAL_OK')
-            self.si('OCG_EVAL_OK', allon)
-            self.igual('OCG_EVAL_POL', 2, 'OCG_EVAL_OK')
-            self.si('OCG_EVAL_OK', anyoff)
-            self.igual('OCG_EVAL_POL', 3, 'OCG_EVAL_OK')
-            self.si('OCG_EVAL_OK', alloff)
-            self.igual('OCG_EVAL_POL', 0, 'OCG_EVAL_OK')
-            self.si('OCG_EVAL_OK', anyon)
-        self.si('OCG_EVAL_DONE', sel)
+                    self.si('OCG_EVAL_OK',
+                            lambda i=i: self.poner('OCG_EVAL_POL', i))
+            self.si('OCG_EVAL_FOUND', politica)
+            self.scan_key_dict(pos, b'/OCGs', 'OCG_EVAL_POS',
+                               'OCG_EVAL_FOUND')
 
-    def emitir_ocg_eval_objeto(self, offset_nombre, vis_nombre):
-        """Evalua el objeto en ``offset_nombre`` como OCG o como OCMD.
+            def miembro():
+                self._ocg_ver('OCG_EVAL_REF', 'OCG_EVAL_V')
+                self.copiar('OCG_FOUND_TAB', 'OCG_EVAL_TMP')
 
-        Primero busca el offset en la tabla lineal de OCGs (resultado exacto
-        de ``/OCProperties``); si no esta, lo interpreta como OCMD y evalua su
-        ``/OCGs`` + ``/P``.  Si tampoco es un OCMD con OCGs queda visible.
-        """
-        self.emitir_ocg_vis_objeto(offset_nombre, vis_nombre)
-        def no_tabla():
-            self.emitir_ocg_eval_dict(offset_nombre, vis_nombre)
-        self.si_cero('OCG_FOUND_TAB', no_tabla)
+                def fuera_de_tabla():
+                    self._ocg_objeto('OCG_EVAL_REF', 'OCG_EVAL_TMP2',
+                                     'OCG_EVAL_TMP')
 
-    def emitir_ocg_eval_valor_pdf(self, pos_nombre, vis_nombre):
-        """Evalua un valor /OC en la posicion ``pos_nombre`` del PDF.
+                    def existe():
+                        self.leer_pdf('OCG_EVAL_TMP2', 'OCG_EVAL_CH')
+                        self.igual('OCG_EVAL_CH', 60, 'OCG_EVAL_TMP')
+                    self.si('OCG_EVAL_TMP', existe)
+                self.si_cero('OCG_EVAL_TMP', fuera_de_tabla)
 
-        Acepta una referencia ``N 0 R`` a un OCG/OCMD o un diccionario
-        directo ``<< ... >>`` (OCMD).  Deja ``vis_nombre = 1/0``; si el valor
-        no es un diccionario/referencia reconocible queda visible (1).
-        """
-        b = self.b
-        c = self.c
-        self.poner(vis_nombre, 1)
-        self.poner('OCG_EVAL_KIND', 0)
-        self.poner('OCG_EVAL_OK', 0)
-        self.poner('OCG_EVAL_VALPOS', 0)
-        self.resolver_objeto_pdf(pos_nombre, 'OCG_EVAL_VALPOS',
-                                 'OCG_EVAL_KIND', 'OCG_EVAL_OK')
-        def hay():
+                def cuenta():
+                    self.si('OCG_EVAL_V',
+                            lambda: self.poner('OCG_EVAL_ANY', 1))
+                    self.si_cero('OCG_EVAL_V',
+                                 lambda: self.poner('OCG_EVAL_ANYOFF', 1))
+                self.si('OCG_EVAL_TMP', cuenta)
+            self.si('OCG_EVAL_FOUND', lambda: self._ocg_lista(
+                'OCG_EVAL_POS', 'OCG_EVAL_REF', miembro, 'OM_'))
+
+            def decide():
+                self.copiar('OCG_EVAL_ANY', vis)
+                for i, celda, niega in ((1, 'OCG_EVAL_ANYOFF', True),
+                                        (2, 'OCG_EVAL_ANYOFF', False),
+                                        (3, 'OCG_EVAL_ANY', True)):
+                    self.igual('OCG_EVAL_POL', i, 'OCG_EVAL_OK')
+                    self.si('OCG_EVAL_OK', lambda celda=celda, niega=niega: (
+                        self.es_cero if niega else self.copiar)(celda, vis))
+            # sin ningún grupo válido, el OCMD no oculta nada
+            self.o('OCG_EVAL_ANY', 'OCG_EVAL_ANYOFF', 'OCG_EVAL_TMP')
+            self.si('OCG_EVAL_TMP', decide)
+        self.si_cero('OCG_EVAL_VE', con_lista)
+
+    def emitir_ocg_eval_valor_pdf(self, pos, vis):
+        """vis = 1/0 según el valor /OC que hay en `pos`: un grupo o un OCMD."""
+        self.poner(vis, 1)
+
+        def con_capas():
+            self.copiar(pos, 'OCG_EVAL_VALPOS')
+            self.saltar_ws('OCG_EVAL_VALPOS')
+            self.copiar('OCG_EVAL_VALPOS', 'OCG_EVAL_ARR')
+            self.parsear_ref('OCG_EVAL_ARR', 'OCG_EVAL_REF', 'OCG_EVAL_KIND')
+
             def es_ref():
-                self.emitir_ocg_eval_objeto('OCG_EVAL_VALPOS', vis_nombre)
-            def es_inline():
-                self.saltar_ws('OCG_EVAL_VALPOS')
+                self._ocg_ver('OCG_EVAL_REF', vis)
+                self.no('OCG_FOUND_TAB', 'OCG_EVAL_KIND')
+                self.si('OCG_EVAL_KIND', lambda: self._ocg_objeto(
+                    'OCG_EVAL_REF', 'OCG_EVAL_VALPOS', 'OCG_EVAL_KIND'))
+
+            def es_directo():
+                self.poner('OCG_EVAL_KIND', 1)
+            self.copiar('OCG_EVAL_KIND', 'OCG_EVAL_REST')
+            self.si('OCG_EVAL_REST', es_ref)
+            self.si_cero('OCG_EVAL_REST', es_directo)
+
+            def mira():
                 self.leer_pdf('OCG_EVAL_VALPOS', 'OCG_EVAL_CH')
-                self.igual('OCG_EVAL_CH', 60, 'OCG_EVAL_TMP')
-                def dict_inline():
-                    self.emitir_ocg_eval_dict('OCG_EVAL_VALPOS', vis_nombre)
-                self.si('OCG_EVAL_TMP', dict_inline)
-            self.si_cero('OCG_EVAL_KIND', es_ref)
-            self.si('OCG_EVAL_KIND', es_inline)
-        self.si('OCG_EVAL_OK', hay)
+                self.igual('OCG_EVAL_CH', 60, 'OCG_EVAL_KIND')
+                self.si('OCG_EVAL_KIND', lambda: self._ocg_eval_dict(
+                    'OCG_EVAL_VALPOS', vis))
+            self.si('OCG_EVAL_KIND', mira)
+        self.si('OCG_ACTIVO', con_capas)
 
-    def _ocg_set_por_offset(self, offset_nombre, valor):
-        """Fija la visibilidad de la entrada OCG con ese offset."""
-        b = self.b
-        c = self.c
-        self.poner('OCG_I', 0)
-        b.set(c['OCG_ADDR'], 1)
-        def vuelta():
-            b.clear(c['OCG_ADDR'])
-            self.menor('OCG_I', 'OCG_TABLA_N', 'OCG_OK')
-            def dentro():
-                self.poner('OCG_ANY_ON', 0)
-                self._ocg_copiar('OCG_I', 'OCG_IDX')
-                b.clear(c['T4'])
-                b.copy(c['OCG_I'], c['OCG_IDX'], c['T4'])
-                self._ocg_tab_leer('OCG_IDX', 'OCG_VAL')
-                self.celdas_iguales('OCG_VAL', offset_nombre, 'OCG_OK2')
-                def match():
-                    self.poner('OCG_ANY_ON', 1)
-                    b.add(c['OCG_IDX'], 1)
-                    b.clear(c['OCG_VAL'])
-                    if valor:
-                        b.add(c['OCG_VAL'], int(valor) & 255)
-                    self._ocg_tab_escribir('OCG_IDX', 'OCG_VAL')
-                self.si('OCG_OK2', match)
-                self.es_cero('OCG_ANY_ON', 'OCG_OK')
-                def sigue():
-                    b.add(c['OCG_I'], 1)
-                    b.set(c['OCG_ADDR'], 1)
-                self.si('OCG_OK', sigue)
-            self.si('OCG_OK', dentro)
-        b.while_(c['OCG_ADDR'], vuelta)
+    def emitir_ocg_eval_nombre(self, res, vis):
+        """vis = estado del nombre actual (RT_NHASH/RT_NLEN) en /Properties."""
+        self.poner(vis, 1)
 
-    def _ocg_set_por_offset_celda(self, offset_nombre, val_celda):
-        """Como _ocg_set_por_offset pero con valor 0/1 en una celda."""
-        b = self.b
-        c = self.c
-        self.poner('OCG_I', 0)
-        b.set(c['OCG_ADDR'], 1)
-        def vuelta():
-            b.clear(c['OCG_ADDR'])
-            self.menor('OCG_I', 'OCG_TABLA_N', 'OCG_OK')
-            def dentro():
-                self.poner('OCG_ANY_ON', 0)
-                self._ocg_copiar('OCG_I', 'OCG_IDX')
-                b.clear(c['T4'])
-                b.copy(c['OCG_I'], c['OCG_IDX'], c['T4'])
-                self._ocg_tab_leer('OCG_IDX', 'OCG_VAL')
-                self.celdas_iguales('OCG_VAL', offset_nombre, 'OCG_OK2')
-                def match():
-                    self.poner('OCG_ANY_ON', 1)
-                    b.add(c['OCG_IDX'], 1)
-                    b.clear(c['OCG_VAL'])
-                    b.copy(c[val_celda], c['OCG_VAL'], c['T4'])
-                    self._ocg_tab_escribir('OCG_IDX', 'OCG_VAL')
-                self.si('OCG_OK2', match)
-                self.es_cero('OCG_ANY_ON', 'OCG_OK')
-                def sigue():
-                    b.add(c['OCG_I'], 1)
-                    b.set(c['OCG_ADDR'], 1)
-                self.si('OCG_OK', sigue)
-            self.si('OCG_OK', dentro)
-        b.while_(c['OCG_ADDR'], vuelta)
+        def con_capas():
+            self.scan_key_dict(res, b'/Properties', 'RT_POS', 'RT_FOUND')
 
-    def emitir_ocg_aplicar_uso_view(self):
-        """Aplica /Usage /View /ViewState (ON/OFF) de cada OCG a la tabla.
-
-        Se llama tras /BaseState, /OFF y /ON.  Recorre los OCGs de la tabla,
-        busca ``/Usage`` en su objeto, resuelve ``/View`` y ``/ViewState`` y
-        actualiza la visibilidad runtime.  Si falta alguno de los tres, deja
-        el estado previo.  ``/Print``, ``/Export``, ``/Zoom`` y ``/Category``
-        se exponen en el modelo Python (``ocg.py``), no en este runtime.
-        """
-        b = self.b
-        c = self.c
-        self.poner('OCG_I', 0)
-        self.poner('OCG_EVAL_LOOP', 0)
-        self.menor('OCG_I', 'OCG_TABLA_N', 'OCG_EVAL_OK')
-        def hay():
-            b.set(c['OCG_EVAL_LOOP'], 1)
-        self.si('OCG_EVAL_OK', hay)
-        def vuelta():
-            b.clear(c['OCG_EVAL_LOOP'])
-            self.menor('OCG_I', 'OCG_TABLA_N', 'OCG_EVAL_OK')
-            def dentro():
-                # offset del OCG i-esimo
-                self._ocg_copiar('OCG_I', 'OCG_IDX')
-                b.clear(c['T4'])
-                b.copy(c['OCG_I'], c['OCG_IDX'], c['T4'])
-                self._ocg_tab_leer('OCG_IDX', 'OCG_EVAL_OFF')
-                self.poner('OCG_EVAL_V', 1)
-                self.poner('OCG_EVAL_DONE', 0)
-                self.scan_key('OCG_EVAL_OFF', b'/Usage', b'endobj',
-                              'OCG_EVAL_POS', 'OCG_EVAL_FOUND')
-                def hay_usage():
-                    self.resolver_valor_dict('OCG_EVAL_POS',
-                                             'OCG_EVAL_SAVE',
-                                             'OCG_EVAL_OK')
-                    def usage_ok():
-                        self.scan_key('OCG_EVAL_SAVE', b'/View', b'endobj',
-                                      'OCG_EVAL_POS', 'OCG_EVAL_FOUND')
-                        def hay_view():
-                            self.resolver_valor_dict('OCG_EVAL_POS',
-                                                     'OCG_EVAL_SAVE',
-                                                     'OCG_EVAL_OK')
-                            def view_ok():
-                                self.scan_key('OCG_EVAL_SAVE',
-                                              b'/ViewState', b'endobj',
-                                              'OCG_EVAL_POS',
-                                              'OCG_EVAL_FOUND')
-                                def hay_vs():
-                                    self.saltar_ws('OCG_EVAL_POS')
-                                    self.leer_pdf('OCG_EVAL_POS',
-                                                  'OCG_EVAL_CH')
-                                    self.igual('OCG_EVAL_CH', 47,
-                                               'OCG_EVAL_OK')
-                                    def barra():
-                                        b.add(c['OCG_EVAL_POS'], 1)
-                                        # ON
-                                        self.copiar('OCG_EVAL_POS',
-                                                    'OCG_EVAL_TMP2')
-                                        self.consumir_palabra(
-                                            'OCG_EVAL_TMP2', b'ON',
-                                            'OCG_EVAL_OK')
-                                        def on_():
-                                            self.poner('OCG_EVAL_V', 1)
-                                            self.poner('OCG_EVAL_DONE', 1)
-                                        self.si('OCG_EVAL_OK', on_)
-                                        # OFF
-                                        self.copiar('OCG_EVAL_POS',
-                                                    'OCG_EVAL_TMP2')
-                                        self.consumir_palabra(
-                                            'OCG_EVAL_TMP2', b'OFF',
-                                            'OCG_EVAL_OK')
-                                        def off_():
-                                            self.poner('OCG_EVAL_V', 0)
-                                            self.poner('OCG_EVAL_DONE', 1)
-                                        self.si('OCG_EVAL_OK', off_)
-                                    self.si('OCG_EVAL_OK', barra)
-                                self.si('OCG_EVAL_FOUND', hay_vs)
-                            self.si('OCG_EVAL_OK', view_ok)
-                        self.si('OCG_EVAL_FOUND', hay_view)
-                    self.si('OCG_EVAL_OK', usage_ok)
-                self.si('OCG_EVAL_FOUND', hay_usage)
-                def aplica():
-                    self._ocg_set_por_offset_celda('OCG_EVAL_OFF',
-                                                   'OCG_EVAL_V')
-                self.si('OCG_EVAL_DONE', aplica)
-                b.add(c['OCG_I'], 1)
-                self.menor('OCG_I', 'OCG_TABLA_N', 'OCG_EVAL_OK')
-                def sigue():
-                    b.set(c['OCG_EVAL_LOOP'], 1)
-                self.si('OCG_EVAL_OK', sigue)
-            self.si('OCG_EVAL_OK', dentro)
-        b.while_(c['OCG_EVAL_LOOP'], vuelta)
-
-    def _ocg_parsear_array_agrega(self, pos_nombre):
-        """Lee `/OCGs [ refs ]` y agrega (offset, BaseState) a la tabla."""
-        b = self.b
-        c = self.c
-        self.saltar_ws(pos_nombre)
-        self.leer_pdf(pos_nombre, 'OCG_TMPB')
-        self.igual('OCG_TMPB', 91, 'OCG_TMPC')
-        def es_array():
-            b.add(c[pos_nombre], 1)
-            b.set(c['OCG_COUNT'], 1)
-            def vuelta():
-                b.clear(c['OCG_COUNT'])
-                self.saltar_ws(pos_nombre)
-                self.leer_pdf(pos_nombre, 'OCG_TMPB')
-                self.igual('OCG_TMPB', 93, 'OCG_TMPD')
-                def cierra():
-                    pass
-                def procesa():
-                    self.parsear_ref(pos_nombre, 'OCG_REF_NUM', 'OCG_REF_OK')
-                    def okref():
-                        self.buscar_off('OCG_REF_NUM', 'OCG_OFF', 'OCG_TMPE')
-                        def okoff():
-                            self.menor('OCG_TABLA_N', 'C32', 'OCG_TMPF')
-                            def cabe():
-                                self._ocg_copiar('OCG_TABLA_N', 'OCG_IDX')
-                                b.clear(c['T4'])
-                                b.copy(c['OCG_TABLA_N'], c['OCG_IDX'],
-                                       c['T4'])
-                                self.copiar('OCG_OFF', 'OCG_VAL')
-                                self._ocg_tab_escribir('OCG_IDX', 'OCG_VAL')
-                                b.add(c['OCG_IDX'], 1)
-                                self.copiar('OCG_BASE_ON', 'OCG_VAL')
-                                self._ocg_tab_escribir('OCG_IDX', 'OCG_VAL')
-                                b.add(c['OCG_TABLA_N'], 1)
-                            self.si('OCG_TMPF', cabe)
-                            b.set(c['OCG_COUNT'], 1)
-                        self.si('OCG_TMPE', okoff)
-                    self.si('OCG_REF_OK', okref)
-                self.si('OCG_TMPD', cierra)
-                self.si_cero('OCG_TMPD', procesa)
-            b.while_(c['OCG_COUNT'], vuelta)
-        self.si('OCG_TMPC', es_array)
-
-    def _ocg_parsear_lista_refs(self, pos_nombre, valor):
-        """Recorre una lista de refs (`[...]` o una ref) y fija visibilidad."""
-        b = self.b
-        c = self.c
-        self.saltar_ws(pos_nombre)
-        self.leer_pdf(pos_nombre, 'OCG_TMPB')
-        self.igual('OCG_TMPB', 91, 'OCG_TMPC')
-        def es_array():
-            b.add(c[pos_nombre], 1)
-            b.set(c['OCG_COUNT'], 1)
-            def vuelta():
-                b.clear(c['OCG_COUNT'])
-                self.saltar_ws(pos_nombre)
-                self.leer_pdf(pos_nombre, 'OCG_TMPB')
-                self.igual('OCG_TMPB', 93, 'OCG_TMPD')
-                def cierra():
-                    pass
-                def procesa():
-                    self.parsear_ref(pos_nombre, 'OCG_REF_NUM', 'OCG_REF_OK')
-                    def okref():
-                        self.buscar_off('OCG_REF_NUM', 'OCG_OFF', 'OCG_TMPE')
-                        def okoff():
-                            self._ocg_set_por_offset('OCG_OFF', valor)
-                            b.set(c['OCG_COUNT'], 1)
-                        self.si('OCG_TMPE', okoff)
-                    self.si('OCG_REF_OK', okref)
-                self.si('OCG_TMPD', cierra)
-                self.si_cero('OCG_TMPD', procesa)
-            b.while_(c['OCG_COUNT'], vuelta)
-        self.si('OCG_TMPC', es_array)
-        def no_array():
-            self.parsear_ref(pos_nombre, 'OCG_REF_NUM', 'OCG_REF_OK')
-            def okref():
-                self.buscar_off('OCG_REF_NUM', 'OCG_OFF', 'OCG_TMPE')
-                def okoff():
-                    self._ocg_set_por_offset('OCG_OFF', valor)
-                self.si('OCG_TMPE', okoff)
-            self.si('OCG_REF_OK', okref)
-        self.si_cero('OCG_TMPC', no_array)
-
-    def _ocg_aplicar_lista(self, clave, valor):
-        """Aplica `/OFF [refs]` o `/ON [refs]` del bloque /OCProperties."""
-        b = self.b
-        c = self.c
-        self.copiar('OCG_OCPROPS', 'OCG_TMPPOS')
-        b.set(c['OCG_REST'], 1)
-        def vuelta():
-            b.clear(c['OCG_REST'])
-            self.scan_key('OCG_TMPPOS', clave, b'endobj', 'OCG_POS',
-                          'OCG_FOUND')
             def hay():
-                self.copiar('OCG_POS', 'OCG_TMPA')
-                self.saltar_ws('OCG_TMPA')
-                self.menor('OCG_TMPA', 'LEN', 'OCG_TMPB')
-                def dentro():
-                    self.leer_pdf('OCG_TMPA', 'OCG_TMPC')
-                    self.igual('OCG_TMPC', 91, 'OCG_TMPD')
-                    self.menor('OCG_TMPC', 'C48', 'OCG_TMPE')
-                    self.no('OCG_TMPE', 'OCG_TMPF')
-                    self.menor('OCG_TMPC', 'C58', 'OCG_TMPE')
-                    self.y('OCG_TMPF', 'OCG_TMPE', 'OCG_TMPG')
-                    self.o('OCG_TMPD', 'OCG_TMPG', 'OCG_TMPH')
-                    def valida():
-                        self._ocg_parsear_lista_refs('OCG_POS', valor)
-                    self.si('OCG_TMPH', valida)
-                    def rechaza():
-                        self.copiar('OCG_POS', 'OCG_TMPPOS')
-                        b.set(c['OCG_REST'], 1)
-                    self.si_cero('OCG_TMPH', rechaza)
-                self.si('OCG_TMPB', dentro)
-            self.si('OCG_FOUND', hay)
-        b.while_(c['OCG_REST'], vuelta)
+                self.resolver_valor_dict('RT_POS', 'RT_DICT', 'RT_OK')
+                self.si('RT_OK', lambda: self.buscar_nombre_en_dict(
+                    'RT_DICT', 'RT_VALPOS', 'RT_KIND', 'RT_OK'))
+                self.si('RT_OK', lambda: self.emitir_ocg_eval_valor_pdf(
+                    'RT_VALPOS', vis))
+            self.si('RT_FOUND', hay)
+        self.si('OCG_ACTIVO', con_capas)
+        for n in ('RT_POS', 'RT_FOUND', 'RT_DICT', 'RT_VALPOS', 'RT_KIND',
+                  'RT_OK'):
+            self.poner(n, 0)
+
+    def _ocg_uso_view(self):
+        """OCG_REF_NUM toma el /ViewState de su /Usage /View, si lo tiene."""
+        self._ocg_objeto('OCG_REF_NUM', 'OCG_TMPA', 'OCG_FOUND')
+        for clave in (b'/Usage', b'/View'):
+            def entra(clave=clave):
+                self.scan_key_dict('OCG_TMPA', clave, 'OCG_TMPB', 'OCG_FOUND')
+                self.si('OCG_FOUND', lambda: self.resolver_valor_dict(
+                    'OCG_TMPB', 'OCG_TMPA', 'OCG_FOUND'))
+            self.si('OCG_FOUND', entra)
+        self.si('OCG_FOUND', lambda: self.scan_key_dict(
+            'OCG_TMPA', b'/ViewState', 'OCG_TMPB', 'OCG_FOUND'))
+
+        def estado():
+            self.saltar_ws('OCG_TMPB')
+            for v, palabra in ((1, b'/ON'), (0, b'/OFF')):
+                self.copiar('OCG_TMPB', 'OCG_TMPA')
+                self.consumir_palabra('OCG_TMPA', palabra, 'OCG_TMPC')
+                self.si('OCG_TMPC', lambda v=v: (
+                    self.poner('OCG_TMPD', v),
+                    self._ocg_fijar('OCG_REF_NUM', 'OCG_TMPD')))
+        self.si('OCG_FOUND', estado)
+
+    def _ocg_aplicar_as(self):
+        """/AS: los usos con /Event /View y categoría /View, al abrir."""
+        b = self.b
+        c = self.c
+        cel = ['OA_' + x for x in ('P', 'Q', 'F', 'CH', 'S', 'N', 'K')]
+        self._asegurar_celdas(*cel)
+        P, Q, F, CH, S, N, K = cel
+
+        def uso():
+            self.scan_key_dict(Q, b'/Event', K, F)
+
+            def evento():
+                self.saltar_ws(K)
+                self.consumir_palabra(K, b'/View', F)
+            self.si(F, evento)
+            self.si(F, lambda: self.scan_key_dict(Q, b'/Category', K, F))
+
+            def categoria():
+                # hasta el `]`, o un solo nombre
+                self.resolver_ref_en(K)
+                self.saltar_ws(K)
+                self.leer_pdf(K, CH)
+                self.igual(CH, 91, N)
+                self.si(N, lambda: b.add(c[K], 1))
+                self.poner(F, 0)
+                self.poner('OCG_TMPC', 1)
+
+                def nombre():
+                    self.saltar_ws(K)
+                    self.copiar(K, 'OCG_TMPA')
+                    self.consumir_palabra('OCG_TMPA', b'/View', 'OCG_TMPB')
+                    self.si('OCG_TMPB', lambda: self.poner(F, 1))
+                    self.leer_pdf(K, CH)
+                    b.add(c[K], 1)
+                    self.copiar(N, 'OCG_TMPC')
+                    self.igual(CH, 93, 'OCG_TMPB')
+                    self.si('OCG_TMPB', lambda: self.poner('OCG_TMPC', 0))
+                    self.menor(K, 'LEN', 'OCG_TMPB')
+                    self.si_cero('OCG_TMPB', lambda: self.poner('OCG_TMPC', 0))
+                b.while_(c['OCG_TMPC'], nombre)
+            self.si(F, categoria)
+            self.si(F, lambda: self.scan_key_dict(Q, b'/OCGs', K, F))
+            self.si(F, lambda: self._ocg_lista(
+                K, 'OCG_REF_NUM', self._ocg_uso_view, 'OL_'))
+
+        self.resolver_ref_en('OCG_POS')
+        self.saltar_ws('OCG_POS')
+        self.copiar('OCG_POS', P)
+        self.leer_pdf(P, CH)
+        self.igual(CH, 91, S)
+        b.add(c[P], 1)
+
+        def elemento():
+            self.saltar_ws(P)
+            self.menor(P, 'LEN', S)
+
+            def dentro():
+                self.leer_pdf(P, CH)
+                self.igual(CH, 93, F)
+                self.si(F, lambda: self.poner(S, 0))
+
+                def lee():
+                    self.igual(CH, 60, F)
+
+                    def directo():
+                        self.copiar(P, Q)
+                        self.fin_de_dict(Q, P)
+                        uso()
+
+                    def referencia():
+                        self.parsear_ref(P, N, CH)
+                        self.si_cero(CH, lambda: b.add(c[P], 1))
+
+                        def existe():
+                            self._ocg_objeto(N, Q, CH)
+                            self.si(CH, uso)
+                        self.si(CH, existe)
+                        self.poner(CH, 0)
+                    self.copiar(F, K)
+                    self.si_cero(K, referencia)
+                    self.igual(CH, 60, F)
+                    self.si(F, directo)
+                self.si(S, lee)
+            self.si(S, dentro)
+        b.while_(c[S], elemento)
 
     def emitir_ocg_cargar(self):
-        """Parsea /OCProperties del catalogo (ROOT) a la tabla lineal.
-
-        /OCGs [refs] inicia cada OCG al /BaseState (ON por defecto) y luego
-        se aplican /OFF y /ON (gana /ON si una clave esta en ambos).
-        """
-        b = self.b
-        c = self.c
+        """Lee /OCProperties: /OCGs, y /BaseState, /ON, /OFF y /AS de /D."""
         self.emitir_ocg_init()
         self.buscar_off('ROOT', 'OCG_CAT_OFF', 'OCG_CAT_OK')
-        def con_cat():
-            self.scan_key('OCG_CAT_OFF', b'/OCProperties', b'endobj',
-                          'OCG_POS', 'OCG_FOUND')
-            def hay_props():
+        self.si('OCG_CAT_OK', lambda: self.scan_key_dict(
+            'OCG_CAT_OFF', b'/OCProperties', 'OCG_POS', 'OCG_CAT_OK'))
+        self.si('OCG_CAT_OK', lambda: self.resolver_valor_dict(
+            'OCG_POS', 'OCG_OCPROPS', 'OCG_ACTIVO'))
+
+        def con_capas():
+            self.scan_key_dict('OCG_OCPROPS', b'/D', 'OCG_POS', 'OCG_CAT_OK')
+            self.si('OCG_CAT_OK', lambda: self.resolver_valor_dict(
+                'OCG_POS', 'OCG_CONFIG', 'OCG_CAT_OK'))
+
+            def busca(clave, cuerpo):
+                self.si('OCG_CAT_OK', lambda: (
+                    self.scan_key_dict('OCG_CONFIG', clave, 'OCG_POS',
+                                       'OCG_FOUND'),
+                    self.si('OCG_FOUND', cuerpo)))
+
+            def base():
                 self.saltar_ws('OCG_POS')
-                self.resolver_valor_dict('OCG_POS', 'OCG_OCPROPS', 'OCG_OK')
-                def props_ok():
-                    self.poner('OCG_ACTIVO', 1)
-                    # /BaseState /OFF
-                    self.scan_key('OCG_OCPROPS', b'/BaseState', b'endobj',
-                                  'OCG_POS', 'OCG_FOUND')
-                    def hay_bs():
-                        self.saltar_ws('OCG_POS')
-                        self.leer_pdf('OCG_POS', 'OCG_TMPB')
-                        self.igual('OCG_TMPB', 47, 'OCG_TMPC')
-                        def barra():
-                            b.add(c['OCG_POS'], 1)
-                            self.consumir_palabra('OCG_POS', b'OFF',
-                                                  'OCG_TMPD')
-                            def es_off():
-                                self.poner('OCG_BASE_ON', 0)
-                            self.si('OCG_TMPD', es_off)
-                        self.si('OCG_TMPC', barra)
-                    self.si('OCG_FOUND', hay_bs)
-                    # /OCGs [refs]
-                    self.scan_key('OCG_OCPROPS', b'/OCGs', b'endobj',
-                                  'OCG_POS', 'OCG_FOUND')
-                    def hay_ocgs():
-                        self._ocg_parsear_array_agrega('OCG_POS')
-                    self.si('OCG_FOUND', hay_ocgs)
-                    self._ocg_aplicar_lista(b'/OFF', 0)
-                    self._ocg_aplicar_lista(b'/ON', 1)
-                    self.emitir_ocg_aplicar_uso_view()
-                self.si('OCG_OK', props_ok)
-            self.si('OCG_FOUND', hay_props)
-        self.si('OCG_CAT_OK', con_cat)
+                self.consumir_palabra('OCG_POS', b'/OFF', 'OCG_TMPD')
+                self.si('OCG_TMPD', lambda: self.poner('OCG_BASE_ON', 0))
+            busca(b'/BaseState', base)
+
+            def lista(celda):
+                self._ocg_lista('OCG_POS', 'OCG_REF_NUM', lambda:
+                                self._ocg_fijar('OCG_REF_NUM', celda), 'OL_')
+            self.scan_key_dict('OCG_OCPROPS', b'/OCGs', 'OCG_POS',
+                               'OCG_FOUND')
+            self.si('OCG_FOUND', lambda: lista('OCG_BASE_ON'))
+            # un grupo en las dos listas queda oculto
+            for clave, v in ((b'/ON', 1), (b'/OFF', 0)):
+                self.poner('OCG_POL', v)
+                busca(clave, lambda: lista('OCG_POL'))
+            busca(b'/AS', self._ocg_aplicar_as)
+        self.si('OCG_ACTIVO', con_capas)
 
     # ------------------------------------------------------------------
     # Extraccion runtime de /Pattern PatternType 1: color constante de la
@@ -8896,6 +8704,9 @@ class Parser:
     def preparar_form(self):
         """Resuelve el Form que pide el operando actual de `Do`.
 
+        Con FORM_DIRECTO el objeto ya viene en RT_SM_OBJ (el grupo de una
+        máscara suave) y no se busca por nombre.
+
         Entradas: FORM_CURRES (posicion de /Resources activa), NAME_LEN y
         NAME_HASH (nombre capturado tras `/`).  Salidas: FORM_OK, FORM_OBJ,
         FORM_OFF, FORM_RESPOS, MATS0..5/MATM0..5 (matriz /Matrix en Q8.8 con
@@ -8918,20 +8729,38 @@ class Parser:
             b.clear(c['MATM%d' % i])
         self.poner('MATM0', 256)
         self.poner('MATM3', 256)
+        self._asegurar_celdas(*('MATV%d' % i for i in range(6)),
+                              *('BBOX_V%d' % i for i in range(4)))
+        for i in range(6):
+            b.clear(c['MATV%d' % i])
+        for i in (0, 3):        # 10^8 = 100 * 1000 * 1000
+            self.poner('MAT_TMP', 100)
+            for _ in range(6):
+                self.poner('MAT_DIG', 0)
+                self.mul10_sumar('MAT_TMP', 'MAT_DIG')
+            self.copiar('MAT_TMP', 'MATV%d' % i)
         for i in range(4):
             b.clear(c['BBOX_S%d' % i])
             b.clear(c['BBOX_M%d' % i])
+        self._asegurar_celdas('FORM_DIRECTO', 'RT_SM_OBJ')
+        def directo():
+            self.copiar('RT_SM_OBJ', 'FORM_OBJ')
+            self.poner('FORM_OK2', 1)
+        self.si('FORM_DIRECTO', directo)
         # /XObject en los recursos actuales
-        self.scan_key('FORM_CURRES', b'/XObject', b'endobj', 'RES_POS', 'RES_FOUND')
-        def hay_xobject():
-            self.saltar_ws('RES_POS')
-            self.resolver_valor_dict('RES_POS', 'X_DICT', 'X_OK')
-            def dict_ok():
-                # buscar_nombre_ref ya resuelve la referencia N G R y deja
-                # en FORM_OBJ el offset del objeto (no el numero de objeto).
-                self.buscar_nombre_ref('X_DICT', 'FORM_OBJ', 'FORM_OK2')
-            self.si('X_OK', dict_ok)
-        self.si('RES_FOUND', hay_xobject)
+        def por_nombre():
+            self.scan_key('FORM_CURRES', b'/XObject', b'endobj', 'RES_POS',
+                          'RES_FOUND')
+            def hay_xobject():
+                self.saltar_ws('RES_POS')
+                self.resolver_valor_dict('RES_POS', 'X_DICT', 'X_OK')
+                def dict_ok():
+                    # buscar_nombre_ref ya resuelve la referencia N G R y deja
+                    # en FORM_OBJ el offset del objeto (no el numero de objeto).
+                    self.buscar_nombre_ref('X_DICT', 'FORM_OBJ', 'FORM_OK2')
+                self.si('X_OK', dict_ok)
+            self.si('RES_FOUND', hay_xobject)
+        self.si_cero('FORM_DIRECTO', por_nombre)
         self.copiar('FORM_OK2', 'X_TMP')
         def resolvio():
             # Bug historico: se llamaba otra vez a buscar_off(FORM_OBJ),
@@ -8939,7 +8768,8 @@ class Parser:
             # offset resuelto; se copia directamente a FORM_OFF.
             self.copiar('FORM_OBJ', 'FORM_OFF')
             # comprobar /Subtype /Form
-            self.scan_key('FORM_OFF', b'/Subtype', b'stream', 'RES_POS', 'RES_FOUND')
+            self.scan_key_dict('FORM_OFF', b'/Subtype', 'RES_POS',
+                               'RES_FOUND')
             def hay_subtipo():
                 self.saltar_ws('RES_POS')
                 self.leer_pdf('RES_POS', 'DO_C')
@@ -8952,8 +8782,11 @@ class Parser:
                     self.si('DO_OK', es_form)
                 self.si('F1', barra)
             self.si('RES_FOUND', hay_subtipo)
-            # /Matrix [a b c d e f]
-            self.scan_key('FORM_OFF', b'/Matrix', b'stream', 'RES_POS', 'RES_FOUND')
+            # la celda de un mosaico no lleva /Subtype
+            self.si('FORM_DIRECTO', lambda: self.poner('FORM_OK', 1))
+            # /Matrix [a b c d e f]; no vale la de un patrón de /Resources
+            self.scan_key_dict('FORM_OFF', b'/Matrix', 'RES_POS',
+                               'RES_FOUND')
             def hay_matriz():
                 self.saltar_ws('RES_POS')
                 self.leer_pdf('RES_POS', 'DO_C')
@@ -8963,11 +8796,13 @@ class Parser:
                     for i in range(6):
                         self.leer_num_fijo('RES_POS', 'MATS%d' % i,
                                            'MATM%d' % i, 'MAT_OK')
+                        self.copiar('MAT_V8', 'MATV%d' % i)
                         self.saltar_ws('RES_POS')
                 self.si('F1', corchete)
             self.si('RES_FOUND', hay_matriz)
             # /BBox [x0 y0 x1 y1]
-            self.scan_key('FORM_OFF', b'/BBox', b'stream', 'RES_POS', 'RES_FOUND')
+            self.scan_key_dict('FORM_OFF', b'/BBox', 'RES_POS',
+                               'RES_FOUND')
             def hay_bbox():
                 self.saltar_ws('RES_POS')
                 self.leer_pdf('RES_POS', 'DO_C')
@@ -8977,6 +8812,7 @@ class Parser:
                     for i in range(4):
                         self.leer_num_fijo('RES_POS', 'BBOX_S%d' % i,
                                            'BBOX_M%d' % i, 'MAT_OK')
+                        self.copiar('MAT_V8', 'BBOX_V%d' % i)
                         self.saltar_ws('RES_POS')
                     self.poner('FORM_BBOX_OK', 1)
                 self.si('F1', corchete)
@@ -8986,7 +8822,8 @@ class Parser:
                                          'FORM_GRUPO_I', 'FORM_GRUPO_K',
                                          'FORM_GRUPO_CS', parada=b'stream')
             # /Resources del Form; si no trae, hereda los del padre.
-            self.scan_key('FORM_OFF', b'/Resources', b'stream', 'RES_POS', 'RES_FOUND')
+            self.scan_key_dict('FORM_OFF', b'/Resources', 'RES_POS',
+                               'RES_FOUND')
             def hay_res():
                 self.saltar_ws('RES_POS')
                 self.resolver_valor_dict('RES_POS', 'FORM_RESPOS', 'FORM_OK2')
@@ -8997,7 +8834,8 @@ class Parser:
             # /OC: si el Form pertenece a una capa oculta no se ejecuta.
             # Acepta OCG u OCMD (referencia o diccionario directo) mediante
             # el evaluador runtime emitir_ocg_eval_valor_pdf.
-            self.scan_key('FORM_OFF', b'/OC', b'stream', 'RES_POS', 'RES_FOUND')
+            self.scan_key_dict('FORM_OFF', b'/OC', 'RES_POS',
+                               'RES_FOUND')
             def hay_oc():
                 self.copiar('RES_POS', 'OCG_EVAL_POS')
                 self.emitir_ocg_eval_valor_pdf('OCG_EVAL_POS', 'OCG_VIS')
@@ -9057,9 +8895,9 @@ class Parser:
             # LIM2 = cupo del slot de Form (FORM_CAP).
             self.poner('LIM1', 0)
             self.poner('LIM2', 0)
-            self.menor('ST_DPOS', 'LEN', 'ST_DPOSOK')
+            self.menor('ST_DPOS', 'LENR', 'ST_DPOSOK')
             def preparar_form():
-                self.copiar('LEN', 'LIM1')
+                self.copiar('LENR', 'LIM1')
                 self.restar('LIM1', 'ST_DPOS')
                 self.copiar('FORM_CAP', 'LIM2')
                 self.menor('LIM1', 'ST_LEN', 'F1')
@@ -9284,8 +9122,7 @@ class Parser:
             self.poner(z, 0)
         if parada is None:
             parada = b'endobj'
-        self.scan_key(start_nombre, b'/Group', parada, 'PG_POS',
-                      'PG_FOUND')
+        self.scan_key_dict(start_nombre, b'/Group', 'PG_POS', 'PG_FOUND')
 
         def hay_group():
             self._parsear_grupo_en_pos('PG_POS', s_out, i_out, k_out, cs_out,
@@ -9308,6 +9145,52 @@ class Parser:
         b.clear(c['PG_GPOS'])
         b.clear(c['PG_GFOUND'])
 
+    def _quitar_cifrado(self):
+        """Documento cifrado: lo descifra en la cinta, de una vez y para toda la
+        sesión (cifra_rt.py).  Hace falta el PDF entero; si llegaba por rangos,
+        se pide, y desde aquí es como si no los hubiera.  Nada cambia de sitio:
+        la tabla de objetos sigue valiendo.
+
+        CIFRADO se queda a 1 si no cabe o no se sabe quitar el cifrado.  DESCIF
+        dice si ya se ha hecho (1) o no se ha podido (2): al reconstruir la xref
+        se vuelve a encontrar /Encrypt.
+        """
+        if self.cifra is None:
+            return
+        b, c = self.b, self.c
+
+        def por_rangos():
+            self.poner('CI_A', PDF_MAX)
+            self.menor('LENR', 'CI_A', 'CI_B')
+
+            def entero():
+                self.poner('CI_A', 0)
+                self._pedir_rango('CI_A', largo='LENR')
+                b.clear(self.rango)
+                self.copiar('LENR', 'AUX_B0')
+            self.si('CI_B', entero)
+
+        def intenta():
+            self.poner('DESCIF', 2)
+            self.poner('CI_B', 1)
+            if self.rango is not None:
+                self._si_addr(self.rango, por_rangos)
+
+            def descifra():
+                self.cifra(c['LENR'], c['CI_B'])
+
+                def hecho():
+                    self.poner('DESCIF', 1)
+                    self.poner('OS_CACHED', 0)
+                self.si('CI_B', hecho)
+            self.si('CI_B', descifra)
+        self.es_cero('DESCIF', 'CI_A')
+        self.y('CIFRADO', 'CI_A', 'CI_B')
+        self.copiar('CI_B', 'CI_A')
+        self.si('CI_A', intenta)
+        self.igual('DESCIF', 1, 'CI_A')
+        self.si('CI_A', lambda: self.poner('CIFRADO', 0))
+
     def emitir_parser(self, solo_anotaciones=False):
         b = self.b
         c = self.c
@@ -9321,6 +9204,8 @@ class Parser:
 
         def cargar_y_xref():
             if self.rango is not None:
+                b.clear(self.rango)
+                b.copy(self.rango_host, self.rango, c['T3'])
                 def con_rango():
                     pass
                 def no_rango():
@@ -9354,8 +9239,7 @@ class Parser:
             def sin_len():
                 self.medir_pdf()
             self.si('F1', sin_len)
-            # AUX_CUR se queda en PDF_MAX: las copias de objetos comprimidos
-            # van a PDF_BASE[PDF_MAX..PDF_MAX+AUX_MAX).
+            self.copiar('LEN', 'LENR')
             self.buscar_startxref()
             self.poner('VALIDO', 0)
             self.es_cero('AFTER', 'F1')
@@ -9402,12 +9286,21 @@ class Parser:
             b.if_(self.primera, cargar_y_xref)
         else:
             cargar_y_xref()
-        def recupera():
-            self.poner('ROOT', 0)
-            self.poner('ROOTS', 0)
-            self.recuperar_xref()
-        self.si_cero('VALIDO', recupera)
-        self.si('VALIDO', self._pagina_con_cache)
+        # Copias de objetos comprimidos (resolver_objstm): se direccionan a
+        # continuacion del fichero.  Con el PDF entero en la cinta quedan ahi
+        # mismo; en modo rangos, en PDF_BASE[PDF_MAX..), fuera de las ventanas.
+        self.copiar('LENR', 'LEN')
+        self.poner('AUX_REL', 0)
+        self.copiar('LENR', 'AUX_B0')
+        if self.rango is not None:
+            self._si_addr(self.rango, lambda: self.poner('AUX_B0', PDF_MAX))
+        # Todo el analizador comprueba `pos < LEN` antes de leer: si puede
+        # haber objetos comprimidos, LEN incluye su zona (LENR es el tamano
+        # del fichero).
+        def con_aux():
+            self.sumar('C_AUXMAX', 'LEN')
+        self.si('NXS', con_aux)
+        self._pagina_con_cache()
         self.es_cero('PAGEFOUND', 'F1')
         def con_pagina():
             self.poner('OK', 1)

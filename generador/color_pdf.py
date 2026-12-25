@@ -1993,7 +1993,7 @@ class RegistroEspacios:
 
     def anadir(self, esp: EspacioColor, alias: Optional[str] = None):
         clave = alias or esp.nombre
-        h = hash_nombre(clave)
+        h = resumen_nombre(clave)
         if h in self.por_hash:
             # Sustituye el espacio existente (p.ej. DefaultRGB sobre DeviceRGB)
             # conservando su id para no invalidar referencias ya emitidas.
@@ -2005,7 +2005,7 @@ class RegistroEspacios:
         self.espacios.append(esp)
 
     def por_nombre(self, nombre, ctm=None):
-        h = hash_nombre(nombre)
+        h = resumen_nombre(nombre)
         if h in self.por_hash:
             return self.espacios[self.por_hash[h]]
         esp = espacio_device(nombre)
@@ -3690,6 +3690,17 @@ def hash_nombre(nombre) -> int:
     return h
 
 
+def resumen_nombre(nombre) -> int:
+    """El resumen con el que se comparan los nombres del PDF: base 257, módulo
+    2^64.  Es exacto hasta los siete bytes; más allá, una coincidencia es
+    cosa de uno entre 2^64.  En BF lo calcula Parser._hash_paso."""
+    datos = nombre if isinstance(nombre, bytes) else str(nombre).encode('latin-1')
+    h = 0
+    for c in datos:
+        h = (h * 257 + c) % (1 << 64)
+    return h
+
+
 def emitir_hash_paso(b, byte, h, t, u, m, s, c251, flag):
     """h = (5*h + byte) mod 251 en las celdas `h` (0..250) y `byte`.
 
@@ -4595,7 +4606,7 @@ __all__ = [
     'aplicar_smask_plano', 'convertir_color_espacio', 'LienzoReferencia',
     'pixel_normal', 'pixel_blend_opaco', 'componer_grupo_pixel',
     'hornear_smask_alpha', 'hornear_smask_luminosidad', 'PintadoDiferido',
-    'EstadoGrafico', 'hash_nombre', 'HASH_MOD', 'emitir_hash_paso',
+    'EstadoGrafico', 'hash_nombre', 'resumen_nombre', 'HASH_MOD', 'emitir_hash_paso',
     'emitir_intersecar_scissor_celdas', 'emitir_pintar_rect_estado_normal',
     'emitir_pintar_rect_directo_rgb', 'emitir_encoger_clip_diferido_rgb',
     'emitir_volcar_clip_pendiente_rgb', 'emitir_volcar_ppm_sobre_blanco',

@@ -386,6 +386,12 @@ for _c, _n in _NOMBRES_WIN_EXTRA.items():
 for _c, _n in _NOMBRES_WIN_EXTRA.items():
     if _c in _TABLA_WINANSI and _n not in NOMBRE_A_UNICODE:
         NOMBRE_A_UNICODE[_n] = _TABLA_WINANSI[_c]
+# Las letras se llaman como son; las cifras, por su nombre inglés
+for _c in (*range(65, 91), *range(97, 123)):
+    NOMBRE_A_UNICODE.setdefault(chr(_c), _c)
+for _c, _n in enumerate(('zero', 'one', 'two', 'three', 'four', 'five', 'six',
+                         'seven', 'eight', 'nine'), 48):
+    NOMBRE_A_UNICODE.setdefault(_n, _c)
 
 
 def unicode_de_nombre(nombre):
@@ -720,15 +726,14 @@ CS_RANGOS = ARENA_TXTC + 0          # 64 * 10 = 640
 CS_CIDR = ARENA_TXTC + 640          # 512 * 5 = 2560
 CS_CIDC = ARENA_TXTC + 3200         # 512 * 4 = 2048
 CS_NOTDEF = ARENA_TXTC + 5248       # 64 * 5 = 320
-CS_W = ARENA_TXTC + 5568            # 1024 * 4 = 4096
 CS_W2 = ARENA_TXTC + 9664           # 256 * 8 = 2048
 CS_NOMBRES = ARENA_TXTC + 11712     # 512 * 4 = 2048
 ENC_COUNTS = ARENA_TXTC + 13760     # 16
 CS_ENC = ARENA_TXTC + 13776         # 7 * 512 = 3584
-CS_DIF = ARENA_TXTC + 17360         # 128 * 2 = 256
 CS_UNI = ARENA_TXTC + 17616         # 1024 * 4 = 4096
 CS_NAMEBUF = ARENA_TXTC + 21712     # 32
-ARENA_TXTC_FIN = CS_NAMEBUF + 32
+CS_DIF = ARENA_TXTC + 21744         # 256 * 2 = 512
+ARENA_TXTC_FIN = CS_DIF + 512
 assert ARENA_TXTC > 20_010_512 + 16384
 assert ARENA_TXTC_FIN < 20_100_000
 
@@ -736,10 +741,9 @@ MAX_RANGOS = 64
 MAX_CIDR = 512
 MAX_CIDC = 512
 MAX_NOTDEF = 64
-MAX_W = 1024
 MAX_W2 = 256
 MAX_ENC_OV = 256
-MAX_DIF = 128
+MAX_DIF = 256
 MAX_UNI = 1024
 MAX_NOMBRES = 512
 
@@ -1000,7 +1004,34 @@ class TextoRuntime:
     def _scan_key(self, start, clave, parada, out, found):
         self._ult = None
         st = start if start.startswith('FR_') else self._n(start)
+        if parada is None:
+            self.pars.scan_key_dict(st, clave, self._n(out), self._n(found))
+            return
         self.pars.scan_key(st, clave, parada, self._n(out), self._n(found))
+
+    def _valor_clave(self, start, clave, out, found):
+        """Como `_scan_key`, pero el valor puede ser una referencia."""
+        self._ult = None
+        self.pars.resolver_valor_clave(self._n(start), clave, self._n(out),
+                                       self._n(found), None)
+
+    def _milli_en_lista(self):
+        """Número de una lista a ACC, ACC2 y SECN; puede ser `N G R`."""
+        pars = self.pars
+        pos = self._n('POS')
+        self._ult = None
+        pars._asegurar_celdas('RL_INI', 'RL_SIG')
+        pars.copiar(pos, 'RL_INI')
+        self._leer_milli_signed('POS', 'ACC', 'SECN', 'OK')
+        pars.ref_en_lista('RL_INI', pos, 'RL_SIG')
+
+        def otra():
+            pars.copiar('RL_INI', pos)
+            self._ult = None
+            self._leer_milli_signed('POS', 'ACC', 'SECN', 'OK')
+            pars.copiar('RL_SIG', pos)
+        pars.si('RL_SIG', otra)
+        self._ult = None
 
     def _leer_nombre(self, pos_name, ok_name='OK'):
         """Lee un nombre PDF desde pos (tras '/') a CS_NAMEBUF y calcula
@@ -1119,12 +1150,12 @@ class TextoRuntime:
         self._set('K41', 41); self._set('K44', 44)
         # valores por defecto ISO 32000
         self._set('DW', 1000)
-        self._set('DW2_W', 880)
+        self._set('DW2_W', 1000)
         self._set('DW2_VX', 0)
-        self._set('DW2_VY', 1000)
-        self._set('DW2_WS', 0)
+        self._set('DW2_VY', 880)
+        self._set('DW2_WS', 1)
         self._set('DW2_VXS', 0)
-        self._set('DW2_VYS', 1)
+        self._set('DW2_VYS', 0)
         self._set('CODE_LEN', 1)
 
     def reiniciar_codigo(self):
@@ -1316,7 +1347,7 @@ class TextoRuntime:
         """Parsea << /BaseEncoding ... /Differences [...] >> desde pos."""
         self._cp('POS2', pos_inicio)
         # /BaseEncoding
-        self._scan_key('POS2', b'/BaseEncoding', b'endobj', 'POS', 'FOUND')
+        self._scan_key('POS2', b'/BaseEncoding', None, 'POS', 'FOUND')
         def hay_base():
             self._saltar_ws('POS')
             self._leer_pdf('POS', 'T2')
@@ -1330,7 +1361,7 @@ class TextoRuntime:
             self._si('F1', barra)
         self._si('FOUND', hay_base)
         # /Differences
-        self._scan_key('POS2', b'/Differences', b'endobj', 'POS', 'FOUND')
+        self._scan_key('POS2', b'/Differences', None, 'POS', 'FOUND')
         self._si('FOUND', lambda: self._parsear_differences('POS'))
 
     def _parsear_differences(self, pos_name):
@@ -1477,8 +1508,21 @@ class TextoRuntime:
                         self._si('F4', dig)
                     self._si('F2', lee)
             tres()
+            # las demás cifras se saltan
+            self._set('FLAG2', 1)
+            def resto():
+                self._clear('FLAG2')
+                self._leer_pdf(pos_name, 'T2')
+                self._menor_val(47, 'T2', 'F1')
+                self._menor('T2', 58, 'F3')
+                self._and('F1', 'F3', 'F4')
+                def dig():
+                    self._add(pos_name, 1)
+                    self._set('FLAG2', 1)
+                self._si('F4', dig)
+            b.while_(self._a('FLAG2'), resto)
         self._si('F1', frac)
-        # out = parte entera (unidades de 1/1000 em); la fraccion se ignora
+        # out = parte entera (1/1000 em); las milésimas quedan en ACC2
         self._cp(out_name, 'ACC')
         # signo se expone en SECN (1 negativo)
         self._clear('FLAG2', 'F1', 'F2', 'F3', 'F4')
@@ -1492,7 +1536,7 @@ class TextoRuntime:
         self._clear('DIF_N', 'GLYPH', 'BMP', 'METRICA', 'FIRST', 'LAST',
                     'MISSING')
         # /BaseFont -> Symbol / ZapfDingbats por defecto
-        self._scan_key('FR_OBJ', b'/BaseFont', b'endobj', 'POS', 'FOUND')
+        self._scan_key('FR_OBJ', b'/BaseFont', None, 'POS', 'FOUND')
         def hay_bf():
             self._saltar_ws('POS')
             self._leer_pdf('POS', 'T2')
@@ -1513,7 +1557,7 @@ class TextoRuntime:
             self._si('F1', barra)
         self._si('FOUND', hay_bf)
         # /Encoding
-        self._scan_key('FR_OBJ', b'/Encoding', b'endobj', 'POS', 'FOUND')
+        self._scan_key('FR_OBJ', b'/Encoding', None, 'POS', 'FOUND')
         def hay_enc():
             self._saltar_ws('POS')
             self._leer_pdf('POS', 'T2')
@@ -1530,7 +1574,7 @@ class TextoRuntime:
         # metricas simples
         for clave, destino in ((b'/FirstChar', 'FIRST'),
                                (b'/LastChar', 'LAST')):
-            self._scan_key('FR_OBJ', clave, b'endobj', 'POS', 'FOUND')
+            self._scan_key('FR_OBJ', clave, None, 'POS', 'FOUND')
             def hay(clave=clave, destino=destino):
                 self._saltar_ws('POS')
                 self._leer_entero('POS', 'ACC', 'OK')
@@ -1538,13 +1582,13 @@ class TextoRuntime:
                     self._cp(destino, 'ACC')
                 self._si('OK', ok)
             self._si('FOUND', hay)
-        self._scan_key('FR_OBJ', b'/Widths', b'endobj', 'POS', 'FOUND')
+        self._scan_key('FR_OBJ', b'/Widths', None, 'POS', 'FOUND')
         def hay_w():
             self._set('METRICA', 1)
         self._si('FOUND', hay_w)
         # /MissingWidth esta en el FontDescriptor (FR_DESC si existe) o en FR_OBJ
         for obj in ('FR_DESC', 'FR_OBJ'):
-            self._scan_key(obj, b'/MissingWidth', b'endobj', 'POS', 'FOUND')
+            self._scan_key(obj, b'/MissingWidth', None, 'POS', 'FOUND')
             def hay(obj=obj):
                 self._saltar_ws('POS')
                 self._leer_pdf('POS', 'T2')
@@ -1573,7 +1617,7 @@ class TextoRuntime:
         # puede ser 'N G R'
         self.pars.parsear_ref(self._n('POS'), self._n('ACC'), self._n('OK'))
         def hay():
-            self.pars.buscar_secuencial_objeto(self._n('ACC'), self._n('POS2'), self._n('OK2'))
+            self.pars.resolver_objeto_off(self._n('ACC'), self._n('POS2'), self._n('OK2'))
             def obj():
                 self._parsear_encoding_dict('POS2')
             self._si('OK2', obj)
@@ -1613,7 +1657,7 @@ class TextoRuntime:
         def base():
             # default: 32..126 -> code ; (mode 1 o 4) y 160..255 -> code
             self._clear('GLYPH')
-            self._set('T9', 32); self._menor('T9', code_name, 'F1')
+            self._set('T9', 31); self._menor('T9', code_name, 'F1')
             self._menor(code_name, 'K127', 'F2')
             self._and('F1', 'F2', 'F3')
             self._cp('T7', code_name)
@@ -1720,19 +1764,18 @@ class TextoRuntime:
     # /W, /W2, /DW2 del CIDFont
     # ------------------------------------------------------------------
     def _append_w(self):
-        """Añade a CS_W una entrada con lo=SECV, hi=NTOT, w=ACC/SECN."""
-        self._menor('W_N', MAX_W, 'F1')
-        def dentro():
-            self._cp('IDX', 'W_N'); self._mul_const('IDX', 4)
-            self._cp('VAL', 'SECV'); self._escribir_arena(CS_W, 'IDX', 'VAL')
-            self._cp('IDX', 'W_N'); self._mul_const('IDX', 4); self._add('IDX', 1)
-            self._cp('VAL', 'NTOT'); self._escribir_arena(CS_W, 'IDX', 'VAL')
-            self._cp('IDX', 'W_N'); self._mul_const('IDX', 4); self._add('IDX', 2)
-            self._cp('VAL', 'ACC'); self._escribir_arena(CS_W, 'IDX', 'VAL')
-            self._cp('IDX', 'W_N'); self._mul_const('IDX', 4); self._add('IDX', 3)
-            self._cp('VAL', 'SECN'); self._escribir_arena(CS_W, 'IDX', 'VAL')
-            self._add('W_N', 1)
-        self._si('F1', dentro)
+        """Avance ACC (y milésimas en ACC2) para los CID de SECV a NTOT."""
+        import fuentes_bf
+        import fuentes_contornos_runtime as fcr
+        self._ult = None
+        L = fcr.disposicion()
+        e = fuentes_bf._Ops(self.b, L)
+        # un avance negativo no tiene sentido en horizontal
+        e.if_nonzero(self._a('SECN'), lambda: (
+            e.clear(self._a('ACC')), e.clear(self._a('ACC2'))))
+        e.mul1000(self._a('ACC'), L['WA_A'])
+        e.add_cell(L['WA_A'], self._a('ACC2'))
+        fcr.guarda_ancho(self.b, self._a('SECV'), self._a('NTOT'), L['WA_A'])
 
     def _append_w2(self):
         """Añade a CS_W2: lo=SECV, hi=NTOT, w1y=(ACC,SECN),
@@ -1773,7 +1816,7 @@ class TextoRuntime:
         clave = b'/W2' if tabla_w2 else b'/W'
         contador = 'W2_N' if tabla_w2 else 'W_N'
         self._set(contador, 0)
-        self._scan_key(obj_name, clave, b'endobj', 'POS', 'FOUND')
+        self._valor_clave(obj_name, clave, 'POS', 'FOUND')
         def hay():
             self._saltar_ws('POS')
             self._leer_pdf('POS', 'T2')
@@ -1796,6 +1839,9 @@ class TextoRuntime:
                             self._leer_entero('POS', 'SECV', 'OK')
                             def c1_ok():
                                 self._saltar_ws('POS')
+                                self._ult = None
+                                self.pars.valor_en_lista(self._n('POS'),
+                                                         'RL_FIN')
                                 self._leer_pdf('POS', 'T2')
                                 self._igual_val('T2', 91, 'F1')  # lista?
                                 def lista():
@@ -1813,9 +1859,10 @@ class TextoRuntime:
                                                 self._add('POS', 1)
                                             self._si('F3', cierra)
                                             def numero():
-                                                self._leer_milli_signed(
-                                                    'POS', 'ACC', 'SECN', 'OK')
+                                                self._milli_en_lista()
                                                 def si_num():
+                                                    # cada entrada vale para su CID
+                                                    self._cp('SECV', 'NTOT')
                                                     if not tabla_w2:
                                                         self._append_w()
                                                     else:
@@ -1839,13 +1886,18 @@ class TextoRuntime:
                                             self._si_no('F3', numero)
                                         self._si('F2', dentro_l)
                                     b.while_(self._a('ST1_V'), bucle_lista)
+                                    self._ult = None
+                                    self.pars.si('RL_FIN', lambda: self.pars.copiar(
+                                        'RL_FIN', self._n('POS')))
                                     self._set('SEC', 1)
                                 def rango():
                                     # c1 c2 w (y para W2: w1y vx vy)
                                     self._leer_entero('POS', 'NTOT', 'OK')
+                                    self._ult = None
+                                    self.pars.si('RL_FIN', lambda: self.pars.copiar(
+                                        'RL_FIN', self._n('POS')))
                                     def c2_ok():
-                                        self._leer_milli_signed(
-                                            'POS', 'ACC', 'SECN', 'OK')
+                                        self._milli_en_lista()
                                         def w_ok():
                                             if not tabla_w2:
                                                 self._append_w()
@@ -1873,10 +1925,10 @@ class TextoRuntime:
         self._si('FOUND', hay)
 
     def _parsear_DW2(self, obj_name):
-        self._set('DW2_W', 880); self._set('DW2_WS', 0)
+        self._set('DW2_W', 1000); self._set('DW2_WS', 1)
         self._set('DW2_VX', 0); self._set('DW2_VXS', 0)
-        self._set('DW2_VY', 1000); self._set('DW2_VYS', 1)
-        self._scan_key(obj_name, b'/DW2', b'endobj', 'POS', 'FOUND')
+        self._set('DW2_VY', 880); self._set('DW2_VYS', 0)
+        self._valor_clave(obj_name, b'/DW2', 'POS', 'FOUND')
         def hay():
             self._saltar_ws('POS')
             self._leer_pdf('POS', 'T2')
@@ -1884,13 +1936,13 @@ class TextoRuntime:
             def arr():
                 self._add('POS', 1)
                 self._leer_milli_signed('POS', 'ACC', 'SECN', 'OK')
-                def w1():
-                    self._cp('DW2_W', 'ACC'); self._cp('DW2_WS', 'SECN')
+                def vy():
+                    self._cp('DW2_VY', 'ACC'); self._cp('DW2_VYS', 'SECN')
                     self._leer_milli_signed('POS', 'ACC', 'SECN', 'OK')
-                    def vy():
-                        self._cp('DW2_VY', 'ACC'); self._cp('DW2_VYS', 'SECN')
-                    self._si('OK', vy)
-                self._si('OK', w1)
+                    def w1():
+                        self._cp('DW2_W', 'ACC'); self._cp('DW2_WS', 'SECN')
+                    self._si('OK', w1)
+                self._si('OK', vy)
             self._si('F1', arr)
         self._si('FOUND', hay)
 
@@ -2598,6 +2650,14 @@ class TextoRuntime:
             self._add('UNI_N', 1)
         self._si('F1', dentro)
 
+    def _tu_corchete(self):
+        """'[' tras <lo> <hi> abre la lista de destinos y ']' la cierra."""
+        for ch, de, a in ((91, 2, 3), (93, 3, 0)):
+            self._igual_val('T2', ch, 'F1')
+            self._igual_val('TU_SEC', de, 'F2')
+            self._and('F1', 'F2', 'F3')
+            self._si('F3', lambda a=a: self._set('TU_SEC', a))
+
     def _tu_token_hex(self):
         self._igual_val('SEC', 5, 'F1')
         def bfchar():
@@ -2623,26 +2683,30 @@ class TextoRuntime:
                 def hi():
                     self._cp('ST2_V', 'TV'); self._cp('ST2_N', 'TN')
                     self._set('TU_SEC', 2)
-                def dst():
-                    self._primer_utf16('TV', 'TN', 'UNI')
+                def rango():
+                    # <lo> <hi> <destino>; vacío si hi < lo
                     self._cp('TU_CODE', 'ST1_V')
-                    self._cp('TU_N', 'ST2_V')
-                    self.pars.restar(self._n('TU_N'), self._n('ST1_V'))
-                    self._add('TU_N', 1)
-                    self._set('FLAG2', 1)
+                    self._ge('ST2_V', 'ST1_V', 'FLAG2')
                     def bucle():
-                        self._clear('FLAG2')
-                        self._menor('K0', 'TU_N', 'F4')
-                        def paso():
-                            self._append_uni('ST1_N', 'TU_CODE', 'UNI')
-                            self._add('TU_CODE', 1)
-                            self._add('UNI', 1)
-                            self._add('TU_N', -1)
-                            self._menor('K0', 'TU_N', 'F4')
-                            self._si('F4', lambda: self._set('FLAG2', 1))
-                        self._si('F4', paso)
+                        self._append_uni('ST1_N', 'TU_CODE', 'UNI')
+                        self._add('UNI', 1)
+                        self._menor('TU_CODE', 'ST2_V', 'F4')
+                        self._menor('UNI_N', MAX_UNI, 'F2')
+                        self._and('F4', 'F2', 'FLAG2')
+                        self._add('TU_CODE', 1)
                     self.b.while_(self._a('FLAG2'), bucle)
                     self._clear('TU_SEC')
+                def elemento():
+                    # <lo> <hi> [<d0> <d1> ...]: un destino por código
+                    self._ge('ST2_V', 'ST1_V', 'F4')
+                    self._si('F4', lambda: self._append_uni(
+                        'ST1_N', 'ST1_V', 'UNI'))
+                    self._add('ST1_V', 1)
+                def dst():
+                    self._primer_utf16('TV', 'TN', 'UNI')
+                    self._igual_val('TU_SEC', 3, 'F4')
+                    self._si('F4', elemento)
+                    self._si_no('F4', rango)
                 self._si('F3', hi)
                 self._si_no('F3', dst)
             self._si('F2', lo)
@@ -2651,12 +2715,12 @@ class TextoRuntime:
 
     def _parsear_tounicode_si_existe(self, obj_name='FR_OBJ'):
         self._clear('UNI_N', 'UNI', 'TU_SEC')
-        self._scan_key(obj_name, b'/ToUnicode', b'endobj', 'POS', 'FOUND')
+        self._scan_key(obj_name, b'/ToUnicode', None, 'POS', 'FOUND')
         def hay():
             self.pars.parsear_ref(self._n('POS'), self._n('ACC'),
                                   self._n('OK'))
             def ok():
-                self.pars.buscar_secuencial_objeto(
+                self.pars.resolver_objeto_off(
                     self._n('ACC'), self._n('POS2'), self._n('OK2'))
                 def obj():
                     self.fr._abrir_fontfile(self._n('POS2'))
@@ -2802,6 +2866,8 @@ class TextoRuntime:
                                             self._set('FLAG', 1)
                                         self._si('F1', literal)
                                         def otro2():
+                                            if tounicode:
+                                                self._tu_corchete()
                                             self._add('OFF', 1)
                                             self._set('FLAG', 1)
                                         self._si_no('F1', otro2)
@@ -2839,11 +2905,11 @@ class TextoRuntime:
                     'WMODE_PEND', 'ULT_NOMBRE', 'DIF_N', 'GLYPH', 'CID',
                     'GID', 'MAPEO_OK', 'SEC', 'TSTAGE')
         self._set('DW', 1000)
-        self._set('DW2_W', 880); self._set('DW2_WS', 0)
+        self._set('DW2_W', 1000); self._set('DW2_WS', 1)
         self._set('DW2_VX', 0); self._set('DW2_VXS', 0)
-        self._set('DW2_VY', 1000); self._set('DW2_VYS', 1)
+        self._set('DW2_VY', 880); self._set('DW2_VYS', 0)
         # /Encoding
-        self._scan_key(obj_name, b'/Encoding', b'endobj', 'POS', 'FOUND')
+        self._scan_key(obj_name, b'/Encoding', None, 'POS', 'FOUND')
         def hay_enc():
             self._saltar_ws('POS')
             self._leer_pdf('POS', 'T2')
@@ -2875,7 +2941,7 @@ class TextoRuntime:
                     self.pars.parsear_ref(self._n('POS'), self._n('ACC'),
                                           self._n('OK'))
                     def hay():
-                        self.pars.buscar_secuencial_objeto(
+                        self.pars.resolver_objeto_off(
                             self._n('ACC'), self._n('POS2'), self._n('OK2'))
                         def obj():
                             self.fr._abrir_fontfile(self._n('POS2'))
@@ -2896,6 +2962,8 @@ class TextoRuntime:
         self._si_no('FOUND', self._fallback_identity)
         # metricas del descendiente
         self._clear('W_N', 'W2_N')
+        import fuentes_contornos_runtime as fcr
+        fcr.olvida_anchos(self.b)
         self.fr._leer_dw(self._n('DESC_OBJ'))
         self._cp('DW', 'FR_DW')
         self._parsear_DW2('DESC_OBJ')
@@ -2903,7 +2971,7 @@ class TextoRuntime:
         self._parsear_W('DESC_OBJ', True)
         # /MissingWidth en el descriptor (o en el propio descendiente)
         self._clear('MISSING')
-        self._scan_key('FR_DESC', b'/MissingWidth', b'endobj', 'POS',
+        self._scan_key('FR_DESC', b'/MissingWidth', None, 'POS',
                        'FOUND')
         def hay_miss():
             self._saltar_ws('POS')
@@ -2912,7 +2980,7 @@ class TextoRuntime:
             self._si('F1', lambda: self._cp('MISSING', 'ACC'))
         self._si('FOUND', hay_miss)
         # /CIDToGIDMap: 1 = Identity; 2 = stream (interfaz para task_fonts)
-        self._scan_key('DESC_OBJ', b'/CIDToGIDMap', b'endobj', 'POS',
+        self._scan_key('DESC_OBJ', b'/CIDToGIDMap', None, 'POS',
                        'FOUND')
         def hay_map():
             self._saltar_ws('POS')
@@ -2955,35 +3023,36 @@ class TextoRuntime:
         self._si_no('F1', cmap)
 
     def _buscar_w(self, cid_name):
+        import fuentes_bf
+        import fuentes_contornos_runtime as fcr
         self._cp('WMAG', 'DW')
         self._clear('WSGN')
-        self._set('J', 0)
-        self._set('FLAG2', 1)
-        def bucle():
-            self._clear('FLAG2')
-            self._menor('J', 'W_N', 'F1')
-            def dentro():
-                self._cp('IDX', 'J'); self._mul_const('IDX', 4)
-                self._leer_arena(CS_W, 'IDX', 'W_LO')
-                self._cp('IDX', 'J'); self._mul_const('IDX', 4); self._add('IDX', 1)
-                self._leer_arena(CS_W, 'IDX', 'W_HI')
-                self._ge(cid_name, 'W_LO', 'F2')
-                self._cp('T5', 'W_HI'); self._add('T5', 1)
-                self._menor(cid_name, 'T5', 'F3')
-                self._and('F2', 'F3', 'F4')
-                def hit():
-                    self._cp('IDX', 'J'); self._mul_const('IDX', 4); self._add('IDX', 2)
-                    self._leer_arena(CS_W, 'IDX', 'WMAG')
-                    self._cp('IDX', 'J'); self._mul_const('IDX', 4); self._add('IDX', 3)
-                    self._leer_arena(CS_W, 'IDX', 'WSGN')
-                self._si('F4', hit)
-                self._add('J', 1); self._set('FLAG2', 1)
-            self._si('F1', dentro)
-        self.b.while_(self._a('FLAG2'), bucle)
+        self._ult = None
+        L = fcr.disposicion()
+        e = fuentes_bf._Ops(self.b, L)
+        fcr.lee_ancho(self.b, self._a(cid_name), L['WA_A'], L['WA_N'])
+
+        def suyo():
+            for x in range(140, 147):
+                e.clear(L['H%d' % x])
+            e.set(L['WA_F'], 1000)
+            e.clear(self._a('WMAG'))
+            fcr.indice.div_u(self.b, L['H147'], L['WA_A'], L['WA_F'],
+                             self._a('WMAG'),
+                             [L['H%d' % x] for x in range(140, 147)])
+        e.if_nonzero(L['WA_N'], suyo)
 
     def _buscar_w2(self, cid_name):
         self._cp('W1Y_TM', 'DW2_W'); self._cp('W1Y_TS', 'DW2_WS')
-        self._cp('VX_TM', 'DW2_VX'); self._cp('VX_TS', 'DW2_VXS')
+        # sin /W2, vx es la mitad del ancho horizontal
+        self._set('VX_TM', 0); self._set('VX_TS', 0)
+        self._cp('T7', 'WMAG')
+        def mitad():
+            self._add('T7', -1)
+            self._menor('K0', 'T7', 'F1')
+            self._si('F1', lambda: self._add('T7', -1))
+            self._add('VX_TM', 1)
+        self.b.while_(self._a('T7'), mitad)
         self._cp('VY_TM', 'DW2_VY'); self._cp('VY_TS', 'DW2_VYS')
         self._set('J', 0)
         self._set('FLAG2', 1)

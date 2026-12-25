@@ -21,8 +21,9 @@ medio de la curva respecto al punto medio de la cuerda:
     B(1/2) - (P0+P3)/2 = (3/8) * (P1 + P2 - P0 - P3)
 
 asi que `3 * (|P1+P2-P0-P3|_x + |...|_y)` mide la curvatura con sumas y
-restas. Umbrales en pixeles: 96, 384 y 1536 (12, 48 y 192 px de desviacion
-Manhattan); cada subdivision reduce la desviacion unas cuatro veces.
+restas. Las celdas crv_k96, crv_k384 y crv_k1536 guardan los umbrales reales,
+6, 24 y 96 (0,75, 3 y 12 px de desviacion Manhattan); los nombres vienen de los
+valores antiguos. Cada subdivision reduce la desviacion unas cuatro veces.
 
 Los vertices se obtienen por subdivisiones de De Casteljau: cada mitad de
 una subcurva solo necesita promedios de dos puntos (`(a+b)/2`), calculados

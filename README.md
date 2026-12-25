@@ -1,11 +1,26 @@
 # Corchete
 
-Lector de PDF escrito en Brainfuck puro de ocho órdenes que dibuja páginas en PPM. El host le pasa el PDF original al motor; el análisis del PDF y el dibujo los hace Brainfuck. Es la primera versión pública y todavía le quedan cosas por pulir.
+Lector de PDF que dibuja páginas en PPM. El programa usa solo las ocho órdenes de Brainfuck, pero **no es Brainfuck puro**: lleva marcas que solo entiende su traductor (ver [Qué es Brainfuck y qué no](#qué-es-brainfuck-y-qué-no)). El host le pasa el PDF original al motor; el análisis del PDF y el dibujo los hace el programa.
+
+## Qué es Brainfuck y qué no
+
+- **Marcas.** Las restas, comparaciones, productos, divisiones, desplazamientos, buena parte de los accesos indexados a memoria y algunos saltos del puntero van como marcas: secuencias de las ocho órdenes que en un intérprete corriente no calculan nada y que `c/bf2c.c` cambia por operaciones de C. Por eso `lector.bf` no funciona en un intérprete corriente.
+- **Secuencias reconocidas.** Otra parte sí es Brainfuck estándar (núcleos de `generador/puro.py`, accesos por pasillo, carga de la entrada), y `bf2c` la baja a una operación de C cuando la secuencia coincide entera. Los accesos por pasillo dan por hecho que las celdas auxiliares están a cero.
+- **Máquina.** Celdas de 64 bits, cinta de 96 millones de celdas y cada octeto de la entrada como valor + 1, con 0 al final (`--mas-uno`).
+
+## Lo que no dibuja o aproxima
+
+- El lado mayor llega a 1024 px; por encima da un error.
+- Varios topes descartan contenido **sin avisar**: por ejemplo, Forms de más de 4 MB, fuentes incrustadas de más de 2,5 MB, imágenes de más de 8192 px de ancho o más de 2500 baldosas con contenido complejo. Están como constantes en cada módulo de `generador/`.
+- Los mosaicos con baldosas de menos de un píxel cuadrado o con más de un millón visibles se dibujan con una celda más grande.
+- Las mallas de parches se parten en 24 trozos fijos, y las funciones muestreadas interpolan hasta 10 entradas.
+- CMYK es una conversión aproximada, y no hay perfiles ICC en imágenes, `/Matte` ni `/Interpolate`.
+- Faltan apariencias de anotaciones. Los PDF que piden contraseña salen en blanco.
 
 ## Archivos
 
-- `lector.bf.d/`: el programa Brainfuck completo, 2,3 GiB, partido en 48 trozos de unos 49 MiB. Los trozos no son programas independientes: solo la concatenación forma el lector válido. `partes.sha256` guarda el SHA-256 y el tamaño de cada trozo; `lector.bf.sha256` guarda el del fichero completo.
-- `generador/`: los 59 módulos Python que emiten `lector.bf` (solo biblioteca estándar de Python 3.11 o posterior). Es el sitio para auditar la lógica: el `.bf` es el resultado de ejecutar `generador/lector.py`.
+- `lector.bf.d/`: el programa completo, 3,4 GiB, partido en 71 trozos de unos 49 MiB. Los trozos no son programas independientes: solo la concatenación forma el lector válido. `partes.sha256` guarda el SHA-256 y el tamaño de cada trozo; `lector.bf.sha256` guarda el del fichero completo.
+- `generador/`: los módulos Python que emiten `lector.bf` (solo biblioteca estándar de Python 3.11 o posterior). Es el sitio para auditar la lógica: el `.bf` es el resultado de ejecutar `generador/lector.py`.
 - `reproducir.sh`: regenera `lector.bf` desde `generador/` y comprueba su tamaño y SHA-256.
 - `construir.sh`: monta y verifica `lector.bf`, lo traduce a C y compila todo.
 - `host.c`: el host y la línea de órdenes. Lanza el motor y guarda el PPM; no analiza ni reescribe el PDF. Para PDFs que no caben en la cinta usa el protocolo de rangos sobre el fichero original.
@@ -33,7 +48,7 @@ Si quieres comprobar que `generador/` produce exactamente `lector.bf`:
 ./reproducir.sh
 ```
 
-Tarda varios minutos, escribe 2,3 GiB en `lector.bf` (más un temporal mientras lo genera) y necesita varios GB de RAM. Usa `PYTHONHASHSEED=0` y comprueba el SHA-256 global contra `lector.bf.sha256`. Para que `reproducir.sh` deje un fichero con otro nombre, pásalo como argumento.
+Tarda varios minutos, escribe 3,4 GiB en `lector.bf` (más un temporal mientras lo genera) y necesita varios GB de RAM. Usa `PYTHONHASHSEED=0` y comprueba el SHA-256 global contra `lector.bf.sha256`. Para que `reproducir.sh` deje un fichero con otro nombre, pásalo como argumento.
 
 ## Uso
 
@@ -53,7 +68,7 @@ rm -rf lector.bf lector.bf.tmp* lector.c bf2c dividir build_cache lector_fast le
 
 ## Licencia
 
-MITNC-1.0 (MIT + NO CLAUDE). Todo el código de este repositorio, incluido `generador/`, se distribuye bajo esta licencia.
+MITNC-1.0 (MIT + NO CLAUDE), salvo lo que viene de otros, que conserva la suya: los contornos de las fuentes de reserva (SIL OFL 1.1) y lo que detalla [PROCEDENCIA.md](PROCEDENCIA.md).
 
 <details>
 <summary>Texto completo de la licencia</summary>

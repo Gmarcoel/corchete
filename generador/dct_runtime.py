@@ -117,7 +117,9 @@ _ARRAYS = [
     ('QSEEN', 4), ('HSEEN', 8), ('CDEC', 4),
     # Progresivo: rejilla de bloques por componente y base en la arena de
     # coeficientes (una celda por coeficiente, codificado mag*2+signo).
-    ('BKW', 4), ('BKH', 4), ('COFBASE', 4),
+    # BKW x BKH son los que se ven; BKS, los que ocupa una fila contando los
+    # de relleno que traen las pasadas entrelazadas.
+    ('BKW', 4), ('BKH', 4), ('BKS', 4), ('COFBASE', 4),
 ]
 
 
@@ -383,6 +385,7 @@ class _EmisorDCT(_EmisorJ):
         self._cero_arr('CDEC', 4)
         self._cero_arr('BKW', 4)
         self._cero_arr('BKH', 4)
+        self._cero_arr('BKS', 4)
         self._cero_arr('COFBASE', 4)
 
     # ------------------------------------------------------------------
@@ -641,7 +644,12 @@ class _EmisorDCT(_EmisorJ):
                 self.doble(C['PG_T2'])
             self._div_ceil(C['PG_T4'], C['H_IMG'], C['PG_T2'])
             self.escribir_arr('BKH', C['PG_I'], C['PG_T4'])
-            # bloques = BKW*BKH ; celdas = bloques*64
+            # BKS = MCU_COLS*H ; celdas = BKS*MCU_ROWS*V*64
+            self.leer_arr('SOFH', C['PG_I'], C['PG_T5'])
+            self._mul_var(C['PG_T3'], C['MCU_COLS'], C['PG_T5'])
+            self.escribir_arr('BKS', C['PG_I'], C['PG_T3'])
+            self.leer_arr('SOFV', C['PG_I'], C['PG_T5'])
+            self._mul_var(C['PG_T4'], C['MCU_ROWS'], C['PG_T5'])
             self._mul_var(C['PG_T5'], C['PG_T3'], C['PG_T4'])
             for _ in range(6):
                 self.doble(C['PG_T5'])
@@ -1696,9 +1704,9 @@ class _EmisorDCT(_EmisorJ):
     # JPEG progresivo (SOF2): arena de coeficientes y pasadas
     # ------------------------------------------------------------------
     def _pg_coef_idx(self, c_cell, bx_cell, by_cell, nat_cell, out):
-        """out = COFBASE[c] + (by*BKW[c] + bx)*64 + nat."""
+        """out = COFBASE[c] + (by*BKS[c] + bx)*64 + nat."""
         C = self.C
-        self.leer_arr('BKW', c_cell, C['PG_T0'])
+        self.leer_arr('BKS', c_cell, C['PG_T0'])
         self._mul_var(C['PG_T1'], by_cell, C['PG_T0'])
         self.sumar(C['PG_T1'], bx_cell)
         for _ in range(6):

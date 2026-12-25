@@ -739,68 +739,21 @@ class EmisorWidgets:
 
     # -- paleta -------------------------------------------------------------
     def _asegurar_color(self, r, g, bb, out_idx):
-        """out_idx = indice de paleta + 1 de (r,g,bb); lo anade si falta."""
+        """out_idx = R + 256 G + 65536 B + 2^24, el valor que va al lienzo."""
         b = self.b
-        lay = self.lay
-        b.clear(self.FOUND)
         b.clear(self.CNT)
-        self._set(self.CNT2, lay.ncol)
+        b.set(self.CNT, 256)
+        b.copy(bb, self.CNT, self.TP)
+        ac = self.CNT
+        for celda, dst in ((g, self.CNT2), (r, out_idx)):
+            b.clear(dst)
+            b.copy(celda, dst, self.TP)
 
-        def vuelta():
-            def busca():
-                self._leer_arena(lay.pal_r, self.CNT, self.T0)
-                self._eqv(self.T0, r, self.T1)
-
-                def si_r():
-                    self._leer_arena(lay.pal_g, self.CNT, self.T2)
-                    self._eqv(self.T2, g, self.T0)
-
-                    def si_g():
-                        self._leer_arena(lay.pal_b, self.CNT, self.T3)
-                        self._eqv(self.T3, bb, self.T0)
-
-                        def si_b():
-                            b.set(self.FOUND, 1)
-                            b.clear(out_idx)
-                            b.copy(self.CNT, out_idx, self.TP)
-                            b.add(out_idx, 1)
-
-                        self._si(self.T0, si_b)
-
-                    self._si(self.T0, si_g)
-
-                self._si(self.T1, si_r)
-
-            self._not(self.FOUND, self.T1)
-            self._si(self.T1, busca)
-            b.add(self.CNT, 1)
-            b.sub(self.CNT2, 1)
-
-        b.while_(self.CNT2, vuelta)
-
-        def insertar():
-            b.set(self.T7, lay.pal_max)
-            self._lt(lay.ncol, self.T7, self.T2)
-
-            def hay():
-                self._set(self.T3, lay.ncol)
-                b.add(lay.ncol, 1)
-
-            def no_hay():
-                b.set(self.T3, lay.pal_max - 1)
-
-            self._si(self.T2, hay)
-            self._not(self.T2, self.T7)
-            self._si(self.T7, no_hay)
-            self._escribir_arena(lay.pal_r, self.T3, r)
-            self._escribir_arena(lay.pal_g, self.T3, g)
-            self._escribir_arena(lay.pal_b, self.T3, bb)
-            b.clear(out_idx)
-            b.copy(self.T3, out_idx, self.TP)
-            b.add(out_idx, 1)
-
-        self._not(self.FOUND, self.T1)
-        self._si(self.T1, insertar)
+            def por256(ac=ac, dst=dst):
+                b.sub(ac, 1)
+                b.add(dst, 256)
+            b.while_(ac, por256)
+            ac = dst
 
     def _color_de(self, has_off, r_off, g_off, b_off, idx_dst):
         """idx_dst = indice+1 del color (has,r,g,b) del registro; 0 si no."""

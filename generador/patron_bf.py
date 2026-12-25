@@ -14,13 +14,14 @@ Runtime acotado para `/Pattern cs /Nombre scn ... f`:
     64x32 muestras empaquetadas en una celda por píxel y la consulta por
     píxel con fase incremental Q16.16.
 
-El código generado es Brainfuck estándar de ocho órdenes.  Los intrínsecos
-aritméticos de `indice.py` (mul_q16, div_u) tienen caída lenta en BF puro.
+El código generado usa las ocho órdenes de Brainfuck.  Las operaciones de
+`indice.py` (mul_q16, div_u) van como marcas que solo calcula `bf2c`.
 """
 
 import indice
 from bfasm import BF, SCRATCH, SCRATCH2
-from pdfparse import (PAT_STREAM_BASE, PAT_STREAM_CAP, PAT_OPS_BASE,
+from pdfparse import (FORM_AP_MAX, PAT_STREAM_BASE, PAT_STREAM_CAP, PAT_CAJAS_CAP,
+                      PAT_OPS_BASE,
                       PAT_OP_STRIDE, PAT_MAX_OPS, PAT_DESC_BASE,
                       PAT_DESC_STRIDE, PAT_MAX_PAT, PAT_BM_BASE,
                       PAT_BM_W, PAT_BM_H, PAT_BM_CELLS)
@@ -93,7 +94,7 @@ for _n in (
     'PAT_OK', 'PAT_POS', 'PAT_POS2', 'PAT_FOUND', 'PAT_OK2',
     'PAT_OP_TOTAL', 'PAT_STREAM_LEN', 'PAT_ST_DST', 'PAT_ST_LEN',
     'PAT_DICT', 'PAT_RES', 'PAT_TMP0', 'PAT_TMP1', 'PAT_TMP2',
-    'PAT_CPOS', 'PAT_CLEN', 'PAT_BYTE', 'PAT_BYTE2',
+    'PAT_LARGO', 'PAT_CPOS', 'PAT_CLEN', 'PAT_BYTE', 'PAT_BYTE2',
     'BM_DESC', 'BM_MODE', 'BM_TARGET', 'BM_X0S', 'BM_X0M', 'BM_X0E',
     'BM_Y0S', 'BM_Y0M', 'BM_Y0E', 'BM_WS', 'BM_WM', 'BM_WE',
     'BM_HS', 'BM_HM', 'BM_HE', 'BM_DXS', 'BM_DXM', 'BM_DXE',
@@ -124,7 +125,7 @@ for _n in (
     'FASE_T4', 'FASE_T5', 'FASE_T6', 'FASE_T7',
     'EV_T0', 'EV_T1', 'EV_T2', 'EV_T3', 'EV_T4', 'EV_T5',
     'EV_T6', 'EV_T7', 'EV_T8', 'EV_T9', 'EV_T10', 'EV_T11',
-    'ANCHOR',
+    'ANCHOR', 'PAT_PAINT',
 ):
     C[_n] = _alloc(1)[0]
 
@@ -1024,7 +1025,7 @@ def parse_pdf_float(b, pars, pos_name, os, om, oe, w):
             def no_cero():
                 b.set(any, 1)
                 b.clear(w[13]); b.copy(sig, w[13], SCRATCH)
-                b.clear(w[14]); b.add(w[14], 5)
+                b.clear(w[14]); b.add(w[14], 7)
                 _lt_u(b, w[13], w[14], w[15], w[16:20])
                 def acumula():
                     _mul10(b, mant, w[10])
@@ -1059,7 +1060,7 @@ def parse_pdf_float(b, pars, pos_name, os, om, oe, w):
                     b.sub(exp10, 1)
                 def normal():
                     b.clear(w[13]); b.copy(sig, w[13], SCRATCH)
-                    b.clear(w[14]); b.add(w[14], 5)
+                    b.clear(w[14]); b.add(w[14], 7)
                     _lt_u(b, w[13], w[14], w[15], w[16:20])
                     def acumula():
                         b.set(any, 1)
@@ -1221,8 +1222,8 @@ def desc_escribir_mat(b, d, off_base, src, w):
 # Parseo de diccionario de patron y arbol de patrones (worklist)
 # ---------------------------------------------------------------------------
 def _leer_clave(b, pars, clave, w):
-    """scan_key desde PB_DICT; deja pos en PB_DESC0 y found en PB_FOUND."""
-    pars.scan_key('PB_DICT', clave, b'stream', 'PB_DESC0', 'PB_FOUND')
+    """clave del diccionario PB_DICT: pos en PB_DESC0 y found en PB_FOUND."""
+    pars.scan_key_dict('PB_DICT', clave, 'PB_DESC0', 'PB_FOUND')
 
 
 def _pos_key(b, pars, clave, found_cell, w):
@@ -1304,7 +1305,8 @@ def parsear_patron_obj(b, pars, d, obj_off, w):
         _if0(b, W_PA[48], lambda: b.set(fail, 1))
     _if(b, C['PAT_FOUND'], con_pt)
 
-    # PaintType == 1
+    # PaintType: 1, con sus colores; 2, con el de quien lo use
+    b.clear(C['PAT_PAINT']); b.add(C['PAT_PAINT'], 1)
     _leer_clave(b, pars, b'/PaintType', w)
     def con_paint():
         pars.saltar_ws('PB_DESC0')
@@ -1316,8 +1318,8 @@ def parsear_patron_obj(b, pars, d, obj_off, w):
         _eq_cell(b, W_PA[41], W_PA[43], W_PA[46], W_PA)
         _eq_cell(b, W_PA[40], CONST['C0'], W_PA[47], W_PA)
         _and(b, W_PA[46], W_PA[47], W_PA[48], W_PA[49])
-        _if0(b, W_PA[48], lambda: b.set(fail, 1))
-        desc_poner(b, d, D_PAINT, W_PA[48], w)
+        _if0(b, W_PA[48], lambda: b.add(C['PAT_PAINT'], 1))
+        desc_poner(b, d, D_PAINT, C['PAT_PAINT'], w)
     _if(b, C['PAT_FOUND'], con_paint)
 
     # TilingType (se guarda)
@@ -1408,11 +1410,24 @@ def parsear_patron_obj(b, pars, d, obj_off, w):
     pars.poner('FORM_CAP', PAT_STREAM_CAP)
     pars.cargar_form_stream(max_len=PAT_STREAM_CAP, base=PAT_STREAM_BASE)
     _cp(b, C['PAT_STREAM_LEN'], pars.c['FORM_LEN'], SCRATCH)
-    pars.poner('FORM_CAP', 102400)
-    _if0(b, pars.c['ST_OK'], lambda: b.set(fail, 1))
-    # contenido -> ops
+    pars.poner('FORM_CAP', FORM_AP_MAX)
+    # si no cabe se ejecuta: la lista, vacía, no vale
+    _cp(b, C['PAT_LARGO'], pars.c['ST_TRUNC'], SCRATCH)
+
+    _if0(b, pars.c['ST_OK'], lambda: _if0(
+        b, C['PAT_LARGO'], lambda: b.set(fail, 1)))
+    # contenido -> ops, dos veces: la lista exacta del pintor (mosaico.py) y
+    # las cajas de aquí, que solo usan los patrones con otro patrón dentro
     def con_stream():
-        parsear_contenido(b, pars, d, w)
+        leer_celda(b, pars, d, w)
+        # las cajas no saben de color ajeno
+        _eq_const(b, C['PAT_PAINT'], 1, W_PA[40])
+
+        def cajas():
+            _poner_limite(b, W_PA[41], PAT_CAJAS_CAP)
+            _lt_u(b, C['PAT_STREAM_LEN'], W_PA[41], W_PA[42], W_PA[43:47])
+            _if(b, W_PA[42], lambda: parsear_contenido(b, pars, d, w))
+        _if(b, W_PA[40], cajas)
     _if0(b, fail, con_stream)
     # inversa de la matriz
     def con_inv():
@@ -1428,6 +1443,155 @@ def parsear_patron_obj(b, pars, d, obj_off, w):
     desc_poner(b, d, D_STATE, C['PAT_TMP2'], w)
     b.clear(C['PAT_OK'])
     b.not_(fail, C['PAT_OK'], C['PTMP29'])
+
+
+# Acceso al pintor único; lo pone lector.py: pin(nombre), pon(nombre, celda),
+# saca(nombre, celda), corre(método); y de `funcion_lee`, color(desc, dst,
+# operando), fun(nombre), dato(nombre, celda) y orden(método)
+PINTOR = None
+
+
+def leer_celda(b, pars, d, w):
+    """Pasa el contenido de PAT_STREAM_BASE a la lista del patrón d."""
+    p = PINTOR
+    p.pon('CELN', d)
+    p.pon('CPT', C['PAT_PAINT'])
+    for i, n in enumerate(('CBAS', 'CBAM', 'CBBS', 'CBBM',
+                           'CBCS', 'CBCM', 'CBDS', 'CBDM')):
+        desc_leer(b, d, D_BBOX + i, p.pin(n), w)
+    desc_leer(b, d, D_STEP + 1, p.pin('CSX'), w)
+    desc_leer(b, d, D_STEP + 3, p.pin('CSY'), w)
+    p.corre('cel_ini')
+    pos, sigue = C['PAT_CPOS'], C['PAT_CLEN']
+    b.clear(pos)
+    b.set(sigue, 1)
+
+    def espacio():
+        """cs con nombre: se busca en los recursos de la celda"""
+        b.clear(p.pin('JRES'))
+        desc_leer(b, d, D_RES, pars.c['RT_RES'], w)
+        _cp(b, pars.c['RT_NHASH'], p.pin('JNH'), SCRATCH)
+        _cp(b, pars.c['RT_NLEN'], p.pin('JNL'), SCRATCH)
+
+        def busca():
+            pars.emitir_extraer_colorspace_runtime('RT_CS_T', 'RT_CS_N',
+                                                   'RT_VALIDO')
+            _if(b, pars.c['RT_VALIDO'], lambda: _cp(
+                b, p.pin('JRES'), pars.c['RT_CS_DESC'], SCRATCH))
+            # para quien eligió el patrón, es si este tiene un color fijo
+            b.clear(pars.c['RT_VALIDO'])
+        b.clear(W_PA[40])
+        b.is_nonzero(pars.c['RT_RES'], W_PA[40], W_PA[41], SCRATCH)
+        _if(b, W_PA[40], busca)
+        p.corre('cel_espacio')
+
+    def color():
+        def operando(k):
+            # la celda solo guarda cuatro: los demás son cero
+            for n in ('FPA', 'FPB', 'FPC'):
+                b.clear(p.fun(n))
+            for i in range(4):
+                _eq_const(b, k, i, W_PA[45])
+                _if(b, W_PA[45], lambda i=i: [
+                    p.dato(n, p.pin('JO%d%s' % (i, s)))
+                    for n, s in (('FPA', 'S'), ('FPB', 'I'), ('FPC', 'C'))])
+            p.orden('operando_partido')
+        p.color(p.pin('JRES'), [p.pin(n) for n in ('R0', 'G0', 'B0')],
+                operando)
+        p.corre('cel_color')
+
+    def estado():
+        """gs: las opacidades; con algo más, la lista no vale"""
+        pars._asegurar_celdas('RT_GS_FIN')
+        desc_leer(b, d, D_RES, pars.c['RT_RES'], w)
+        _cp(b, pars.c['RT_NHASH'], p.pin('JNH'), SCRATCH)
+        _cp(b, pars.c['RT_NLEN'], p.pin('JNL'), SCRATCH)
+
+        def busca(clave, cuerpo):
+            pars.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj',
+                             'RT_POS', 'RT_FOUND')
+            pars.si('RT_FOUND', cuerpo)
+
+        def opacidad(n):
+            pars.emitir_leer_numero_byte_runtime('RT_POS', 'RT_CA')
+            _cp(b, p.pin(n), pars.c['RT_CA'], SCRATCH)
+
+        def salvo(palabra):
+            pars.saltar_ws('RT_POS')
+            pars.consumir_palabra('RT_POS', palabra, 'RT_OK')
+            pars.si_cero('RT_OK', lambda: b.clear(p.pin('JOK')))
+
+        def hay():
+            pars.fin_de_dict('RT_OBJ', 'RT_GS_FIN')
+            busca(b'/ca', lambda: opacidad('JAF'))
+            busca(b'/CA', lambda: opacidad('JAT'))
+            busca(b'/BM', lambda: salvo(b'/Normal'))
+            busca(b'/SMask', lambda: salvo(b'/None'))
+            for clave in (b'/LW', b'/D'):
+                busca(clave, lambda: b.clear(p.pin('JOK')))
+
+        def con_recursos():
+            pars.emitir_localizar_recurso_runtime(b'ExtGState', 'RT_RES')
+            pars.si('RT_OK', hay)
+        b.clear(W_PA[40])
+        b.is_nonzero(pars.c['RT_RES'], W_PA[40], W_PA[41], SCRATCH)
+        _if(b, W_PA[40], con_recursos)
+
+    def byte():
+        # tras el último va un espacio, que cierra la palabra pendiente
+        _lt_u(b, pos, C['PAT_STREAM_LEN'], sigue, w[50:54])
+        b.clear(p.pin('BY')); b.add(p.pin('BY'), 32)
+        _if(b, sigue, lambda: _st_leer(b, pos, p.pin('BY')))
+        b.add(pos, 1)
+        p.corre('cel_byte')
+        _eq_const(b, p.pin('JPIDE'), 1, W_PA[42])
+        _eq_const(b, p.pin('JPIDE'), 2, W_PA[43])
+        _eq_const(b, p.pin('JPIDE'), 3, W_PA[44])
+        b.clear(p.pin('JPIDE'))
+        _if(b, W_PA[42], espacio)
+        _if(b, W_PA[43], color)
+        _if(b, W_PA[44], estado)
+    b.while_(sigue, byte)
+    _if(b, C['PAT_LARGO'], lambda: b.clear(p.pin('JOK')))
+    p.corre('cel_fin')
+    p.corre('mira_celda')
+
+
+def es_directo(b, patron_id_cell):
+    """CELDIR del pintor = el patrón activo se pinta con pinta_celda"""
+    p = PINTOR
+    b.clear(p.pin('CELDIR'))
+    b.clear(W_PA[61]); b.add(W_PA[61], 17)
+    _lt_u(b, patron_id_cell, W_PA[61], W_PA[60], W_PA[56:60])
+
+    def mira():
+        p.pon('CELN', patron_id_cell)
+        b.sub(p.pin('CELN'), 17)
+        p.corre('mira_celda')
+    _if0(b, W_PA[60], mira)
+
+
+def _tira_a_entero(b, tira, s, m):
+    """Tira decimal -> signo y magnitud en diezmilésimas"""
+    b.clear(m)
+    for j in reversed(range(12)):
+        _mul10(b, m, W_PA[40])
+        b.copy(tira + 1 + j, m, SCRATCH)
+    if s is not None:
+        _cp(b, s, tira, SCRATCH)
+
+
+def matriz_directo(b, escala_x, escala_y):
+    """Pasa al pintor la matriz del patrón CELN (tras es_directo)."""
+    p = PINTOR
+    for i in range(6):
+        for j, s in enumerate('SME'):
+            desc_leer(b, p.pin('CELN'), D_MAT + 3 * i + j,
+                      p.pin('MP%d%s' % (i, s)), W_BM)
+        _tira_a_entero(b, DEF_CTM[i], p.pin('MD%dS' % i), p.pin('MD%dM' % i))
+    _tira_a_entero(b, escala_x, None, p.pin('MEX'))
+    _tira_a_entero(b, escala_y, None, p.pin('MEY'))
+    p.corre('cel_matriz')
 
 
 def mat_cells_ev(off):
@@ -2226,24 +2390,15 @@ def _accion_fill(b, pars, d, w):
         _if(b, emitir, emitir_rects)
     _if(b, f, haz)
 
-def _hash251_paso(b, ch, h, w):
-    """h = (5*h + ch) mod 251."""
-    # h*5 + ch -> tmp
+def _hash_paso(b, ch, h, w):
+    """h = (257*h + ch) mod 2^64: ver color_pdf.resumen_nombre"""
     b.clear(w[0])
-    for _ in range(5):
+    for _ in range(16):
         b.copy(h, w[0], SCRATCH)
-    b.copy(ch, w[0], SCRATCH)
-    b.clear(h); b.copy(w[0], h, SCRATCH)
-    b.clear(w[1]); b.add(w[1], 251)
-    b.set(w[2], 1)
-    def paso():
-        b.clear(w[2])
-        _lt_u(b, h, w[1], w[3], w[4:8])
-        def resta():
-            b.sub(h, 251)
-            b.set(w[2], 1)
-        _if0(b, w[3], resta)
-    b.while_(w[2], paso)
+    for _ in range(16):
+        b.copy(w[0], h, SCRATCH)
+    b.copy(ch, h, SCRATCH)
+    b.clear(w[0])
 
 
 def parsear_contenido(b, pars, d, w):
@@ -2331,7 +2486,7 @@ def parsear_contenido(b, pars, d, w):
                             _st_leer(b, pos, ch)
                             _st_delim(b, ch, w[55], w[0:12])
                             def sigue():
-                                _hash251_paso(b, ch, C['NAME_H'], w[0:10])
+                                _hash_paso(b, ch, C['NAME_H'], w[0:10])
                                 b.add(C['NAME_L'], 1)
                                 b.add(pos, 1)
                                 b.set(w[48], 1)
@@ -3481,8 +3636,8 @@ def _fase_avanzar_pixel_cuerpo(b):
         _if(b, W_PA[38], haz)
 
 
-def emitir_color_slot(b, k):
-    """Emite RGB del pixel actual para la ranura k (patron o color plano)."""
+def emitir_color_slot(b, k, sale):
+    """Entrega a `sale(r, g, b)` el RGB del pixel actual para la ranura k (patron o color plano)."""
     # es patron con bitmap?
     b.clear(W_PA[36]); b.add(W_PA[36], 1)
     _eq_const(b, slot_cell(k, SO_MODE), 1, W_PA[37])
@@ -3546,10 +3701,8 @@ def emitir_color_slot(b, k):
                                 less=W_PA[22], ge=W_PA[23],
                                 t1=W_PA[24], t2=W_PA[25], t3=W_PA[26],
                                 t4=W_PA[27])
-        b.out_cell(W_PA[9]); b.out_cell(W_PA[11]); b.out_cell(W_PA[13])
+        sale(W_PA[9], W_PA[11], W_PA[13])
     def plano():
-        b.out_cell(slot_cell(k, 4))
-        b.out_cell(slot_cell(k, 5))
-        b.out_cell(slot_cell(k, 6))
+        sale(slot_cell(k, 4), slot_cell(k, 5), slot_cell(k, 6))
     _if(b, W_PA[43], patron)
     _if0(b, W_PA[43], plano)

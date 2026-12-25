@@ -1,0 +1,426 @@
+"""Mallas de sombreado (ShadingType 4 a 7) rasterizadas en Brainfuck estándar.
+
+Lee el flujo ya descomprimido, saca triángulos y deja una celda por píxel:
+0 = la malla no lo toca; si no, 1 + R + 256 G + 65536 B, o 1 + t (0..65535)
+cuando el color sale después de un solo número: con /Function o en un espacio de
+un componente.
+
+Las coordenadas van en 1/256 de píxel sumando B, como en el pintor.  Todo es sin
+signo: lo que resta se acumula aparte (MLMAS/MLMEN) y lo interpolado se calcula
+como media ponderada, que nunca baja de cero.
+"""
+from puro import ex, igual
+
+B = 1 << 24             # sesgo: 65536 píxeles a cada lado
+LADO_PARCHE = 24        # subdivisiones como mucho por lado de un parche
+
+MAX_DATOS = 3_000_000
+MAX_FILA = 400_000      # celdas para la fila anterior de vértices
+MAX_PIXELES = 1_000_000
+
+ENTRADAS = [
+    'MLTIPO', 'MLNC', 'MLFN',       # 4..7, componentes, 1 si hay /Function
+    'MLBF', 'MLBC', 'MLBK',         # bits de marca, coordenada y componente
+    'MLVPR',                        # vértices por fila (tipo 5)
+    'MLFIN',                        # bytes de datos
+    # píxel = A + u*Ux + v*Vx, con u y v en 0..1: signo y magnitud en 1/65536
+    *(n + s for n in ('MLAX', 'MLUX', 'MLVX', 'MLAY', 'MLUY', 'MLVY')
+      for s in 'SM'),
+    *('MLD%d' % i for i in range(8)),   # /Decode de cada componente, 0..65280
+]
+_VERT = ('X', 'Y', 'R', 'G', 'B')
+VERTICES = ['ML%s%s' % (v, k) for v in ('N', 'A', 'I', 'U', 'L', 'P', 'Q', 'S')
+            for k in _VERT]
+INTERNAS = [
+    'MLPOS', 'MLBYTE', 'MLQUE', 'MLEOF', 'MLVAL', 'MLCNT', 'MLFLAG', 'MLSIG',
+    'MLU', 'MLV', 'MLMAS', 'MLMEN', 'MLC0', 'MLC1', 'MLC2', 'MLC3', 'MLMAX',
+    'MLNV', 'MLJ', 'MLFILA', 'MLT', 'MLK', 'MLI',
+    'MLY', 'MLYF', 'MLYC', 'MLX', 'MLXF', 'MLXC', 'MLIDX', 'MLNUM', 'MLDEN',
+    'MLEX', 'MLER', 'MLEG', 'MLEB', 'MLFX', 'MLFR', 'MLFG', 'MLFB',
+    'MLCR', 'MLCG', 'MLCB', 'MLPU', 'MLPV', 'MLLADO', 'MLQ', 'MLW', 'MLREST',
+]
+CELDAS = ENTRADAS + VERTICES + INTERNAS
+
+# (fila, columna) de cada punto de control en el orden en que viene en el flujo
+ORDEN = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 3), (2, 3), (3, 3), (3, 2),
+         (3, 1), (3, 0), (2, 0), (1, 0), (1, 1), (1, 2), (2, 2), (2, 1)]
+# puntos interiores del tipo 6 a partir del contorno: (6 de, 3 de, 4 de, 2 de, 1 de)
+_IDX = {p: k for k, p in enumerate(ORDEN)}
+
+
+def _interior(i, j):
+    """Fórmula de Coons para el punto (i, j) con i, j en {1, 2}."""
+    a, b = (0, 3) if i == 1 else (3, 0)
+    c, d = (0, 3) if j == 1 else (3, 0)
+    k = _IDX
+    return ([(6, k[a, j]), (6, k[i, c]), (3, k[b, j]), (3, k[i, d])],
+            [(4, k[a, c]), (2, k[a, d]), (2, k[b, c]), (1, k[b, d])])
+
+
+class Malla:
+    """Métodos que se emiten con el emisor `e`; `base` es el índice de la arena."""
+
+    def __init__(self, e, base, ancho='W', alto='H'):
+        self.e = e
+        self.W, self.H = getattr(e, ancho), getattr(e, alto)
+        self.DATOS = base
+        self.FILA = self.DATOS + MAX_DATOS
+        self.PX = self.FILA + MAX_FILA
+        self.PY = self.PX + 16
+        self.PC = self.PY + 16          # 4 colores x 3
+        self.VIEJO = self.PC + 12       # copia del parche anterior
+        self.PIX = self.VIEJO + 44
+        self.FIN = self.PIX + MAX_PIXELES
+
+    def _v(self, v, k):
+        return getattr(self.e, 'ML' + v + k)
+
+    def _copia_v(self, dst, src):
+        for k in _VERT:
+            self.e.pon('ML%s%s' % (dst, k), self._v(src, k))
+
+    # --- flujo de bits, el más significativo primero ---
+    def _lee(self, bits):
+        """MLVAL = siguiente entero de `bits` bits; MLEOF = 1 si no quedan"""
+        e = self.e
+        e.pon('MLVAL', 0)
+        e.pon('MLCNT', bits)
+
+        def trozo():
+            def octeto():
+                e.si(e.MLPOS < e.MLFIN,
+                     lambda: e.pon('MLBYTE', e.lee(e.MLPOS + self.DATOS)),
+                     lambda: (e.pon('MLBYTE', 0), e.pon('MLEOF', 1)))
+                e.pon('MLPOS', e.MLPOS + 1)
+                e.pon('MLQUE', 8)
+            e.si(igual(e.MLQUE, 0), octeto)
+
+            def entero():
+                e.pon('MLVAL', e.MLVAL * 256 + e.MLBYTE)
+                e.pon('MLQUE', 0)
+                e.pon('MLCNT', e.MLCNT - 8)
+
+            def bit():
+                e.pon('MLT', ex(127) < e.MLBYTE)
+                e.pon('MLVAL', e.MLVAL * 2 + e.MLT)
+                e.pon('MLBYTE', e.MLBYTE * 2 % 256)
+                e.pon('MLQUE', e.MLQUE - 1)
+                e.pon('MLCNT', e.MLCNT - 1)
+            e.si(igual(e.MLQUE, 8) * (ex(7) < e.MLCNT), entero, bit)
+        e.mientras(e.MLCNT, trozo)
+
+    def _potencia(self, bits):
+        """MLMAX = 2**bits - 1"""
+        e = self.e
+        e.pon('MLMAX', 0)
+        e.pon('MLCNT', bits)
+        e.mientras(e.MLCNT, lambda: (e.pon('MLMAX', e.MLMAX * 2 + 1),
+                                     e.pon('MLCNT', e.MLCNT - 1)))
+
+    def _lee_punto(self):
+        """MLNX, MLNY = siguiente punto en píxeles"""
+        e = self.e
+        for n in ('MLU', 'MLV'):
+            self._lee(e.MLBC)
+            # más de 24 bits no caben en las multiplicaciones
+            e.si(ex(24) < e.MLBC, lambda: (
+                e.pon('MLREST', e.MLBC - 24),
+                e.mientras(e.MLREST, lambda: (
+                    e.pon('MLVAL', e.MLVAL // 2),
+                    e.pon('MLREST', e.MLREST - 1)))))
+            e.pon(n, e.MLVAL)
+        e.si(ex(24) < e.MLBC, lambda: e.pon('MLMAX', (1 << 24) - 1),
+             lambda: self._potencia(e.MLBC))
+        for eje in 'XY':
+            e.pon('MLMAS', 0)
+            e.pon('MLMEN', 0)
+            for t, factor in (('A', None), ('U', 'MLU'), ('V', 'MLV')):
+                s = getattr(e, 'ML%s%sS' % (t, eje))
+                m = getattr(e, 'ML%s%sM' % (t, eje))
+                val = m if factor is None else (
+                    m * getattr(e, factor) // e.MLMAX)
+                e.pon('MLT', val)
+                e.si(s, lambda: e.pon('MLMEN', e.MLMEN + e.MLT),
+                     lambda: e.pon('MLMAS', e.MLMAS + e.MLT))
+            e.pon('MLMAS', (e.MLMAS + 128) // 256 + B)
+            e.pon('MLMEN', e.MLMEN // 256)
+            e.si(e.MLMEN < e.MLMAS,
+                 lambda eje=eje: e.pon('MLN' + eje, e.MLMAS - e.MLMEN),
+                 lambda eje=eje: e.pon('MLN' + eje, 0))
+            e.si(ex(2 * B) < getattr(e, 'MLN' + eje),
+                 lambda eje=eje: e.pon('MLN' + eje, 2 * B))
+
+    def _lee_color(self):
+        """MLNR, MLNG, MLNB = siguiente color (0..65280), o MLNR = t (0..65535)"""
+        e = self.e
+        self._potencia(e.MLBK)
+        for i in range(4):
+            def comp(i=i):
+                self._lee(e.MLBK)
+                e.pon('MLC%d' % i, (
+                    getattr(e, 'MLD%d' % (2 * i)) * (e.MLMAX - e.MLVAL)
+                    + getattr(e, 'MLD%d' % (2 * i + 1)) * e.MLVAL
+                    + e.MLMAX // 2) // e.MLMAX)
+            e.si(ex(i) < e.MLNC, comp)
+        e.pon('MLNR', e.MLC0)
+
+        def cmyk():
+            for i, k in enumerate('RGB'):
+                e.pon('MLT', getattr(e, 'MLC%d' % i) + e.MLC3)
+                e.si(e.MLT < 65280, lambda k=k: e.pon('MLN' + k, 65280 - e.MLT),
+                     lambda k=k: e.pon('MLN' + k, 0))
+        # con dos componentes son números sueltos: el color se calcula luego
+        e.si(e.MLNC < 2,
+             lambda: (e.pon('MLNG', e.MLC0), e.pon('MLNB', e.MLC0)),
+             lambda: (e.pon('MLNG', e.MLC1), e.pon('MLNB', e.MLC2)))
+        e.si(igual(e.MLNC, 4), cmyk)
+
+    # --- triángulos ---
+    def triangulo(self):
+        """Pinta el triángulo P Q S (los tres se pierden)."""
+        e = self.e
+
+        def ordena(a, b):
+            def cambia():
+                for k in _VERT:
+                    e.pon('MLT', self._v(a, k))
+                    e.pon('ML%s%s' % (a, k), self._v(b, k))
+                    e.pon('ML%s%s' % (b, k), e.MLT)
+            e.si(self._v(b, 'Y') < self._v(a, 'Y'), cambia)
+        ordena('P', 'Q')
+        ordena('Q', 'S')
+        ordena('P', 'Q')
+
+        def primera(v):
+            """primer píxel cuyo centro no queda antes de v"""
+            return lambda dst: e.si(
+                v <= B + 128, lambda: e.pon(dst, 0),
+                lambda: e.pon(dst, (v - (B + 128) + 255) // 256))
+        primera(e.MLPY)('MLY')
+        primera(e.MLSY)('MLYF')
+        e.si(self.H < e.MLYF, lambda: e.pon('MLYF', self.H))
+
+        def arista(a, b, sal):
+            """interpola a-b en MLYC; los vértices van siempre de arriba abajo,
+            así que dos triángulos vecinos sacan la misma x en su arista"""
+            e.pon('MLNUM', e.MLYC - self._v(a, 'Y'))
+            e.pon('MLDEN', self._v(b, 'Y') - self._v(a, 'Y'))
+            for k in 'XRGB':
+                e.pon('ML%s%s' % (sal, k), (
+                    self._v(a, k) * (e.MLDEN - e.MLNUM)
+                    + self._v(b, k) * e.MLNUM) // e.MLDEN)
+
+        def fila():
+            e.pon('MLYC', e.MLY * 256 + (B + 128))
+            arista('P', 'S', 'E')
+            e.si(e.MLYC < e.MLQY, lambda: arista('P', 'Q', 'F'),
+                 lambda: arista('Q', 'S', 'F'))
+
+            def cambia():
+                for k in 'XRGB':
+                    e.pon('MLT', getattr(e, 'MLE' + k))
+                    e.pon('MLE' + k, getattr(e, 'MLF' + k))
+                    e.pon('MLF' + k, e.MLT)
+            e.si(e.MLFX < e.MLEX, cambia)
+            primera(e.MLEX)('MLX')
+            primera(e.MLFX)('MLXF')
+            e.si(self.W < e.MLXF, lambda: e.pon('MLXF', self.W))
+            e.pon('MLIDX', e.MLY * self.W + e.MLX + self.PIX)
+            e.pon('MLDEN', e.MLFX - e.MLEX)
+
+            def pixel():
+                e.pon('MLNUM', e.MLX * 256 + (B + 128) - e.MLEX)
+
+                def en(k):
+                    return (getattr(e, 'MLE' + k) * (e.MLDEN - e.MLNUM)
+                            + getattr(e, 'MLF' + k) * e.MLNUM)
+                e.pon('MLCR', en('R') // e.MLDEN)
+
+                def rgb():
+                    e.pon('MLCG', (en('G') // e.MLDEN + 128) // 256)
+                    e.pon('MLCB', (en('B') // e.MLDEN + 128) // 256)
+                    e.pon('MLCR', (e.MLCR + 128) // 256
+                          + (e.MLCB * 256 + e.MLCG) * 256)
+                e.si(1 - e.MLFN, rgb)
+                e.escribe(e.MLIDX, e.MLCR + 1)
+                e.pon('MLIDX', e.MLIDX + 1)
+                e.pon('MLX', e.MLX + 1)
+            e.mientras(e.MLX < e.MLXF, pixel)
+            e.pon('MLY', e.MLY + 1)
+        e.mientras(e.MLY < e.MLYF, fila)
+
+    # --- retícula: vértices por filas (tipo 5 y parches subdivididos) ---
+    def _vertice_reticula(self):
+        """Añade N a la retícula de MLVPR columnas; MLNV cuenta vértices."""
+        e = self.e
+        e.pon('MLJ', e.MLNV % e.MLVPR)
+        e.pon('MLFILA', e.MLJ * 5 + self.FILA)
+        for i, k in enumerate(_VERT):
+            e.pon('MLU' + k, e.lee(e.MLFILA + i))
+            e.escribe(e.MLFILA + i, self._v('N', k))
+
+        def celda():
+            for tres in (('I', 'U', 'L'), ('U', 'L', 'N')):
+                for d, s in zip('PQS', tres):
+                    self._copia_v(d, s)
+                self.triangulo()
+        e.si((e.MLVPR <= e.MLNV) * (ex(0) < e.MLJ), celda)
+        self._copia_v('I', 'U')
+        self._copia_v('L', 'N')
+        e.pon('MLNV', e.MLNV + 1)
+
+    # --- parches ---
+    def _parche(self):
+        """Lee un parche (tipos 6 y 7) y lo pinta como retícula."""
+        e = self.e
+        self._lee(e.MLBF)
+        e.pon('MLFLAG', e.MLVAL % 4)
+        # lo que se reutiliza del parche anterior
+        def hereda():
+            e.pon('MLI', 0)
+            e.mientras(e.MLI < 44, lambda: (
+                e.escribe(e.MLI + self.VIEJO, e.lee(e.MLI + self.PX)),
+                e.pon('MLI', e.MLI + 1)))
+            for i in range(4):
+                e.pon('MLI', (e.MLFLAG * 3 + i) % 12)
+                e.escribe(self.PX + i, e.lee(e.MLI + self.VIEJO))
+                e.escribe(self.PY + i, e.lee(e.MLI + (self.VIEJO + 16)))
+            for i in range(2):
+                e.pon('MLI', (e.MLFLAG + i) % 4 * 3)
+                for k in range(3):
+                    e.escribe(self.PC + 3 * i + k,
+                              e.lee(e.MLI + (self.VIEJO + 32 + k)))
+        e.si(e.MLFLAG, hereda)
+        e.si(e.MLFLAG, lambda: e.pon('MLK', 4), lambda: e.pon('MLK', 0))
+
+        def punto():
+            self._lee_punto()
+            e.escribe(e.MLK + self.PX, e.MLNX)
+            e.escribe(e.MLK + self.PY, e.MLNY)
+            e.pon('MLK', e.MLK + 1)
+        e.mientras(e.MLK < igual(e.MLTIPO, 7) * 4 + 12, punto)
+        e.si(e.MLFLAG, lambda: e.pon('MLK', 2), lambda: e.pon('MLK', 0))
+
+        def color():
+            self._lee_color()
+            for i, k in enumerate('RGB'):
+                e.escribe(e.MLK * 3 + (self.PC + i), self._v('N', k))
+            e.pon('MLK', e.MLK + 1)
+        e.mientras(e.MLK < 4, color)
+        e.pon('MLQUE', 0)
+        e.si(1 - e.MLEOF, self._pinta_parche)
+
+    def _pinta_parche(self):
+        e = self.e
+
+        def interiores():
+            for i, j in ((1, 1), (1, 2), (2, 1), (2, 2)):
+                mas, menos = _interior(i, j)
+                for T in (self.PX, self.PY):
+                    e.pon('MLMAS', 4)
+                    for c, k in mas:
+                        e.pon('MLMAS', e.MLMAS + e.lee(T + k) * c)
+                    e.pon('MLMEN', 0)
+                    for c, k in menos:
+                        e.pon('MLMEN', e.MLMEN + e.lee(T + k) * c)
+                    e.si(e.MLMAS < e.MLMEN, lambda: e.pon('MLMAS', e.MLMEN))
+                    e.escribe(T + _IDX[i, j], (e.MLMAS - e.MLMEN) // 9)
+        e.si(igual(e.MLTIPO, 6), interiores)
+
+        # subdivisiones según lo que ocupa: una cada 8 píxeles
+        e.pon('MLLADO', 0)
+        for T in (self.PX, self.PY):
+            e.pon('MLU', 2 * B)
+            e.pon('MLV', 0)
+            e.pon('MLI', 0)
+
+            def mira(T=T):
+                e.pon('MLT', e.lee(e.MLI + T))
+                e.si(e.MLT < e.MLU, lambda: e.pon('MLU', e.MLT))
+                e.si(e.MLV < e.MLT, lambda: e.pon('MLV', e.MLT))
+                e.pon('MLI', e.MLI + 1)
+            e.mientras(e.MLI < 16, mira)
+            e.pon('MLT', (e.MLV - e.MLU) // 2048 + 2)
+            e.si(e.MLLADO < e.MLT, lambda: e.pon('MLLADO', e.MLT))
+        e.si(ex(LADO_PARCHE) < e.MLLADO, lambda: e.pon('MLLADO', LADO_PARCHE))
+        e.pon('MLVPR', e.MLLADO + 1)
+        e.pon('MLNV', 0)
+        e.pon('MLPU', 0)
+
+        def peso(n, i):
+            """polinomio de Bernstein i de grado 3 en n / MLLADO, sin dividir"""
+            m = e.MLLADO - n
+            return (m * m * m, m * m * n * 3, m * n * n * 3, n * n * n)[i]
+
+        def fila():
+            e.pon('MLPV', 0)
+
+            def columna():
+                e.pon('MLNX', 0)
+                e.pon('MLNY', 0)
+                for i in range(4):
+                    e.pon('MLQ', peso(e.MLPU, i))
+                    for j in range(4):
+                        e.pon('MLW', e.MLQ * peso(e.MLPV, j))
+                        k = _IDX[i, j]
+                        e.pon('MLNX', e.MLNX + e.lee(self.PX + k) * e.MLW)
+                        e.pon('MLNY', e.MLNY + e.lee(self.PY + k) * e.MLW)
+                e.pon('MLQ', e.MLLADO * e.MLLADO)
+                e.pon('MLW', e.MLQ * e.MLQ * e.MLQ)
+                e.pon('MLNX', e.MLNX // e.MLW)
+                e.pon('MLNY', e.MLNY // e.MLW)
+                for c, k in enumerate('RGB'):
+                    P = self.PC + c
+                    e.pon('MLN' + k, (
+                        (e.lee(P) * (e.MLLADO - e.MLPV)
+                         + e.lee(P + 3) * e.MLPV) * (e.MLLADO - e.MLPU)
+                        + (e.lee(P + 9) * (e.MLLADO - e.MLPV)
+                           + e.lee(P + 6) * e.MLPV) * e.MLPU) // e.MLQ)
+                self._vertice_reticula()
+                e.pon('MLPV', e.MLPV + 1)
+            e.mientras(e.MLPV <= e.MLLADO, columna)
+            e.pon('MLPU', e.MLPU + 1)
+        e.mientras(e.MLPU <= e.MLLADO, fila)
+
+    # --- entrada ---
+    def malla(self):
+        """Rasteriza el flujo entero sobre la tabla de píxeles, que vacía antes."""
+        e = self.e
+        e.pon('MLI', self.W * self.H)
+        e.mientras(e.MLI, lambda: (e.pon('MLI', e.MLI - 1),
+                                   e.escribe(e.MLI + self.PIX, 0)))
+        for n in ('MLPOS', 'MLQUE', 'MLEOF', 'MLNV'):
+            e.pon(n, 0)
+
+        def suelto():
+            e.pon('MLFLAG', 0)
+            e.si(igual(e.MLTIPO, 4), lambda: (
+                self._lee(e.MLBF), e.pon('MLFLAG', e.MLVAL % 4)))
+            self._lee_punto()
+            self._lee_color()
+            e.pon('MLQUE', 0)
+
+            def libre():
+                """tipo 4: MLNV vértices leídos del triángulo en curso (0..3)"""
+                e.si(e.MLNV < 3, lambda: e.pon('MLFLAG', 3),
+                     lambda: e.si(igual(e.MLFLAG, 3),
+                                  lambda: e.pon('MLFLAG', 0)))
+                # empieza otro, sigue por BC o sigue por AC
+                e.si(igual(e.MLFLAG, 0), lambda: e.pon('MLNV', 0))
+                e.si(igual(e.MLFLAG, 1), lambda: self._copia_v('A', 'I'))
+                e.si(ex(0) < e.MLFLAG, lambda: e.si(
+                    e.MLFLAG < 3, lambda: (self._copia_v('I', 'L'),
+                                           e.pon('MLNV', 2))))
+                for i, v in enumerate('AIL'):
+                    e.si(igual(e.MLNV, i), lambda v=v: self._copia_v(v, 'N'))
+                e.pon('MLNV', e.MLNV + 1)
+                e.si(igual(e.MLNV, 3), lambda: (
+                    self._copia_v('P', 'A'), self._copia_v('Q', 'I'),
+                    self._copia_v('S', 'L'), self.triangulo()))
+            e.si(1 - e.MLEOF, lambda: e.si(
+                igual(e.MLTIPO, 4), libre, self._vertice_reticula))
+
+        e.pon('MLSIG', e.MLPOS < e.MLFIN)
+        e.mientras(e.MLSIG, lambda: (
+            e.si(e.MLTIPO < 6, suelto, self._parche),
+            e.pon('MLSIG', (e.MLPOS < e.MLFIN) * (1 - e.MLEOF))))

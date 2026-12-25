@@ -44,14 +44,14 @@ XREF_MAX = 2048
 FORM_MAX_DEPTH = 8
 FORM_CONTENT_MAX = 102_400
 GSTATE_MAX = 32
-TAPE_CELDAS = 38_000_000
+TAPE_CELDAS = 96_000_000
 
 # --- topes de parser / estructura ------------------------------------------
 LIMITE_PDF_BYTES = PDF_MAX
 LIMITE_XREF_ENTRADAS = 8192          # secciones xref clásicas
 LIMITE_CADENA_XREF = 32              # saltos /Prev o /XRefStm seguidos
 LIMITE_ARBOL_PASOS = 1_000_000       # nodos visitados al bajar /Pages (arbol degenerado)
-LIMITE_ARBOL_KIDS = 1024             # hijos examinados en un /Kids
+LIMITE_ARBOL_KIDS = 1_000_000             # hijos examinados en un /Kids
 LIMITE_ARBOL_PROF_PY = 256           # resolvedor Python
 LIMITE_PAGINAS_PY = 2_000_000
 LIMITE_OBJETOS_PY = 8_000_000

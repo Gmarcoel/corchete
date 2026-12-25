@@ -63,7 +63,7 @@ _ESCALARES = {
     'runlength': ['FIN', 'MODO', 'REM', 'RAW', 'REP', 'TMP', 'TMP2',
                   'LOOP'],
     'lzw': ['FIN', 'OK', 'RAW', 'NBITS', 'CURB', 'WIDTH', 'EARLY',
-            'CODE', 'BIT', 'NEXT', 'PREV', 'PREV_VALID', 'PREV_FIRST',
+            'CODE', 'NEXT', 'PREV', 'PREV_VALID', 'PREV_FIRST',
             'FIRST', 'TRAZA', 'SP', 'DVAL', 'DPREV', 'DSUF', 'VAL',
             'EXTRA', 'TMP', 'TMP2', 'LOOP', 'LOOP2', 'LEIDO', 'CNTG'],
 }
@@ -801,14 +801,17 @@ def _lzw_siguiente(b, C, entrada, out, ok):
                     _es_cero(b, C, C['FIN'], c5)
                     def lee_codigo():
                         _poner_const(b, C, C['CODE'], 0)
-                        _poner_const(b, C, C['CNTG'], 0)
                         _poner_const(b, C, C['LEIDO'], 1)
                         cl = _toma(C)
                         _poner_const(b, C, cl, 1)
-                        def bit_loop():
+
+                        def junta_octetos():
+                            # CURB tiene NBITS bits por gastar, menos de 20
                             _poner_const(b, C, cl, 0)
                             c6 = _toma(C)
-                            _es_cero(b, C, C['NBITS'], c6)
+                            _copia(b, C, C['TMP'], C['WIDTH'])
+                            _lt(b, C, C['NBITS'], C['TMP'], c6)
+
                             def carga():
                                 entrada(b, C['INB'], C['INOK'])
                                 c7 = _toma(C)
@@ -816,48 +819,41 @@ def _lzw_siguiente(b, C, entrada, out, ok):
                                 def eof():
                                     _poner_const(b, C, C['FIN'], 1)
                                     _poner_const(b, C, C['LEIDO'], 0)
-                                    _poner_const(b, C, C['CNTG'], 1000)
                                 _si(b, C, c7, eof)
                                 c8 = _toma(C)
                                 _no_cero(b, C, C['INOK'], c8)
                                 def hay():
-                                    _copia(b, C, C['CURB'], C['INB'])
-                                    _poner_const(b, C, C['NBITS'], 8)
+                                    _shift_izq(b, C, 8, C['CURB'], C['TMP'])
+                                    _copia(b, C, C['CURB'], C['TMP'])
+                                    _suma(b, C, C['CURB'], C['INB'])
+                                    b.add(C['NBITS'], 8)
+                                    _poner_const(b, C, cl, 1)
                                 _si(b, C, c8, hay)
                             _si(b, C, c6, carga)
-                            c9 = _toma(C)
-                            _no_cero(b, C, C['LEIDO'], c9)
-                            def paso():
-                                c10 = _toma(C)
-                                _poner_const(b, C, C['TMP'], 128)
-                                _lt(b, C, C['CURB'], C['TMP'], c10)
-                                _no_bool(b, C, c10, C['BIT'])
-                                _suelta(C, c10)
-                                _copia(b, C, C['TMP2'], C['CURB'])
-                                _suma(b, C, C['TMP2'], C['CURB'])
-                                c11 = _toma(C)
-                                _poner_const(b, C, C['TMP'], 256)
-                                _lt(b, C, C['TMP2'], C['TMP'], c11)
-                                _no_bool(b, C, c11, C['TMP'])
-                                _suelta(C, c11)
-                                _si(b, C, C['TMP'],
-                                    lambda: b.sub(C['TMP2'], 256))
-                                _copia(b, C, C['CURB'], C['TMP2'])
-                                b.sub(C['NBITS'], 1)
-                                _shift_izq(b, C, 1, C['CODE'], C['TMP'])
-                                _copia(b, C, C['CODE'], C['TMP'])
-                                _suma(b, C, C['CODE'], C['BIT'])
-                                b.add(C['CNTG'], 1)
-                                c12 = _toma(C)
-                                _copia(b, C, C['TMP'], C['WIDTH'])
-                                _lt(b, C, C['CNTG'], C['TMP'], c12)
-                                _si(b, C, c12,
-                                    lambda: _poner_const(b, C, cl, 1))
-                            _si(b, C, c9, paso)
                         try:
-                            b.while_(cl, bit_loop)
+                            b.while_(cl, junta_octetos)
                         finally:
                             _suelta(C, cl)
+                        c9 = _toma(C)
+                        _no_cero(b, C, C['LEIDO'], c9)
+
+                        def separa():
+                            _copia(b, C, C['TMP'], C['WIDTH'])
+                            _resta(b, C, C['CNTG'], C['NBITS'], C['TMP'])
+                            _copia(b, C, C['NBITS'], C['CNTG'])
+                            _copia(b, C, C['TMP2'], C['CURB'])
+                            for sobran in range(8):
+                                c10 = _toma(C)
+                                _igu_const(b, C, C['CNTG'], sobran, c10)
+                                if sobran:
+                                    _si(b, C, c10, lambda k=sobran: _split(
+                                        b, C, k, C['TMP2'], C['CODE'],
+                                        C['CURB']))
+                                else:
+                                    _si(b, C, c10, lambda: (
+                                        _copia(b, C, C['CODE'], C['TMP2']),
+                                        _poner_const(b, C, C['CURB'], 0)))
+                        _si(b, C, c9, separa)
                         c13 = _toma(C)
                         _no_cero(b, C, C['LEIDO'], c13)
                         def procesa():

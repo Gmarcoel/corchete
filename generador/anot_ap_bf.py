@@ -102,6 +102,7 @@ import re
 
 from bfasm import BF
 import digitos
+from color_pdf import resumen_nombre
 
 MASK64 = (1 << 64) - 1
 D12, F12 = 12, 4
@@ -120,13 +121,8 @@ MODO_IMPRESION = 'impresion'
 
 
 def hash_nombre(datos):
-    """Hash polinomico del tokenizador de pdfparse: h = h*33 + byte."""
-    if isinstance(datos, str):
-        datos = datos.encode('latin-1')
-    h = 0
-    for ch in datos:
-        h = (h * 33 + ch) & MASK64
-    return h
+    """El resumen que calcula el tokenizador de pdfparse."""
+    return resumen_nombre(datos)
 
 
 HASH_OFF = hash_nombre('Off')
@@ -859,40 +855,10 @@ class AnotAPBF:
         self._colocar()
 
     # -- lectura de claves y valores PDF en runtime -------------------------
-    def _buscar_clave(self, pos_in, parada, clave, out_pos, out_found,
-                      max_intentos=16):
-        pars = self.pars
-        c = pars.c
-        b = self.b
-        cur = self.nom('BK_CUR'); pos = self.nom('BK_POS')
-        found = self.nom('BK_FOUND'); byte = self.nom('BK_BYTE')
-        delim = self.nom('BK_DELIM'); go = self.nom('BK_GO')
-        cnt = self.nom('BK_CNT'); z = self.nom('BK_Z')
-        b.clear(c[cur]); b.copy(c[pos_in], c[cur], 0)
-        b.clear(c[out_found]); b.clear(c[out_pos])
-        b.clear(c[cnt]); b.set(c[cnt], max_intentos)
-        b.set(c[go], 1)
-
-        def paso():
-            b.clear(c[go])
-            pars.scan_key(cur, clave, parada, pos, found)
-            def con_found():
-                pars.leer_pdf(pos, byte)
-                pars._es_delim(byte, delim)
-                def aceptar():
-                    b.clear(c[out_found]); b.copy(c[found], c[out_found], 0)
-                    b.clear(c[out_pos]); b.copy(c[pos], c[out_pos], 0)
-                    b.clear(c[go])
-                pars.si(delim, aceptar)
-                pars.es_cero(delim, z)
-                def no_delim():
-                    b.clear(c[cur]); b.copy(c[pos], c[cur], 0)
-                    b.sub(c[cnt], 1)
-                    pars.es_cero(cnt, z)
-                    self._if0(c[z], lambda: b.set(c[go], 1))
-                pars.si(z, no_delim)
-            pars.si(found, con_found)
-        b.while_(c[go], paso)
+    def _buscar_clave(self, pos_in, clave, out_pos, out_found):
+        """Una clave del diccionario u objeto que hay en pos_in, no de los
+        que lleve dentro."""
+        self.pars.scan_key_dict(pos_in, clave, out_pos, out_found)
 
     def _leer_nombre_en(self, pos_cell, len_name, hash_name, ok_name):
         """Lee `/Nombre` (pos avanza tras el nombre) y deja len/hash/ok."""
@@ -1096,8 +1062,7 @@ class AnotAPBF:
         b.clear(c[out_ok]); b.clear(c[out_stream_off]); b.clear(c[out_stream_num])
         for clave in self.ap_orden:
             def prueba():
-                self._buscar_clave(ap_pos_name, b'endobj',
-                                   ('/' + clave).encode(), pos, found)
+                self._buscar_clave(ap_pos_name, ('/' + clave).encode(), pos, found)
                 def hay():
                     pars.saltar_ws(pos)
                     pars.leer_pdf(pos, byte)
@@ -1158,7 +1123,7 @@ class AnotAPBF:
         for i, v in enumerate((1, 0, 0, 1, 0, 0)):
             digitos.poner(b, self.mat[i], v, d=D12, f=F12)
         # /Subtype /Form
-        self._buscar_clave(stream_off_name, b'stream', b'/Subtype', pos, found)
+        self._buscar_clave(stream_off_name, b'/Subtype', pos, found)
         def hay_sub():
             self._leer_nombre_en(pos, self.nom('FM_SLEN'),
                                  self.nom('FM_SHASH'), self.nom('FM_SNOK'))
@@ -1169,7 +1134,7 @@ class AnotAPBF:
             pars.si(self.nom('FM_SEQ'), lambda: b.set(c[sub_ok], 1))
         pars.si(found, hay_sub)
         # /BBox
-        self._buscar_clave(stream_off_name, b'stream', b'/BBox', pos, found)
+        self._buscar_clave(stream_off_name, b'/BBox', pos, found)
         def hay_bbox():
             pars.saltar_ws(pos)
             pars.leer_pdf(pos, byte)
@@ -1182,7 +1147,7 @@ class AnotAPBF:
             pars.si(self.nom('FM_BB'), corchete)
         pars.si(found, hay_bbox)
         # /Matrix
-        self._buscar_clave(stream_off_name, b'stream', b'/Matrix', pos, found)
+        self._buscar_clave(stream_off_name, b'/Matrix', pos, found)
         def hay_mat():
             pars.saltar_ws(pos)
             pars.leer_pdf(pos, byte)
@@ -1195,29 +1160,16 @@ class AnotAPBF:
             pars.si(self.nom('FM_MB'), corchete)
         pars.si(found, hay_mat)
         # /Resources
-        self._buscar_clave(stream_off_name, b'stream', b'/Resources', pos, found)
+        self._buscar_clave(stream_off_name, b'/Resources', pos, found)
         def hay_res():
             pars.resolver_valor_dict(pos, form_res_name, ok)
         pars.si(found, hay_res)
         # /OC del Form: si la capa esta oculta no se pinta el /AP
-        self._buscar_clave(stream_off_name, b'stream', b'/OC', pos, found)
+        self._buscar_clave(stream_off_name, b'/OC', pos, found)
         def hay_oc():
-            pars.saltar_ws(pos)
-            num_oc = self.nom('FM_OCNUM'); ok_oc = self.nom('FM_OCOK')
-            off_oc = self.nom('FM_OCOFF'); ok_off = self.nom('FM_OCOFFOK')
-            vis_oc = self.nom('FM_OCVIS'); z_oc = self.nom('FM_OCZ')
-            b.clear(c[num_oc]); b.clear(c[ok_oc])
-            pars.parsear_ref(pos, num_oc, ok_oc)
-            def es_ref():
-                pars.buscar_off(num_oc, off_oc, ok_off)
-                def hay_off():
-                    pars.emitir_ocg_vis_objeto(off_oc, vis_oc)
-                    pars.es_cero(vis_oc, z_oc)
-                    def oculto():
-                        b.clear(c[sub_ok])
-                    pars.si(z_oc, oculto)
-                pars.si(ok_off, hay_off)
-            pars.si(ok_oc, es_ref)
+            vis_oc = self.nom('FM_OCVIS')
+            pars.emitir_ocg_eval_valor_pdf(pos, vis_oc)
+            pars.si_cero(vis_oc, lambda: b.clear(c[sub_ok]))
         pars.si(found, hay_oc)
         # cargar el stream en FORM_CONTENT_BASE + 0
         b.clear(pars.c['FORM_OFF'])
@@ -1251,7 +1203,7 @@ class AnotAPBF:
         # /Subtype: descartar Popup
         sub = self.nom('PR_SUBOK')
         b.set(c[sub], 1)
-        self._buscar_clave(off, b'endobj', b'/Subtype', pos, found)
+        self._buscar_clave(off, b'/Subtype', pos, found)
         def hay_sub():
             self._leer_nombre_en(pos, self.nom('PR_SLEN'),
                                  self.nom('PR_SHASH'), self.nom('PR_SNOK'))
@@ -1268,7 +1220,7 @@ class AnotAPBF:
             # /F
             flags = self.nom('FLAGS')
             b.clear(c[flags])
-            self._buscar_clave(off, b'endobj', b'/F', pos, found)
+            self._buscar_clave(off, b'/F', pos, found)
             def hay_f():
                 pars.leer_entero(pos, flags, self.nom('PR_FOK'))
             pars.si(found, hay_f)
@@ -1292,7 +1244,7 @@ class AnotAPBF:
             else:
                 self._and(c[h2], c[bits[3]], c[vis])
             # /Rect
-            self._buscar_clave(off, b'endobj', b'/Rect', pos, found)
+            self._buscar_clave(off, b'/Rect', pos, found)
             rect_ok = self.nom('RECT_OK'); b.clear(c[rect_ok])
             def hay_rect():
                 pars.saltar_ws(pos)
@@ -1313,21 +1265,21 @@ class AnotAPBF:
                             self._copia_tira(self.tmpx, self.rect[ai])
                             self._copia_tira(self.rect[ai], self.rect[bi])
                             self._copia_tira(self.rect[bi], self.tmpx)
-                        self._if(c[fm], swap)
+                        self._if(c[fy], swap)
                 pars.si(self.nom('PR_RB'), corchete)
             pars.si(found, hay_rect)
             # /AS
             as_ok = self.nom('AS_OK')
             b.clear(c[as_ok]); b.clear(c[self.nom('AS_LEN')])
             b.clear(c[self.nom('AS_HASH')])
-            self._buscar_clave(off, b'endobj', b'/AS', pos, found)
+            self._buscar_clave(off, b'/AS', pos, found)
             pars.si(found, lambda: self._leer_nombre_en(
                 pos, self.nom('AS_LEN'), self.nom('AS_HASH'), as_ok))
             # /V
             v_ok = self.nom('V_OK')
             b.clear(c[v_ok]); b.clear(c[self.nom('V_LEN')])
             b.clear(c[self.nom('V_HASH')])
-            self._buscar_clave(off, b'endobj', b'/V', pos, found)
+            self._buscar_clave(off, b'/V', pos, found)
             def hay_v():
                 pars.saltar_ws(pos)
                 pars.leer_pdf(pos, byte)
@@ -1339,7 +1291,7 @@ class AnotAPBF:
                     pos, self.nom('V_LEN'), self.nom('V_HASH'), v_ok))
             pars.si(found, hay_v)
             # /AP
-            self._buscar_clave(off, b'endobj', b'/AP', pos, found)
+            self._buscar_clave(off, b'/AP', pos, found)
             ap_off = self.nom('AP_OFF_POS'); ap_ok = self.nom('AP_DICT_OK')
             b.clear(c[ap_ok])
             pars.si(found, lambda: pars.resolver_valor_dict(pos, ap_off, ap_ok))

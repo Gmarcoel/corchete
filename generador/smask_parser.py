@@ -104,7 +104,7 @@ def emitir_extraer_smask_gradiente_runtime(pars, g_obj='RT_SM_OBJ',
                         def no_delim():
                             pars.menor('SM_NL', 'C32', 'SM_T5')
                             def acumula():
-                                pars._hash_mod251_paso('SM_C', 'SM_NH')
+                                pars.paso_resumen('SM_C', 'SM_NH')
                                 b.add(c['SM_NL'], 1)
                                 b.add(c['RT_POS'], 1)
                                 b.set(c['SM_T2'], 1)
@@ -165,7 +165,8 @@ def emitir_extraer_smask_gradiente_runtime(pars, g_obj='RT_SM_OBJ',
     def con_shading():
         pars.copiar('SM_NH', 'RT_NHASH')
         pars.copiar('SM_NL', 'RT_NLEN')
-        pars.emitir_localizar_recurso_runtime(b'Shading', res_cell=g_obj)
+        pars.emitir_localizar_recurso_runtime(b'Shading', res_cell=g_obj,
+                                              anidado=True)
         pars.si('RT_OK', lambda: pars.emitir_pos_objeto_runtime('SM_FPOS'))
 
     def parsear():

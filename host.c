@@ -11,7 +11,7 @@
  *
  * Protocolo de salida, una línea JSON por paso:
  *
- *   {"paso":"motor","nombre":"Corchete","version":"0.14"}
+ *   {"paso":"motor","nombre":"Corchete","version":"0.19"}
  *
  *   {"paso":"abrir","s":T,"paginas":N}
  *     T = tiempo real de una pasada de apertura del lector Brainfuck en un
@@ -58,6 +58,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
+
+#define LADO_MAXIMO 1024
 #include <unistd.h>
 
 #define CABECERA_LEN 33 /* "%010d %010d %010lu\n": LADO PAGINA LEN */
@@ -1266,8 +1268,16 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     struct opciones op = leer_opciones();
 
-    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.14\"}\n");
+    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.19\"}\n");
     fflush(stdout);
+
+    /* El lienzo del motor es de 1024 x 1024 (LADO_MAX en generador/pdfparse.py).
+     * Por encima devolvería una imagen estropeada: mejor un error claro. */
+    if (lado > LADO_MAXIMO) {
+        evento_error("abrir", 0, "Corchete dibuja como mucho a 1024 px de lado");
+        free(lector);
+        return 1;
+    }
 
     if (access(lector, X_OK) != 0) {
         int e = errno;

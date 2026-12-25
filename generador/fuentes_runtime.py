@@ -5,7 +5,7 @@ resuelve en runtime subtipo, ``/FontBBox``, anchos y ``/FontMatrix``.  La
 codificacion simple (Standard/WinAnsi/MacRoman y ``/Differences``) se tabula
 en arena, y Type3 localiza su ``/CharProcs`` por nombre para ejecutarlo como
 pseudo-Form (ver lector.py).  TrueType/CFF/Type1 conservan la caja de bbox
-como respaldo; los contornos reales TrueType simple/CFF viven en
+como respaldo; los contornos reales TrueType/CFF viven en
 ``fuentes_contornos_runtime.py``.  Sustituye la sustitucion Helvetica 8x8
 cuando el recurso ``/Font`` existe y conserva el camino 8x8 para PDFs sin
 fuente embebida.
@@ -19,11 +19,9 @@ Lecturas runtime (BF puro; nada del PDF se precomputa en Python)
 * ``/FontDescriptor /FontBBox`` (o ``/FontBBox`` de la fuente en Type3) con
   coma fija Q8.8; en Type3 se aplican el primer y cuarto numero de
   ``/FontMatrix`` (escala normalizada).
-* ``/FontFile2``: si el stream es plano o ``FlateDecode`` simple se lee la
-  cabecera ``sfnt`` -> directorio de tablas -> tabla ``head`` (unitsPerEm y
-  xMin/yMin/xMax/yMax) y ese bbox sustituye al del descriptor.  Se respeta
-  ``/Length`` (directo/indirecto) y los topes de inflate.  ``/FontFile3`` y
-  ``/FontFile`` se localizan igual; su bbox normalizado sale del descriptor.
+* ``/FontFile2`` y ``/FontFile3``, planos o con ``FlateDecode`` simple: los
+  carga ``fuentes_contornos_runtime.py`` en la region de fuentes.
+  ``/Length`` puede ser indirecto.  ``/FontFile`` solo se localiza.
 * ``/FirstChar`` + ``/Widths`` (fuentes simples y Type3) o ``/DW`` (Type0):
   tabla de 256 celdas en la arena libre para el avance por codigo.
 * Type0: los codigos de dos bytes (Identity-H) se emparejan en el bucle de
@@ -32,15 +30,16 @@ Lecturas runtime (BF puro; nada del PDF se precomputa en Python)
 Limites
 -------
 * Type3 ejecuta su CharProc como pseudo-Form (plano o Flate) con
-  ``/FontMatrix``, ``/Resources`` y anchos; TrueType simple/CFF trazan su
-  contorno real en ``fuentes_contornos_runtime.py``.  Type1 clasico y CFF
-  simple sin cmap siguen por la caja de bbox.
-* ``/W`` de Type0 se cachea para CID < 256; el resto usa ``/DW``.
+  ``/FontMatrix``, ``/Resources`` y anchos; TrueType y CFF trazan su
+  contorno real en ``fuentes_contornos_runtime.py``.  Type1 clasico sigue
+  por la caja de bbox.
+* De los nombres de ``/Differences`` cuentan los primeros 32 bytes.
 * El estado de fuente no sube a la pila ``TQG`` de q/Q.
 """
 
 from __future__ import annotations
 
+import indice
 import inflate
 import fuentes_estandar as _fe
 from bfasm import BF
@@ -57,6 +56,22 @@ FR_BUF_CAP = 16_384
 FR_ENC_KEY_LOG = 20_027_000
 FR_ENC_UC_LOG = 20_027_256
 
+# Región de las fuentes incrustadas, tras el pintor (ver PIN_REGIONES en
+# lector.py): los programas de fuente y los CIDToGIDMap ya descomprimidos, uno
+# detrás de otro, y sus tablas.
+FF_BUF_LOG = 63_000_000
+FF_BUF_CAP = 2_500_000
+FF_RANURAS = 24
+FF_CG_LOG = FF_BUF_LOG + FF_BUF_CAP             # código -> GID ya resuelto
+FF_CLAVE_LOG = FF_CG_LOG + 256 * FF_RANURAS     # código -> clave de su nombre
+FF_BASE_LOG = FF_CLAVE_LOG + 256                # lo mismo: Standard, WinAnsi, Mac
+FF_SID_LOG = FF_BASE_LOG + 3 * 256              # SID estándar de CFF -> clave
+FF_MAC_LOG = FF_SID_LOG + 391                   # código Mac 128..255 -> Unicode
+FF_XOR_LOG = FF_MAC_LOG + 128                   # a xor b de medios bytes
+FF_ANCHO_LOG = FF_XOR_LOG + 256                 # CID -> avance (ver guarda_ancho)
+FF_POST_LOG = FF_ANCHO_LOG + 65536              # nombre estándar de post -> clave
+FF_RES_LOG = FF_POST_LOG + 258                  # fuentes de reserva
+
 # Celdas fijas extra (hueco estatico libre 8960..8998; por debajo de ARENA_LOG
 # y por encima del bloque de trabajo FR_WORK_BASE 8856..8920).  Se mantienen
 # fuera de _CELDAS para no romper los arneses que situan _CELDAS en 8616.
@@ -64,17 +79,67 @@ FR_EXTRA_BASE = 8960
 _CELDAS_EXTRA = (
     'FR_FM_AS', 'FR_FM_AM', 'FR_FM_BS', 'FR_FM_BM', 'FR_FM_CS', 'FR_FM_CM',
     'FR_FM_DS', 'FR_FM_DM', 'FR_FM_ES', 'FR_FM_EM', 'FR_FM_FS', 'FR_FM_FM',
-    'FR_ENC_POS', 'FR_ENC_FOUND', 'FR_ENC_POS2', 'FR_ENC_OK',
+    'FR_CORCH', 'FR_ENC_POS', 'FR_ENC_FOUND', 'FR_ENC_POS2', 'FR_ENC_OK',
     'FR_ENC_CODE', 'FR_ENC_NAME_L', 'FR_ENC_NAME_H', 'FR_ENC_TMP',
     'FR_ENC_TMP2', 'FR_ENC_TMP3', 'FR_ENC_LOOP', 'FR_ENC_UC', 'FR_ENC_KEY',
     'FR_T3_RES', 'FR_T3_CP_OFF', 'FR_T3_CP_OK', 'FR_T3_CP_NUM',
     'FR_T3_CP_KEY', 'FR_T3_POS', 'FR_T3_FOUND', 'FR_T3_KIND', 'FR_T3_REF',
-    'FR_T3_TMP', 'FR_T3_OBJ', 'FR_EXT_T0', 'FR_EXT_T1', 'FR_EXT_T2',
+    'FR_T3_TMP', 'FR_T3_OBJ', 'FR_EXT_T0', 'FR_PUESTA', 'FR_PUESTA_T3',
 )
 assert FR_EXTRA_BASE + len(_CELDAS_EXTRA) <= 9000, len(_CELDAS_EXTRA)
 
 import fuentes_type1 as _ft1_mod
 import fuentes_ttf as _ftt_mod
+
+
+# Orden Macintosh de los nombres de la tabla post (Apple y OpenType); los
+# puestos 3 a 97 son los del ASCII
+_ORDEN_MAC = ['.notdef', '.null', 'nonmarkingreturn'] + ['ascii'] * 95 + '''
+Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave
+acircumflex adieresis atilde aring ccedilla eacute egrave ecircumflex edieresis
+iacute igrave icircumflex idieresis ntilde oacute ograve ocircumflex odieresis
+otilde uacute ugrave ucircumflex udieresis dagger degree cent sterling section
+bullet paragraph germandbls registered copyright trademark acute dieresis
+notequal AE Oslash infinity plusminus lessequal greaterequal yen mu partialdiff
+summation product pi integral ordfeminine ordmasculine Omega ae oslash
+questiondown exclamdown logicalnot radical florin approxequal Delta
+guillemotleft guillemotright ellipsis nonbreakingspace Agrave Atilde Otilde OE
+oe endash emdash quotedblleft quotedblright quoteleft quoteright divide lozenge
+ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl
+daggerdbl periodcentered quotesinglbase quotedblbase perthousand Acircumflex
+Ecircumflex Aacute Edieresis Egrave Iacute Icircumflex Idieresis Igrave Oacute
+Ocircumflex apple Ograve Uacute Ucircumflex Ugrave dotlessi circumflex tilde
+macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash lslash
+Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus
+multiply onesuperior twosuperior threesuperior onehalf onequarter threequarters
+franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron
+dcroat'''.split()
+assert len(_ORDEN_MAC) == 258
+
+import fuentes_reserva as _reserva
+FF_FIN = FF_RES_LOG + _reserva.CELDAS           # y una celda de paso
+
+
+def constantes_ff():
+    """(dirección, valor) de las tablas fijas de las fuentes incrustadas."""
+    out = []
+    for k, nombre in enumerate(('StandardEncoding', 'WinAnsiEncoding',
+                                'MacRomanEncoding')):
+        for cod, g in enumerate(_fe.ENCODINGS[nombre]):
+            if g:
+                out.append((FF_BASE_LOG + 256 * k + cod,
+                            _fe.clave_nombre(_fe.GLIFOS[g - 1])))
+    for sid, nombre in enumerate(_ftt_mod._CADENAS_ESTANDAR):
+        out.append((FF_SID_LOG + sid, _fe.clave_nombre(nombre)))
+    for cod in range(128, 256):
+        out.append((FF_MAC_LOG + cod - 128,
+                    ord(bytes([cod]).decode('mac_roman'))))
+    for i, nombre in enumerate(_ORDEN_MAC):
+        if nombre == 'ascii':
+            nombre = _fe.GLIFOS[_fe.ENCODINGS['WinAnsiEncoding'][i + 29] - 1]
+        out.append((FF_POST_LOG + i, _fe.clave_nombre(nombre)))
+    out += [(FF_XOR_LOG + a, (a >> 4) ^ (a & 15)) for a in range(256)]
+    return out
 
 
 def _hash251_nombre(datos):
@@ -118,7 +183,17 @@ def _tabla_base_standard():
     return out
 
 
+def _tabla_base_mac():
+    out = [None] * 256
+    for c, g in enumerate(_fe.ENCODINGS['MacRomanEncoding']):
+        if g:
+            nombre = _fe.GLIFOS[g - 1]
+            out[c] = (_clave_nombre(nombre), ord(bytes([c]).decode('mac_roman')))
+    return out
+
+
 _TABLA_WINANSI = _tabla_base_winansi()
+_TABLA_MAC = _tabla_base_mac()
 _TABLA_STANDARD = _tabla_base_standard()
 
 
@@ -183,7 +258,7 @@ _CELDAS = (
     'FR_ST_POS', 'FR_ST_LEN', 'FR_ST_DATA', 'FR_ST_OK', 'FR_ST_FLT',
     'FR_ST_OFF', 'FR_ST_CAN', 'FR_ST_B', 'FR_ST_ACC', 'FR_UPM', 'FR_NT',
     'FR_OFF', 'FR_CMP', 'FR_B0', 'FR_B1', 'FR_B2', 'FR_B3',
-    'FR_FLAG', 'FR_IT', 'FR_N', 'FR_SIG', 'FR_SCALE', 'FR_SCALE2',
+    'FR_FLAG', 'FR_IT', 'FR_N', 'FR_SIG',
     'FR_ST_C', 'FR_ST_D', 'FR_SCR', 'FR_VALPOS', 'FR_KIND',
     # Fuentes estándar: hash doble de nombres, búsqueda de gid y hex uniXXXX.
     'FR_H1', 'FR_H2', 'FR_LEN', 'FR_KEY', 'FR_SLOT', 'FR_GID',
@@ -337,29 +412,19 @@ class FuentesRuntime:
         b.move(t, c[nombre])
 
     def _shr8(self, src_nombre, dst_nombre):
-        """dst = src//256; conserva src (8 mitades O(valor))."""
-        b = self.b; c = self.c
-        b.clear(c['FR_ACC'])
-        self._bcopy(c[src_nombre], c['FR_ACC'])
-        for _ in range(8):
-            b.clear(c['FR_TMP2']); b.set(c['FR_TMP3'], 1)
-            b.clear(c['FR_TMP4'])
-            def paso2():
-                b.sub(c['FR_ACC'], 1)
-                b.clear(c['FR_S'])
-                b.move(c['FR_TMP2'], c['FR_S'])
-                b.move(c['FR_TMP3'], c['FR_TMP2'])
-                b.move(c['FR_S'], c['FR_TMP3'])
-                b.clear(c['FR_S'])
-                self._bcopy(c['FR_TMP3'], c['FR_S'])
-                b.if_(c['FR_S'], lambda: b.add(c['FR_TMP4'], 1))
-            b.while_(c['FR_ACC'], paso2)
-            b.clear(c['FR_ACC'])
-            self._bcopy(c['FR_TMP4'], c['FR_ACC'])
+        """dst = src//256; conserva src."""
+        b = self.b; c = self.c; a = self.trt._a
+        for n in ('S_ANC', 'S_Q', 'S_REM', 'S_KC', 'S_FL', 'S_L', 'S_GE',
+                  'S_1', 'S_2', 'S_3', 'S_4'):
+            b.clear(a(n))
+        indice.descomponer_pow2(
+            b, anchor=a('S_ANC'), shift=8, val=c[src_nombre],
+            q=a('S_Q'), rem=a('S_REM'), kcell=a('S_KC'), flag=a('S_FL'),
+            less=a('S_L'), ge=a('S_GE'), t1=a('S_1'), t2=a('S_2'),
+            t3=a('S_3'), t4=a('S_4'))
         b.clear(c[dst_nombre])
-        self._bcopy(c['FR_ACC'], c[dst_nombre])
-        b.clear(c['FR_ACC']); b.clear(c['FR_TMP2']); b.clear(c['FR_TMP3'])
-        b.clear(c['FR_S']); b.clear(c['FR_TMP4'])
+        b.move(a('S_Q'), c[dst_nombre])
+        b.clear(a('S_REM'))
 
     # ------------------------------------------------------------------
     # lectura de streams de fuente
@@ -435,8 +500,12 @@ class FuentesRuntime:
         b.clear(c['FR_F1']); b.clear(c['FR_F2']); b.clear(c['FR_TMP3'])
         b.clear(c['FR_N'])
 
-    def _abrir_fontfile(self, obj_nombre):
-        """Localiza el stream y prepara FR_ST_* (plano o Flate simple)."""
+    def _abrir_fontfile(self, obj_nombre, inflar=True):
+        """Localiza el stream y prepara FR_ST_* (plano o Flate simple).
+
+        Con `inflar` un Flate queda descomprimido en FR_BUF; sin él, FR_ST_DATA
+        y FR_ST_LEN son los del stream tal como está en el PDF.
+        """
         pars = self.pars; b = self.b; c = self.c
         pars.poner('FR_ST_OK', 0); pars.poner('FR_ST_CAN', 0)
         pars.poner('FR_ST_FLT', 0); pars.poner('FR_ST_LEN', 0)
@@ -460,24 +529,9 @@ class FuentesRuntime:
                 def lf(): b.add(c['FR_ST_DATA'], 1)
                 pars.si('FR_F4', lf)
             pars.si('FR_F3', no_cr)
-            # /Length directo o indirecto (barato: parse_ref + seq o entero)
-            pars.scan_key(obj_nombre, b'/Length', b'stream', 'FR_POS',
-                          'FR_FOUND')
-            pars.poner('FR_ST_LEN', 0)
-            def hay_len():
-                pars.saltar_ws('FR_POS')
-                pars.copiar('FR_POS', 'FR_POS2')
-                pars.parsear_ref('FR_POS2', 'FR_N', 'FR_OK2')
-                def ref_len():
-                    pars.buscar_secuencial_objeto('FR_N', 'FR_ST_LEN', 'FR_OK')
-                def dir_len():
-                    pars.saltar_ws('FR_POS')
-                    pars.leer_entero('FR_POS', 'FR_ST_LEN', 'FR_OK')
-                pars.si('FR_OK2', ref_len)
-                pars.poner('FR_F2', 1)
-                self._no('FR_OK2', 'FR_F2')
-                pars.si('FR_F2', dir_len)
-            pars.si('FR_FOUND', hay_len)
+            pars.leer_longitud_clave(obj_nombre, 'FR_ST_LEN', 'FR_OK')
+            def sin_len(): pars.poner('FR_ST_LEN', 1 << 24)
+            pars.si_cero('FR_OK', sin_len)
             # /Filter
             pars.es_flate_simple(obj_nombre, 'FR_ST_FLT')
             pars.scan_key(obj_nombre, b'/Filter', b'stream', 'FR_POS',
@@ -494,6 +548,8 @@ class FuentesRuntime:
             pars.copiar('FR_F1', 'FR_ST_CAN')
             self._no('FR_F1', 'FR_ST_CAN')
             pars.poner('FR_ST_OK', 1)
+            if not inflar:
+                return
             # tope de longitud
             pars.poner('FR_TMP2', 65536)
             pars.menor('FR_TMP2', 'FR_ST_LEN', 'FR_F3')
@@ -507,14 +563,16 @@ class FuentesRuntime:
                 def clasico():
                     pars.copiar('FR_ST_LEN', 'FR_TMP2')
                 def rango():
-                    # La ventana BFRANG deja el stream en PDF_BASE[0..RG_LEN):
-                    # inflate lee desde 0 y acota la entrada a la ventana.
+                    # La ventana BFRANG va alineada a bloque: el stream queda
+                    # en PDF_BASE[RS_POS..RG_LEN) y la entrada se acota a eso.
                     pars._preparar_lectura_rango('FR_ST_DATA')
-                    pars.poner('FR_ST_DATA', 0)
+                    pars.copiar('RS_POS', 'FR_ST_DATA')
                     pars.copiar('FR_ST_LEN', 'FR_TMP2')
-                    pars.menor('RG_LEN', 'FR_TMP2', 'FR_F1')
+                    pars.copiar('RG_LEN', 'FR_TMP3')
+                    pars.restar('FR_TMP3', 'RS_POS')
+                    pars.menor('FR_TMP3', 'FR_TMP2', 'FR_F1')
                     def clamp():
-                        pars.copiar('RG_LEN', 'FR_TMP2')
+                        pars.copiar('FR_TMP3', 'FR_TMP2')
                     pars.si('FR_F1', clamp)
                 if pars.rango is None:
                     clasico()
@@ -554,7 +612,7 @@ class FuentesRuntime:
         """Lee /FontBBox [..] de obj (Q8.8 con signo) a las estaticas."""
         pars = self.pars; b = self.b; c = self.c; st = self.st
         pars.poner('FR_OK', 0)
-        pars.scan_key(obj_nombre, b'/FontBBox', b'endobj', 'FR_POS',
+        pars.scan_key_dict(obj_nombre, b'/FontBBox', 'FR_POS',
                       'FR_FOUND')
         def hay():
             pars.saltar_ws('FR_POS')
@@ -572,154 +630,16 @@ class FuentesRuntime:
             pars.si('FR_F1', arr)
         pars.si('FR_FOUND', hay)
 
-    def _leer_factor_milli(self, out_nombre):
-        """Lee un numero del PDF en FR_POS y deja en out = value*1000
-        (truncado a 3 decimales; sin signo, para FontMatrix)."""
-        pars = self.pars; b = self.b; c = self.c
-        pars.saltar_ws('FR_POS')
-        pars.poner('FR_ACC', 0)   # parte entera
-        pars.poner('FR_CNT', 0)
-        pars.poner('FR_LOOP', 1)
-        def ent():
-            pars.leer_pdf('FR_POS', 'FR_C')
-            pars.es_digito('FR_C', 'FR_F2')
-            def dig():
-                b.clear(c['FR_DIG']); self._bcopy(c['FR_C'], c['FR_DIG'])
-                b.sub(c['FR_DIG'], 48)
-                pars.mul10_sumar('FR_ACC', 'FR_DIG')
-                b.add(c['FR_POS'], 1)
-            pars.si('FR_F2', dig)
-            self._no('FR_F2', 'FR_F3')
-            def para(): pars.poner('FR_LOOP', 0)
-            pars.si('FR_F3', para)
-        b.while_(c['FR_LOOP'], ent)
-        # fraccion: hasta 3 digitos, acumulada como mm/10/100
-        pars.poner('FR_ACC2', 0)  # 0..999
-        pars.leer_pdf('FR_POS', 'FR_C')
-        pars.igual('FR_C', 46, 'FR_F1')
-        def punto():
-            b.add(c['FR_POS'], 1)
-            # 3 posiciones: cientos, decenas, unidades
-            for peso in (100, 10, 1):
-                def lee(peso=peso):
-                    pars.menor('FR_POS', 'LEN', 'FR_F1')
-                    def dentro():
-                        pars.leer_pdf('FR_POS', 'FR_C')
-                        pars.es_digito('FR_C', 'FR_F2')
-                        def dig():
-                            b.clear(c['FR_DIG'])
-                            self._bcopy(c['FR_C'], c['FR_DIG'])
-                            b.sub(c['FR_DIG'], 48)
-                            for _k in range(peso):
-                                self._bcopy(c['FR_DIG'], c['FR_ACC2'])
-                            b.add(c['FR_POS'], 1)
-                        pars.si('FR_F2', dig)
-                    pars.si('FR_F1', dentro)
-                lee()
-        pars.si('FR_F1', punto)
-        # out = ent*1000 + frac
-        b.clear(c[out_nombre])
-        self._bcopy(c['FR_ACC'], c[out_nombre])
-        self._mul10(out_nombre); self._mul10(out_nombre); self._mul10(out_nombre)
-        self._bcopy(c['FR_ACC2'], c[out_nombre])
-        b.clear(c['FR_ACC']); b.clear(c['FR_ACC2']); b.clear(c['FR_LOOP'])
-        b.clear(c['FR_DIG'])
-
-    def _aplicar_escala_bbox(self, scale_x_nombre, scale_y_nombre):
-        """Multiplica las mags del bbox por escalas enteras peq (1..n)."""
-        pars = self.pars; b = self.b; c = self.c; st = self.st
-        for nombre, escala in (('FR_X0', scale_x_nombre),
-                               ('FR_X1', scale_x_nombre),
-                               ('FR_Y0', scale_y_nombre),
-                               ('FR_Y1', scale_y_nombre)):
-            # multiplica siempre por escala (1 = copia; 2..n = sumas)
-            b.clear(c['FR_ACC'])
-            b.clear(c['FR_LOOP'])
-            self._bcopy(c[escala], c['FR_LOOP'])
-            def paso(nombre=nombre):
-                b.sub(c['FR_LOOP'], 1)
-                self._bcopy(st[nombre + '_M'], c['FR_ACC'])
-            b.while_(c['FR_LOOP'], paso)
-            b.clear(st[nombre + '_M'])
-            self._bcopy(c['FR_ACC'], st[nombre + '_M'])
-        b.clear(c['FR_ACC']); b.clear(c['FR_LOOP'])
-
-    def _leer_num_10k(self, out_mag, out_sgn):
-        """Lee un numero PDF en FR_POS como |v|*1000 (milesimas) y signo."""
-        pars = self.pars; b = self.b; c = self.c
-        pars.saltar_ws('FR_POS')
-        b.clear(c[out_sgn]); b.clear(c[out_mag])
-        b.clear(c['FR_ACC']); b.clear(c['FR_ACC2'])
-        pars.poner('FR_CNT', 0); pars.poner('FR_LOOP', 1)
-        pars.leer_pdf('FR_POS', 'FR_C')
-        pars.igual('FR_C', 45, 'FR_F1')
-        def menos():
-            b.set(c[out_sgn], 1)
-            b.add(c['FR_POS'], 1)
-        pars.si('FR_F1', menos)
-        pars.leer_pdf('FR_POS', 'FR_C')
-        pars.igual('FR_C', 43, 'FR_F1')
-        def mas():
-            b.add(c['FR_POS'], 1)
-        pars.si('FR_F1', mas)
-        b.set(c['FR_LOOP'], 1)
-        def ent():
-            b.clear(c['FR_LOOP'])
-            pars.leer_pdf('FR_POS', 'FR_C')
-            pars.es_digito('FR_C', 'FR_F2')
-            def dig():
-                b.clear(c['FR_DIG'])
-                self._bcopy(c['FR_C'], c['FR_DIG'])
-                b.sub(c['FR_DIG'], 48)
-                pars.mul10_sumar('FR_ACC', 'FR_DIG')
-                b.add(c['FR_POS'], 1)
-                b.set(c['FR_LOOP'], 1)
-            pars.si('FR_F2', dig)
-        b.while_(c['FR_LOOP'], ent)
-        pars.leer_pdf('FR_POS', 'FR_C')
-        pars.igual('FR_C', 46, 'FR_F1')
-        def punto():
-            b.add(c['FR_POS'], 1)
-            for peso in (100, 10, 1):
-                def lee(peso=peso):
-                    pars.menor('FR_POS', 'LEN', 'FR_F1')
-                    def dentro():
-                        pars.leer_pdf('FR_POS', 'FR_C')
-                        pars.es_digito('FR_C', 'FR_F2')
-                        def dig():
-                            b.clear(c['FR_DIG'])
-                            self._bcopy(c['FR_C'], c['FR_DIG'])
-                            b.sub(c['FR_DIG'], 48)
-                            for _k in range(peso):
-                                self._bcopy(c['FR_DIG'], c['FR_ACC2'])
-                            b.add(c['FR_POS'], 1)
-                        pars.si('FR_F2', dig)
-                    pars.si('FR_F1', dentro)
-                lee()
-        pars.si('FR_F1', punto)
-        b.clear(c[out_mag])
-        self._bcopy(c['FR_ACC'], c[out_mag])
-        for _k in range(3):
-            self._mul10(out_mag)
-        self._bcopy(c['FR_ACC2'], c[out_mag])
-        pars.es_cero(out_mag, 'FR_F1')
-        def cero_sgn(): b.clear(c[out_sgn])
-        pars.si('FR_F1', cero_sgn)
-        b.clear(c['FR_ACC']); b.clear(c['FR_ACC2']); b.clear(c['FR_LOOP'])
-        b.clear(c['FR_DIG']); b.clear(c['FR_CNT'])
-
     def _leer_fontmatrix(self):
-        """Lee /FontMatrix completo como pares (signo, |v|*10000)."""
+        """/FontMatrix como pares (signo, magnitud en 1/10^8)."""
         pars = self.pars; b = self.b; c = self.c
-        pars.poner('FR_SCALE', 1); pars.poner('FR_SCALE2', 1)
-        fm = (('FR_FM_AS', 'FR_FM_AM'), ('FR_FM_BS', 'FR_FM_BM'),
-              ('FR_FM_CS', 'FR_FM_CM'), ('FR_FM_DS', 'FR_FM_DM'),
-              ('FR_FM_ES', 'FR_FM_EM'), ('FR_FM_FS', 'FR_FM_FM'))
+        fm = [('FR_FM_%sS' % x, 'FR_FM_%sM' % x) for x in 'ABCDEF']
         for sn, mn in fm:
             b.clear(c[sn]); b.clear(c[mn])
-        b.set(c['FR_FM_AM'], 1000)
-        b.set(c['FR_FM_DM'], 1000)
-        pars.scan_key('FR_OBJ', b'/FontMatrix', b'endobj', 'FR_POS', 'FR_FOUND')
+        b.set(c['FR_FM_AM'], 100000)
+        b.set(c['FR_FM_DM'], 100000)
+        pars.resolver_valor_clave('FR_OBJ', b'/FontMatrix', 'FR_POS',
+                                  'FR_FOUND', None)
         def hay():
             pars.saltar_ws('FR_POS')
             pars.leer_pdf('FR_POS', 'FR_C')
@@ -727,21 +647,11 @@ class FuentesRuntime:
             def arr():
                 b.add(c['FR_POS'], 1)
                 for sn, mn in fm:
-                    self._leer_num_10k(mn, sn)
-                # escalas compatibles en milesimas (a y d)
-                self._fm_a_escala('FR_FM_AM', 'FR_SCALE')
-                self._fm_a_escala('FR_FM_DM', 'FR_SCALE2')
+                    pars.leer_num_fijo('FR_POS', 'FR_S', 'FR_M', 'FR_OK2')
+                    b.clear(c[sn]); self._bcopy(c['FR_S'], c[sn])
+                    b.clear(c[mn]); self._bcopy(c['MAT_V8'], c[mn])
             pars.si('FR_F1', arr)
         pars.si('FR_FOUND', hay)
-
-    def _fm_a_escala(self, src_mag, dst):
-        """dst = src_mag (ya en milesimas); respaldo 1 si es 0."""
-        pars = self.pars; b = self.b; c = self.c
-        b.clear(c[dst])
-        self._bcopy(c[src_mag], c[dst])
-        pars.es_cero(dst, 'FR_F1')
-        def uno(): pars.poner(dst, 1)
-        pars.si('FR_F1', uno)
 
     # ------------------------------------------------------------------
     # TTF head
@@ -869,19 +779,24 @@ class FuentesRuntime:
         b.while_(c['FR_REM'], paso)
         b.clear(c['FR_I']); b.clear(c['FR_REM'])
 
-    def _leer_widths(self, obj_nombre):
+    def _leer_widths(self, obj_nombre, fino=False):
+        """/Widths a la tabla de anchos: enteros, o en 1/10^8 si `fino`."""
         pars = self.pars; b = self.b; c = self.c
         self._st_set('FR_HASW', 0)
         self._st_set('FR_WFIRST', 0)
         self._st_set('FR_WLAST', 0)
+        if self.contornos_cb is not None:
+            import fuentes_contornos_runtime as fcr
+            fcr.olvida_anchos(b)
         pars.poner('FR_FIRST', 0)
-        pars.scan_key(obj_nombre, b'/FirstChar', b'endobj', 'FR_POS',
+        pars.scan_key_dict(obj_nombre, b'/FirstChar', 'FR_POS',
                       'FR_FOUND')
         def si_first():
             pars.saltar_ws('FR_POS')
             pars.leer_entero('FR_POS', 'FR_FIRST', 'FR_OK')
         pars.si('FR_FOUND', si_first)
-        pars.scan_key(obj_nombre, b'/Widths', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.resolver_valor_clave(obj_nombre, b'/Widths', 'FR_POS',
+                                  'FR_FOUND', None)
         def hay():
             pars.saltar_ws('FR_POS')
             pars.leer_pdf('FR_POS', 'FR_C')
@@ -901,10 +816,21 @@ class FuentesRuntime:
                         pars.poner('FR_F4', 0)
                         self._no('FR_F3', 'FR_F4')
                         def numero():
+                            pars._asegurar_celdas('RL_INI', 'RL_SIG')
+                            pars.copiar('FR_POS', 'RL_INI')
                             pars.leer_num_fijo('FR_POS', 'FR_S', 'FR_M',
                                                'FR_OK')
+                            pars.ref_en_lista('RL_INI', 'FR_POS', 'RL_SIG')
+                            def de_ref():
+                                pars.leer_num_fijo('RL_INI', 'FR_S', 'FR_M',
+                                                   'FR_OK')
+                                pars.copiar('RL_SIG', 'FR_POS')
+                            pars.si('RL_SIG', de_ref)
                             def ok():
-                                self._shr8('FR_M', 'FR_W')
+                                if fino:
+                                    pars.copiar('MAT_V8', 'FR_W')
+                                else:
+                                    self._shr8('FR_M', 'FR_W')
                                 b.clear(c['FR_IDX'])
                                 self._bcopy(c['FR_FIRST'], c['FR_IDX'])
                                 self._bcopy(c['FR_J'], c['FR_IDX'])
@@ -913,6 +839,10 @@ class FuentesRuntime:
                                 inflate.escribir_dinamico(
                                     b, FR_WTAB_LOG, c['FR_I'],
                                     c['FR_W'], c['FR_TMP'])
+                                if self.contornos_cb is not None:
+                                    # y con sus decimales
+                                    fcr.guarda_ancho_v8(b, c['FR_IDX'],
+                                                        c['MAT_V8'])
                                 b.add(c['FR_J'], 1)
                                 pars.poner('FR_TMP', 256)
                                 pars.menor('FR_J', 'FR_TMP', 'FR_F1')
@@ -953,7 +883,8 @@ class FuentesRuntime:
     def _leer_dw(self, obj_nombre):
         pars = self.pars
         pars.poner('FR_DW', 1000)
-        pars.scan_key(obj_nombre, b'/DW', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.resolver_valor_clave(obj_nombre, b'/DW', 'FR_POS', 'FR_FOUND',
+                                  None)
         def hay():
             pars.saltar_ws('FR_POS')
             pars.leer_entero('FR_POS', 'FR_DW', 'FR_OK')
@@ -966,7 +897,7 @@ class FuentesRuntime:
         documentado para Identity-H de subconjuntos pequenos).
         """
         pars = self.pars; b = self.b; c = self.c
-        pars.scan_key(obj_nombre, b'/W', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.scan_key_dict(obj_nombre, b'/W', 'FR_POS', 'FR_FOUND')
 
         def hay():
             pars.saltar_ws('FR_POS')
@@ -1245,10 +1176,45 @@ class FuentesRuntime:
         inflate.escribir_dinamico(b, FR_ENC_UC_LOG, c['FR_ENC_TMP'],
                                   uc_cell, c['FR_ENC_TMP3'])
 
-    def _enc_base(self, winansi):
+    def _ff_claves(self, k=None):
+        """Claves de los nombres de la codificación k (0 Standard, 1 WinAnsi,
+        2 MacRoman); sin k, ninguna: manda la codificación de la fuente."""
+        b = self.b; c = self.c
+        b.clear(c['FR_ENC_CODE'])
+        b.clear(c['FR_ENC_LOOP']); b.set(c['FR_ENC_LOOP'], 256)
+        b.clear(c['FR_ENC_KEY'])
+
+        def paso():
+            if k is not None:
+                inflate.leer_dinamico(b, FF_BASE_LOG + 256 * k,
+                                      c['FR_ENC_CODE'], c['FR_ENC_KEY'],
+                                      c['FR_ENC_TMP3'])
+            inflate.escribir_dinamico(b, FF_CLAVE_LOG, c['FR_ENC_CODE'],
+                                      c['FR_ENC_KEY'], c['FR_ENC_TMP3'])
+            b.add(c['FR_ENC_CODE'], 1)
+            b.sub(c['FR_ENC_LOOP'], 1)
+        b.while_(c['FR_ENC_LOOP'], paso)
+        for n in ('FR_ENC_CODE', 'FR_ENC_KEY', 'FR_ENC_TMP3'):
+            b.clear(c[n])
+
+    def _ff_clave_diferencia(self):
+        """Clave del nombre de /Differences que empieza en FR_POS2."""
+        b = self.b; c = self.c
+        self._consumir_nombre_doble('FR_POS2', 'FR_LEN', 'FR_H1', 'FR_H2',
+                                    'FR_OK')
+        self._clave_desde_hash('FR_KEY', 'FR_H1', 'FR_H2', 'FR_LEN')
+        b.clear(c['FR_ENC_TMP3'])
+        inflate.escribir_dinamico(b, FF_CLAVE_LOG, c['FR_ENC_CODE'],
+                                  c['FR_KEY'], c['FR_ENC_TMP3'])
+        for n in ('FR_POS2', 'FR_LEN', 'FR_H1', 'FR_H2', 'FR_OK', 'FR_KEY'):
+            b.clear(c[n])
+
+    def _enc_base(self, k, explicita=True):
+        """Tabla de partida: 0 Standard, 1 WinAnsi, 2 MacRoman."""
         b = self.b; c = self.c
         self._enc_limpiar()
-        tabla = _TABLA_WINANSI if winansi else _TABLA_STANDARD
+        self._ff_claves(k if explicita else None)
+        tabla = (_TABLA_STANDARD, _TABLA_WINANSI, _TABLA_MAC)[k]
         for cod, par in enumerate(tabla):
             if par is None:
                 continue
@@ -1283,8 +1249,8 @@ class FuentesRuntime:
                   'FR_ENC_TMP', 'FR_ENC_TMP2', 'FR_ENC_TMP3', 'FR_ENC_LOOP',
                   'FR_ENC_UC', 'FR_ENC_KEY'):
             b.clear(c[n])
-        self._enc_base(False)  # StandardEncoding por defecto
-        pars.scan_key('FR_OBJ', b'/Encoding', b'endobj', 'FR_ENC_POS',
+        self._enc_base(0, explicita=False)  # StandardEncoding por defecto
+        pars.scan_key_dict('FR_OBJ', b'/Encoding', 'FR_ENC_POS',
                       'FR_ENC_FOUND')
 
         def hay():
@@ -1297,21 +1263,20 @@ class FuentesRuntime:
 
                 def nombre():
                     b.add(c['FR_ENC_POS'], 1)
-                    # WinAnsi/MacRoman -> tabla cp1252; Standard -> ASCII
                     ok = self._enc_es_palabra('FR_ENC_POS', b'WinAnsiEncoding')
 
                     def es_win():
-                        self._enc_base(True)
+                        self._enc_base(1)
                     pars.si(ok, es_win)
                     ok2 = self._enc_es_palabra('FR_ENC_POS', b'MacRomanEncoding')
 
                     def es_mac():
-                        self._enc_base(True)
+                        self._enc_base(2)
                     pars.si(ok2, es_mac)
                     ok3 = self._enc_es_palabra('FR_ENC_POS', b'StandardEncoding')
 
                     def es_std():
-                        self._enc_base(False)
+                        self._enc_base(0)
                     pars.si(ok3, es_std)
 
                 pars.si('FR_F1', nombre)
@@ -1336,7 +1301,7 @@ class FuentesRuntime:
 
                     pars.si('FR_F4', ref)
                     # BaseEncoding dentro del diccionario
-                    pars.scan_key('FR_T3_OBJ', b'/BaseEncoding', b'endobj',
+                    pars.scan_key_dict('FR_T3_OBJ', b'/BaseEncoding',
                                   'FR_T3_POS', 'FR_T3_FOUND')
 
                     def con_base():
@@ -1349,17 +1314,21 @@ class FuentesRuntime:
                                 b.add(c['FR_T3_POS'], 1)
                                 o1 = self._enc_es_palabra('FR_T3_POS',
                                                           b'WinAnsiEncoding')
-                                def w(): self._enc_base(True)
+                                def w(): self._enc_base(1)
                                 pars.si(o1, w)
+                                o3 = self._enc_es_palabra('FR_T3_POS',
+                                                          b'MacRomanEncoding')
+                                def m(): self._enc_base(2)
+                                pars.si(o3, m)
                                 o2 = self._enc_es_palabra('FR_T3_POS',
                                                           b'StandardEncoding')
-                                def s(): self._enc_base(False)
+                                def s(): self._enc_base(0)
                                 pars.si(o2, s)
                             pars.si('FR_F1', bnom)
                         pars.si('FR_F1', bdentro)
                     pars.si('FR_T3_FOUND', con_base)
                     # Differences [codigo /nombre ...]
-                    pars.scan_key('FR_T3_OBJ', b'/Differences', b'endobj',
+                    pars.scan_key_dict('FR_T3_OBJ', b'/Differences',
                                   'FR_T3_POS', 'FR_T3_FOUND')
                     def con_dif():
                         pars.saltar_ws('FR_T3_POS')
@@ -1388,6 +1357,7 @@ class FuentesRuntime:
                                         pars.igual('FR_C', 47, 'FR_F3')
                                         def es_nombre():
                                             b.add(c['FR_T3_POS'], 1)
+                                            pars.copiar('FR_T3_POS', 'FR_POS2')
                                             pars.consumir_nombre_mod251(
                                                 'FR_T3_POS', 'FR_ENC_NAME_L',
                                                 'FR_ENC_NAME_H', 'FR_ENC_OK')
@@ -1422,9 +1392,12 @@ class FuentesRuntime:
                                                         c['FR_ENC_CODE'],
                                                         c['FR_ENC_KEY'],
                                                         c['FR_ENC_UC'])
+                                                    self._ff_clave_diferencia()
                                                 pars.si('FR_ENC_OK', escribe)
                                                 b.add(c['FR_ENC_CODE'], 1)
                                             pars.si('FR_ENC_OK', ok)
+                                            # la clave doble gasta banderas
+                                            pars.poner('FR_F3', 1)
                                         pars.si('FR_F3', es_nombre)
                                         pars.es_cero('FR_F3', 'FR_F4')
                                         def numero():
@@ -1458,7 +1431,7 @@ class FuentesRuntime:
     def _leer_t3_res(self):
         pars = self.pars; b = self.b; c = self.c
         b.clear(c['FR_T3_RES'])
-        pars.scan_key('FR_OBJ', b'/Resources', b'endobj', 'FR_T3_POS',
+        pars.scan_key_dict('FR_OBJ', b'/Resources', 'FR_T3_POS',
                       'FR_T3_FOUND')
 
         def hay():
@@ -1487,7 +1460,7 @@ class FuentesRuntime:
         b.copy(code_addr, c['FR_ENC_CODE'], SCRATCH)
         # leer clave de la tabla de codificacion
         b.clear(c['FR_T3_CP_KEY']); b.clear(c['FR_ENC_TMP3'])
-        inflate.leer_dinamico(b, FR_ENC_KEY_LOG, c['FR_ENC_CODE'],
+        inflate.leer_dinamico(b, FF_CLAVE_LOG, c['FR_ENC_CODE'],
                               c['FR_T3_CP_KEY'], c['FR_ENC_TMP3'])
         # si clave==0 no hay glifo
         pars.menor('FR_T3_CP_KEY', 'C1', 'FR_F2')  # 1 si <1 -> cero
@@ -1497,7 +1470,7 @@ class FuentesRuntime:
         pars.es_cero('FR_F2', 'FR_F3')
 
         def buscar():
-            pars.scan_key('FR_OBJ', b'/CharProcs', b'endobj', 'FR_T3_POS',
+            pars.scan_key_dict('FR_OBJ', b'/CharProcs', 'FR_T3_POS',
                           'FR_T3_FOUND')
             def hay():
                 pars.saltar_ws('FR_T3_POS')
@@ -1533,22 +1506,15 @@ class FuentesRuntime:
                                 pars.igual('FR_C', 47, 'FR_ENC_OK')
                                 def es_nombre():
                                     b.add(c['FR_T3_OBJ'], 1)
-                                    pars.consumir_nombre_mod251(
-                                        'FR_T3_OBJ', 'FR_ENC_NAME_L',
-                                        'FR_ENC_NAME_H', 'FR_ENC_OK')
+                                    self._consumir_nombre_doble(
+                                        'FR_T3_OBJ', 'FR_LEN', 'FR_H1',
+                                        'FR_H2', 'FR_ENC_OK')
                                     def ok():
-                                        b.clear(c['FR_ENC_KEY'])
-                                        b.copy(c['FR_ENC_NAME_H'],
-                                               c['FR_ENC_KEY'], SCRATCH)
-                                        b.clear(c['FR_ENC_TMP2'])
-                                        b.copy(c['FR_ENC_NAME_L'],
-                                               c['FR_ENC_TMP2'], SCRATCH)
-                                        for _ in range(8):
-                                            self._dbl('FR_ENC_TMP2')
-                                        b.copy(c['FR_ENC_TMP2'],
-                                               c['FR_ENC_KEY'], SCRATCH)
+                                        self._clave_desde_hash(
+                                            'FR_KEY', 'FR_H1', 'FR_H2',
+                                            'FR_LEN')
                                         pars.celdas_iguales(
-                                            'FR_ENC_KEY', 'FR_T3_CP_KEY',
+                                            'FR_KEY', 'FR_T3_CP_KEY',
                                             'FR_ENC_OK')
                                         def match():
                                             pars.saltar_ws('FR_T3_OBJ')
@@ -1632,6 +1598,13 @@ class FuentesRuntime:
         c = self.c
         datos = _fe.datos_bf()
         items = []
+        if self.contornos_cb is not None:
+            # Las fuentes cargadas valen para toda la sesión, pero no lo
+            # resuelto con cada diccionario: los de un ObjStm cambian de sitio
+            # de una página a otra.
+            import fuentes_contornos_runtime as fcr
+            for k in range(FF_RANURAS):
+                b.clear(fcr.disposicion()['FF_DIC%d' % k])
         for gid, asc in enumerate(datos['gid_ascii']):
             if asc:
                 items.append((FR_GID_ASCII + gid, asc))
@@ -1651,6 +1624,9 @@ class FuentesRuntime:
         for addr, val in items:
             tmp = addr + 1 if addr + 1 < FR_TAB_TMP else FR_TAB_TMP
             inflate.poner(b, addr, int(val), tmp)
+        if self.contornos_cb is not None:
+            for addr, val in constantes_ff():
+                inflate.poner(b, addr, val, FF_FIN)
         b.clear(c['FR_TMP'])
 
     def _hash_paso(self, h_nombre, mult, ch_nombre):
@@ -1967,7 +1943,7 @@ class FuentesRuntime:
         pars = self.pars
         c = self.c
         self._st_set('FR_MISSING', 0)
-        pars.scan_key(obj_nombre, b'/MissingWidth', b'endobj', 'FR_POS',
+        pars.scan_key_dict(obj_nombre, b'/MissingWidth', 'FR_POS',
                       'FR_FOUND')
         def hay():
             pars.saltar_ws('FR_POS')
@@ -2096,7 +2072,7 @@ class FuentesRuntime:
         self._st_eq('FR_STD', 14, 'FR_F1')       # ZapfDingbats (id 13)
         pars.si('FR_F1', lambda: self._st_set('FR_ENC', 5))
         b.clear(c['FR_ENC_OBJ'])
-        pars.scan_key('FR_OBJ', b'/Encoding', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.scan_key_dict('FR_OBJ', b'/Encoding', 'FR_POS', 'FR_FOUND')
         def hay():
             pars.saltar_ws('FR_POS')
             pars.menor('FR_POS', 'LEN', 'FR_SIG')
@@ -2129,7 +2105,7 @@ class FuentesRuntime:
                         pars.copiar('FR_POS', 'FR_NEW')
                         pars.parsear_ref('FR_NEW', 'FR_N', 'FR_OK2')
                         def res():
-                            pars.buscar_secuencial_objeto('FR_N', 'FR_ENC_OBJ',
+                            pars.resolver_objeto_off('FR_N', 'FR_ENC_OBJ',
                                                           'FR_OK')
                         pars.si('FR_OK2', res)
                     pars.si_cero('FR_SIG', ref)
@@ -2140,7 +2116,7 @@ class FuentesRuntime:
         pars.es_cero('FR_ENC_OBJ', 'FR_F1')
         pars.no('FR_F1', 'FR_SIG')
         def con_dict():
-            pars.scan_key('FR_ENC_OBJ', b'/BaseEncoding', b'endobj', 'FR_POS',
+            pars.scan_key_dict('FR_ENC_OBJ', b'/BaseEncoding', 'FR_POS',
                           'FR_FOUND')
             def base():
                 pars.saltar_ws('FR_POS')
@@ -2185,7 +2161,7 @@ class FuentesRuntime:
         pars.es_cero('FR_ENC_OBJ', 'FR_F1')
         pars.no('FR_F1', 'FR_F2')
         def con_dict():
-            pars.scan_key('FR_ENC_OBJ', b'/Differences', b'endobj', 'FR_POS',
+            pars.scan_key_dict('FR_ENC_OBJ', b'/Differences', 'FR_POS',
                           'FR_FOUND')
         pars.si('FR_F2', con_dict)
         def hay():
@@ -2351,7 +2327,7 @@ class FuentesRuntime:
         """Lee /Flags (entero) de FR_DESC o FR_OBJ; 0 si no hay."""
         pars = self.pars
         self._setc(out_nombre, 0)
-        pars.scan_key('FR_DESC', b'/Flags', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.scan_key_dict('FR_DESC', b'/Flags', 'FR_POS', 'FR_FOUND')
         def hay():
             pars.saltar_ws('FR_POS')
             pars.leer_entero('FR_POS', 'FR_N', 'FR_OK')
@@ -2372,7 +2348,7 @@ class FuentesRuntime:
         b.clear(c['FR_ZERO'])
         b.clear(c['FR_POS2'])
         b.clear(c['FR_CNT'])
-        pars.scan_key('FR_OBJ', b'/BaseFont', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.scan_key_dict('FR_OBJ', b'/BaseFont', 'FR_POS', 'FR_FOUND')
         def hay_base():
             pars.saltar_ws('FR_POS')
             pars.menor('FR_POS', 'LEN', 'FR_F1')
@@ -2441,7 +2417,7 @@ class FuentesRuntime:
             self._mod2_celda('FR_CP', 'FR_NEW')
             pars.si('FR_NEW', lambda: self._setc('FR_KEY', 1))
             # ItalicAngle distinto de 0 -> cursiva
-            pars.scan_key('FR_DESC', b'/ItalicAngle', b'endobj', 'FR_POS',
+            pars.scan_key_dict('FR_DESC', b'/ItalicAngle', 'FR_POS',
                           'FR_FOUND')
             def ang():
                 pars.leer_num_fijo('FR_POS', 'FR_S', 'FR_M', 'FR_OK')
@@ -2456,13 +2432,18 @@ class FuentesRuntime:
             pars.si('FR_FOUND', ang)
             # patrones en el nombre BaseFont
             for pat, cell in ((b'Courier', 'FR_H1'), (b'Mono', 'FR_H1'),
+                              (b'Consol', 'FR_H1'), (b'Typewriter', 'FR_H1'),
                               (b'Times', 'FR_H2'), (b'Serif', 'FR_H2'),
+                              (b'Georgia', 'FR_H2'), (b'Garamond', 'FR_H2'),
+                              (b'Cambria', 'FR_H2'), (b'Palatino', 'FR_H2'),
                               (b'Bold', 'FR_LEN'), (b'Italic', 'FR_KEY'),
                               (b'Oblique', 'FR_KEY'),
                               (b'Sans', 'FR_SLOT'), (b'Helv', 'FR_SLOT'),
                               (b'Arial', 'FR_SLOT')):
                 self._contiene_en_nombre('FR_POS2', 'FR_CNT', pat, 'FR_NEW')
                 pars.si('FR_NEW', lambda cell=cell: self._setc(cell, 1))
+            # SansSerif no es Serif
+            pars.si('FR_SLOT', lambda: self._setc('FR_H2', 0))
             self._elegir_sustituto()
         pars.si('FR_F1', sustituir)
         # Sin BaseFont ni pistas: Helvetica (sustitución por defecto).
@@ -2656,6 +2637,7 @@ class FuentesRuntime:
         b.clear(c['FR_I'])
         b.clear(c['FR_SIG'])    # modo: 0 fuera, 1 bfchar, 2 bfrange
         b.clear(c['FR_ACC'])    # nº de token dentro del bloque
+        b.clear(c['FR_CORCH'])  # 1 dentro de un array de destinos
         self._setc('FR_REM', 16384)
         b.set(c['FR_ITER'], 1)  # bucle principal (no lo toca _hex_stream)
 
@@ -2710,7 +2692,10 @@ class FuentesRuntime:
                 b.copy(c['FR_H1'], c['FR_IDX'], c['FR_TMP'])
                 b.clear(c['FR_VAL'])
                 b.copy(c['FR_CP'], c['FR_VAL'], c['FR_TMP'])
-                self._dyn_escribir(FR_TOUNI, 'FR_IDX', 'FR_VAL')
+                self._setc('FR_TMP2', 256)
+                pars.menor('FR_IDX', 'FR_TMP2', 'FR_F1')
+                pars.si('FR_F1', lambda: self._dyn_escribir(
+                    FR_TOUNI, 'FR_IDX', 'FR_VAL'))
                 b.clear(c['FR_ACC'])
             pars.si_cero('FR_F1', dst)
 
@@ -2740,7 +2725,11 @@ class FuentesRuntime:
             b.clear(c['FR_VAL'])
             b.copy(c['FR_CP'], c['FR_VAL'], c['FR_TMP'])
             self._setc('FR_FOUND', 256)
+            pars.si('FR_CORCH', lambda: self._setc('FR_FOUND', 1))
+            # Un rango al revés no tiene códigos.
+            pars.menor('FR_H2', 'FR_KEY', 'FR_F1')
             b.set(c['FR_FLAG'], 1)
+            pars.si('FR_F1', lambda: b.clear(c['FR_FLAG']))
             def vuelta():
                 pars.menor('FR_H2', 'FR_KEY', 'FR_F1')  # code > hi
                 pars.si('FR_F1', lambda: b.clear(c['FR_FLAG']))
@@ -2749,7 +2738,10 @@ class FuentesRuntime:
                 def cuerpo():
                     b.clear(c['FR_IDX'])
                     b.copy(c['FR_KEY'], c['FR_IDX'], c['FR_TMP'])
-                    self._dyn_escribir(FR_TOUNI, 'FR_IDX', 'FR_VAL')
+                    self._setc('FR_TMP2', 256)
+                    pars.menor('FR_IDX', 'FR_TMP2', 'FR_F1')
+                    pars.si('FR_F1', lambda: self._dyn_escribir(
+                        FR_TOUNI, 'FR_IDX', 'FR_VAL'))
                     b.add(c['FR_KEY'], 1)
                     b.add(c['FR_VAL'], 1)
                     b.sub(c['FR_FOUND'], 1)
@@ -2762,7 +2754,9 @@ class FuentesRuntime:
                 pars.si('FR_F1', lambda: b.set(c['FR_FLAG'], 1))
                 pars.si_cero('FR_F1', lambda: b.clear(c['FR_FLAG']))
             b.while_(c['FR_FLAG'], vuelta)
-            b.clear(c['FR_ACC'])
+            # Dentro de [ ] cada destino es del código siguiente: lo + 1.
+            pars.si_cero('FR_CORCH', lambda: b.clear(c['FR_ACC']))
+            pars.si('FR_CORCH', lambda: b.add(c['FR_H1'], 1))
 
         def manejar_otro():
             pars.igual('FR_CH', 60, 'FR_TMP3')   # '<' (TMP3 no lo tocan los helpers)
@@ -2776,7 +2770,16 @@ class FuentesRuntime:
                 pars.celdas_iguales('FR_SIG', 'FR_TMP2', 'FR_F1')
                 pars.si('FR_F1', token_range)
             pars.si('FR_TMP3', token)
-            pars.si_cero('FR_TMP3', lambda: b.add(c['FR_I'], 1))
+            def suelto():
+                pars.igual('FR_CH', 91, 'FR_F1')
+                pars.si('FR_F1', lambda: self._setc('FR_CORCH', 1))
+                pars.igual('FR_CH', 93, 'FR_F1')
+                def cierra():
+                    b.clear(c['FR_CORCH'])
+                    b.clear(c['FR_ACC'])
+                pars.si('FR_F1', cierra)
+                b.add(c['FR_I'], 1)
+            pars.si_cero('FR_TMP3', suelto)
 
         def paso():
             b.clear(c['FR_ITER'])
@@ -2851,13 +2854,13 @@ class FuentesRuntime:
         b = self.b
         c = self.c
         self._limpiar_tounicode()
-        pars.scan_key('FR_OBJ', b'/ToUnicode', b'endobj', 'FR_POS', 'FR_FOUND')
+        pars.scan_key_dict('FR_OBJ', b'/ToUnicode', 'FR_POS', 'FR_FOUND')
         def hay():
             pars.saltar_ws('FR_POS')
             pars.copiar('FR_POS', 'FR_POS2')
             pars.parsear_ref('FR_POS2', 'FR_N', 'FR_OK2')
             def ref_ok():
-                pars.buscar_secuencial_objeto('FR_N', 'FR_FF', 'FR_OK')
+                pars.resolver_objeto_off('FR_N', 'FR_FF', 'FR_OK')
                 def obj_ok():
                     self._abrir_fontfile('FR_FF')
                     pars.si('FR_ST_OK', self._parsear_cmap_texto)
@@ -2884,28 +2887,62 @@ class FuentesRuntime:
             self._parsear_differences()
             self._parsear_tounicode()
             self._aplicar_missing()
+            if self.contornos_cb is not None:
+                import fuentes_contornos_runtime
+                fuentes_contornos_runtime.emitir_reserva(b, self)
             b.clear(c['FR_TMP'])
             b.clear(c['FR_TMP2'])
         pars.si('FR_F1', rama)
         b.clear(c['FR_F1'])
 
-    def seleccionar(self):
+    def seleccionar(self, objeto=None):
+        """Tf: la fuente que da NAME_HASH; o la del desplazamiento `objeto`"""
         pars = self.pars; b = self.b; c = self.c; st = self.st
+        # preparar busqueda secuencial de /Font (sin buscar_off inline)
+        if objeto is None:
+            b.clear(c['RT_NHASH'])
+            self._bcopy(c['NAME_HASH'], c['RT_NHASH'])
+            b.clear(c['RT_NLEN'])
+            self._bcopy(c['NAME_LEN'], c['RT_NLEN'])
+            self._localizar_fuente('FR_OBJ')
+        else:
+            pars.copiar(objeto, 'FR_OBJ')
+            pars.poner('RT_OK', 1)
+            pars.poner('RT_KIND', 0)
+        # la que ya está puesta no se vuelve a leer
+        pars.celdas_iguales('FR_OBJ', 'FR_PUESTA', 'FR_F1')
+        pars.y('FR_F1', 'RT_OK', 'FR_F2')
+
+        def puesta():
+            self.trt.reiniciar_codigo()
+            for nombre in ('FR_HI_PEND', 'FR_HI_BYTE', 'FR_NO_DRAW'):
+                b.clear(st[nombre])
+        pars.si('FR_F2', puesta)
+        pars.si_cero('FR_F2', self._leer_fuente)
+        b.clear(c['RT_OK']); b.clear(c['FR_TMP']); b.clear(c['FR_TMP2'])
+        # limpiar residuos parser usados como FLAG/F1.. (por claridad)
+        for n in ('FR_FLAG', 'FR_F1', 'FR_F2', 'FR_F3', 'FR_F4', 'FR_OK',
+                  'FR_OK2', 'FR_FOUND'):
+            b.clear(c[n])
+
+    def _leer_fuente(self):
+        """Deja puesta la fuente FR_OBJ, o ninguna si RT_OK es 0."""
+        pars = self.pars; b = self.b; c = self.c; st = self.st
+        b.clear(c['FR_PUESTA'])
+        pars.si('RT_OK', lambda: pars.copiar('FR_OBJ', 'FR_PUESTA'))
         self.trt.reiniciar_estado()
         for nombre in _ST_ESTATICAS:
             b.clear(st[nombre])
         b.set(st['FR_DW'], 1000)
         self._init_bbox()
-        # preparar busqueda secuencial de /Font (sin buscar_off inline)
-        b.clear(c['RT_NHASH'])
-        self._bcopy(st['NAME_HASH'], c['RT_NHASH'])
-        b.clear(c['RT_NLEN'])
-        self._bcopy(st['NAME_LEN'], c['RT_NLEN'])
-        self._localizar_fuente('FR_OBJ')
+        if self.contornos_cb is not None:
+            import fuentes_contornos_runtime
+            for n in ('FU_LISTA', 'FU_RES'):
+                b.clear(fuentes_contornos_runtime.disposicion()[n])
         def hay_font():
             self._enc_parsear()
             # subtipo
-            pars.scan_key('FR_OBJ', b'/Subtype', b'endobj', 'FR_POS',
+            pars.scan_key_dict('FR_OBJ', b'/Subtype', 'FR_POS',
                           'FR_FOUND')
             def hay_sub():
                 pars.saltar_ws('FR_POS')
@@ -2932,10 +2969,9 @@ class FuentesRuntime:
             self._st_eq('FR_TIPO', TIPO_TYPE3, 'FR_F1')
             def type3():
                 self._limpiar_tabla()
-                self._leer_widths('FR_OBJ')
+                self._leer_widths('FR_OBJ', fino=True)
                 self._leer_fontmatrix()
                 self._leer_bbox_array('FR_OBJ')
-                self._aplicar_escala_bbox('FR_SCALE', 'FR_SCALE2')
                 self._leer_t3_res()
                 b.clear(c['FR_T3_CP_OK']); b.clear(c['FR_T3_CP_OFF'])
                 self._st_set('FR_ACTIVA', 1)
@@ -2949,8 +2985,8 @@ class FuentesRuntime:
                 # Type0: descendiente
                 self._st_eq('FR_TIPO', TIPO_TYPE0, 'FR_F1')
                 def es_type0():
-                    pars.scan_key('FR_OBJ', b'/DescendantFonts', b'endobj',
-                                  'FR_POS', 'FR_FOUND')
+                    pars.resolver_valor_clave('FR_OBJ', b'/DescendantFonts',
+                                              'FR_POS', 'FR_FOUND', None)
                     def hay_df():
                         pars.saltar_ws('FR_POS')
                         pars.leer_pdf('FR_POS', 'FR_C')
@@ -2974,7 +3010,7 @@ class FuentesRuntime:
                     self._leer_widths('FR_OBJ')
                 pars.si('FR_F2', simples)
                 # descriptor
-                pars.scan_key('FR_DESC', b'/FontDescriptor', b'endobj',
+                pars.scan_key_dict('FR_DESC', b'/FontDescriptor',
                               'FR_POS', 'FR_FOUND')
                 pars.poner('FR_DESC2', 0)
                 def hay_desc():
@@ -2994,7 +3030,7 @@ class FuentesRuntime:
                     for clave, kind in ((b'/FontFile2', 2),
                                         (b'/FontFile3', 3),
                                         (b'/FontFile', 1)):
-                        pars.scan_key('FR_DESC', clave, b'endobj', 'FR_POS',
+                        pars.scan_key_dict('FR_DESC', clave, 'FR_POS',
                                       'FR_FOUND')
                         def tiene(kind=kind):
                             pars.poner('FR_TMP3', 1)
@@ -3010,14 +3046,14 @@ class FuentesRuntime:
                             pars.si('FR_TMP3', aun)
                         pars.si('FR_FOUND', tiene)
                     def con_ff():
+                        if self.contornos_cb is not None:
+                            # la carga, la caché y FR_ACTIVA son cosa suya
+                            self.contornos_cb(self)
+                            return
                         self._abrir_fontfile('FR_FF')
                         # activa solo si el stream de fuente se puede leer
                         pars.copiar('FR_ST_OK', 'FR_F1')
-                        def activa():
-                            self._st_set('FR_ACTIVA', 1)
-                            if self.contornos_cb is not None:
-                                self.contornos_cb(self)
-                        pars.si('FR_F1', activa)
+                        pars.si('FR_F1', lambda: self._st_set('FR_ACTIVA', 1))
                         # si FontFile2 y stream legible -> head TTF
                         pars.poner('FR_F3', 2)
                         pars.celdas_iguales('FR_KIND', 'FR_F3', 'FR_F4')
@@ -3062,11 +3098,6 @@ class FuentesRuntime:
             self.trt.reiniciar_codigo()
         pars.si(self.trt._n('HOOK_T'), es_t0)
         pars.si_cero(self.trt._n('HOOK_T'), es_simple)
-        b.clear(c['RT_OK']); b.clear(c['FR_TMP']); b.clear(c['FR_TMP2'])
-        # limpiar residuos parser usados como FLAG/F1.. (por claridad)
-        for n in ('FR_FLAG', 'FR_F1', 'FR_F2', 'FR_F3', 'FR_F4', 'FR_OK',
-                  'FR_OK2', 'FR_FOUND'):
-            b.clear(c[n])
 
     def _resolver_ref(self, pos_nombre, out_off_nombre):
         pars = self.pars; b = self.b; c = self.c
@@ -3074,8 +3105,20 @@ class FuentesRuntime:
         pars.saltar_ws(pos_nombre)
         pars.parsear_ref(pos_nombre, 'FR_N', 'FR_OK2')
         def hay():
-            pars.buscar_secuencial_objeto('FR_N', out_off_nombre, 'FR_OK')
+            pars.resolver_objeto_off('FR_N', out_off_nombre, 'FR_OK')
         pars.si('FR_OK2', hay)
+
+        def directo():
+            # el diccionario puede ir escrito ahí mismo
+            pars._asegurar_celdas('RL_C', 'RL_G')
+            pars.leer_pdf(pos_nombre, 'RL_C')
+            pars.igual('RL_C', 60, 'RL_G')
+
+            def es():
+                pars.copiar(pos_nombre, out_off_nombre)
+                pars.poner('FR_OK', 1)
+            pars.si('RL_G', es)
+        pars.si_cero('FR_OK2', directo)
 
     # ------------------------------------------------------------------
     # ancho del codigo actual
@@ -3093,8 +3136,14 @@ class FuentesRuntime:
         self._bcopy(st['FR_TIPO'], c['FR_TMP'])
         pars.poner('FR_TMP2', TIPO_TYPE0)
         pars.celdas_iguales('FR_TMP', 'FR_TMP2', 'FR_F1')
+        def fino(milesimas, codigo):
+            if self.contornos_cb is not None:
+                import fuentes_contornos_runtime as fcr
+                fcr.avance_fino(b, milesimas, codigo, fcr.disposicion())
+
         def type0():
             self.trt.ancho_type0(tx_w0_s, tx_w0_m, code_addr)
+            fino(self.trt._a('WMAG'), self.trt._a('WCID'))
         def tabla():
             b.clear(c['FR_IDX']); self._bcopy(code_addr, c['FR_IDX'])
             b.clear(c['FR_W'])
@@ -3108,41 +3157,11 @@ class FuentesRuntime:
         # comun de /Widths / FontMatrix / NO_DRAW solo aplica al resto.
         self._st_eq('FR_TIPO', TIPO_TYPE0, 'FR_F1')
         def no_type0():
-            # Type3: el ancho de /Widths esta en espacio de glifo; pasarlo a
-            # milesimas de em multiplicando por FontMatrix[0]*1000 (FR_SCALE).
-            self._st_eq('FR_TIPO', TIPO_TYPE3, 'FR_F1')
-            def escala_t3():
-                b.clear(c['FR_ACC2'])
-                b.clear(c['FR_LOOP'])
-                b.copy(c['FR_SCALE'], c['FR_LOOP'], SCRATCH)
-                def paso():
-                    b.sub(c['FR_LOOP'], 1)
-                    b.copy(c['FR_W'], c['FR_ACC2'], SCRATCH)
-                b.while_(c['FR_LOOP'], paso)
-                b.clear(c['FR_W'])
-                b.copy(c['FR_ACC2'], c['FR_W'], SCRATCH)
-                b.clear(c['FR_ACC2'])
-            pars.si('FR_F1', escala_t3)
             # ancho Q8.8 de em = W*256/1000 = (W*32)/125 (W en milesimas)
             # (32 por 5 duplicaciones y /125 con restas; cociente <= 256)
             b.clear(c['FR_ACC'])
-            # Type3: el ancho está en espacio de glifo; /FontMatrix a lo pasa a
-            # espacio de texto (FR_SCALE = a*1000, con a=0.001 -> 1).
-            self._st_eq('FR_TIPO', TIPO_TYPE3, 'FR_F1')
             b.clear(c['FR_TMP2']); self._bcopy(c['FR_W'], c['FR_TMP2'])
-            def escala_type3():
-                b.clear(c['FR_ACC2'])
-                b.clear(c['FR_CNT'])
-                b.copy(c['FR_SCALE'], c['FR_CNT'], c['FR_TMP'])
-                b.clear(c['FR_TMP'])
-                def suma():
-                    b.copy(c['FR_TMP2'], c['FR_ACC2'], c['FR_TMP'])
-                    b.sub(c['FR_CNT'], 1)
-                b.while_(c['FR_CNT'], suma)
-                b.clear(c['FR_TMP2'])
-                b.copy(c['FR_ACC2'], c['FR_TMP2'], c['FR_TMP'])
-                b.clear(c['FR_ACC2'])
-            pars.si('FR_F1', escala_type3)
+            fino(c['FR_TMP2'], code_addr)
             for _ in range(5):
                 b.clear(c['FR_TMP']); self._bcopy(c['FR_TMP2'], c['FR_TMP'])
                 b.move(c['FR_TMP'], c['FR_TMP2'])
@@ -3178,7 +3197,18 @@ class FuentesRuntime:
             b.clear(c['FR_TMP']); b.clear(c['FR_TMP2']); b.clear(c['FR_ACC'])
             b.clear(c['FR_LOOP']); b.clear(c['FR_F1']); b.clear(c['FR_F2'])
             b.clear(c['FR_F3'])
-        pars.si_cero('FR_F1', no_type0)
+        def tipo3():
+            # FR_W queda en unidades del glifo (1/10^8): lo pasa a em quien
+            # llama, con /FontMatrix.  Un CharProc se pinta aunque no avance,
+            # y también el del código 0 o 32.
+            b.clear(st['FR_NO_DRAW'])
+            b.clear(tx_w0_s); b.clear(tx_w0_m)
+        self._st_eq('FR_TIPO', TIPO_TYPE3, 'FR_F2')
+        def simple():
+            pars.si_cero('FR_F2', no_type0)
+        pars.si('FR_F2', tipo3)
+        self._st_eq('FR_TIPO', TIPO_TYPE3, 'FR_F2')
+        pars.si_cero('FR_F1', simple)
 
     def _limpiar_final(self):
         pass

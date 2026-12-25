@@ -5879,29 +5879,6 @@ def parametros_ccitt(dic=None, *, width=None, height=None):
     return p
 
 
-def decodificar_ccitt_stream(datos, dic=None, *, width=None, height=None,
-                             img=None):
-    """Decodifica un stream CCITTFaxDecode con los defaults de la imagen."""
-    if img is not None:
-        width = img.W
-        height = img.H
-    p = parametros_ccitt(dic, width=width, height=height)
-    res = ccitt.decodificar(datos, **p)
-    if img is not None:
-        if res.filas != img.H:
-            raise ValueError('CCITT: filas %d != Height %d'
-                             % (res.filas, img.H))
-        if len(res.datos) != img.nbytes:
-            raise ValueError('CCITT: %d bytes != nbytes de la imagen %d'
-                             % (len(res.datos), img.nbytes))
-    return res
-
-
-def datos_ccitt_para_imagen(img, datos, dic=None):
-    """Bytes empaquetados 1 bpc MSB-first listos para `imagenes.Imagen`."""
-    return decodificar_ccitt_stream(datos, dic, img=img).datos
-
-
 def emitir_ccitt_imagen(b, L, img, *, src, dst, src_len, out_len, work,
                         cap=4096, dic=None, **overrides):
     """Emite en BF `ccitt.emitir_ccitt` con la geometría de `img`.

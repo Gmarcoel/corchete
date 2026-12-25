@@ -1134,8 +1134,9 @@ def _clip_escribir_fb(b, L):
         # si OLD < COVP escribir OLD, si no COVP
         def escribe_old():
             _clip_escribir(b, L, idx, OLD)
-        b.if_(L.c('CLIP_T2'), escribe_old)
+        # antes del if_, que consume la bandera
         _not(b, L, L.c('CLIP_T2'), L.c('CLIP_T3'))
+        b.if_(L.c('CLIP_T2'), escribe_old)
         def escribe_cov():
             _clip_escribir(b, L, idx, L.c('COVP'))
         b.if_(L.c('CLIP_T3'), escribe_cov)
