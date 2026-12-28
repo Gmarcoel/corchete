@@ -11,7 +11,7 @@
  *
  * Protocolo de salida, una línea JSON por paso:
  *
- *   {"paso":"motor","nombre":"Corchete","version":"0.20"}
+ *   {"paso":"motor","nombre":"Corchete","version":"0.21"}
  *
  *   {"paso":"abrir","s":T,"paginas":N}
  *     T = tiempo real de una pasada de apertura del lector Brainfuck en un
@@ -111,7 +111,7 @@ static int leer_bandera(const char *nombre) {
 static struct opciones leer_opciones(void) {
     struct opciones op;
     op.timeout_ms = env_entero("CORCHETE_TIMEOUT_MS", 300000, 1, 3600000);
-    op.memoria_mb = env_entero("CORCHETE_MEMORIA_MB", 1536, 16, 262144);
+    op.memoria_mb = env_entero("CORCHETE_MEMORIA_MB", 3072, 16, 262144);
     long salida = env_entero("CORCHETE_MAX_SALIDA", 256L * 1024L * 1024L, 1024, 0);
     /* La vía clásica carga el PDF entero en una copia temporal. El lector BF
        tiene PDF_MAX = 3 730 000 bytes en su reparto de cinta: no se permite
@@ -1495,7 +1495,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     struct opciones op = leer_opciones();
 
-    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.20\"}\n");
+    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.21\"}\n");
     fflush(stdout);
 
     /* El lienzo del motor es de 1024 x 1024 (LADO_MAX en generador/pdfparse.py).

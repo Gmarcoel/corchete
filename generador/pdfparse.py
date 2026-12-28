@@ -58,6 +58,7 @@ Disposición final coherente (cinta de 32 M celdas = 256 MiB):
 """
 
 import enlinea_bf as _enlinea
+import hojas
 import infla
 import inflate
 import flate
@@ -355,6 +356,7 @@ class Parser:
         # la cinta; la pone el lector.
         self.infla = None       # infla.py; lo pone el lector
         self.infla2 = None      # el de `descomprime`
+        self.hojas = None       # hojas.py, para los árboles muy hondos
         self.cifra = None
         # Lo que haya que hacer con PAGEOFF puesto (las anotaciones).
         self.al_empezar_pagina = None
@@ -5456,6 +5458,7 @@ class Parser:
                     self.saltar_ws('GEO_POS')
                     self.parsear_ref('GEO_POS', 'GEO_PARENT', 'GEO_OK')
                     def ok_ref():
+                        self._salta_padres('GEO_PARENT', clave)
                         self.buscar_off('GEO_PARENT', 'GEO_OFF', 'GEO_OK2')
                         def ok_off():
                             self.ciclo_paso('CG', 'GEO_OFF', 'GEO_T2')
@@ -5730,6 +5733,12 @@ class Parser:
         self.poner('BLANCA', 0)
         self.poner('OK', 0)
         self.poner('PAGEFOUND', 0)
+        if self.hojas is not None:
+            self._asegurar_celdas(
+                'HO_NIV', 'HO_UL', 'HO_GO', 'HO_N', 'HO_A', 'HO_B', 'HO_X',
+                'HO_F', *('HO_R%d' % k for k in range(len(hojas.HEREDA))))
+            self.poner('HO_NIV', 0)
+            self.poner('HO_UL', 0)
         def fracaso():
             self.fallo_pagina()
         self.buscar_off('ROOT', 'OFF', 'OKOFF')
@@ -5771,6 +5780,10 @@ class Parser:
                         b.set(c['RUN'], 1)
                         def paso():
                             self.poner('RUN', 1)
+                            if self.hojas is not None:
+                                b.add(c['HO_NIV'], 1)
+                                self.menor('HO_NIV', 'C9', 'F1')
+                                self.si_cero('F1', self._baja_de_golpe)
                             self.ciclo_paso('CA', 'CUR', 'F1')
                             def agota():
                                 self.fallo_pagina()
@@ -5784,12 +5797,92 @@ class Parser:
                                                     self.tipo_por_offset('OFF', 'TYPE')))
                             self.si('RUN', self.paso_pagina)
                         b.while_(c['OUT'], paso)
+                        if self.hojas is not None:
+                            self.menor('C8', 'HO_NIV', 'F1')
+                            self.si('F1', lambda: self.hojas.corre('limpia'))
                     self.si_cero('CONSULTA', normal)
                 self.si('R_OK1', pages_ok)
             self.si('TN_FOUND', hay_pages)
         self.si('OKOFF', raiz_ok)
         self.es_cero('OKOFF', 'F1')
         self.es_cero('RUN', 'F2')
+
+    def _baja_de_golpe(self):
+        """CUR y TARGET, todo lo abajo que se pueda llegar con hojas.py"""
+        b, c, ho = self.b, self.c, self.hojas
+
+        def lleva(de, a):
+            b.clear(ho.celda(a))
+            b.copy(c[de], ho.celda(a), c['T4'])
+
+        def trae(de, a):
+            b.clear(c[a])
+            b.copy(ho.celda(de), c[a], c['T4'])
+
+        def abre():
+            trae('N', 'HO_N')
+            self.consultar_xref('HO_N')
+            self.menor('C2', 'BO_T', 'F1')
+
+            def flujo():
+                # Buscarlo lo deja descomprimido; con la lista de copias
+                # vacía y sin sitio, no mira en ella ni la toca.
+                self.copiar('AUX_REL', 'HO_A')
+                self.copiar('C_AUXOS', 'HO_B')
+                self.poner('AUX_REL', 0)
+                self.poner('C_AUXOS', 0)
+                self.buscar_off('HO_N', 'HO_X', 'HO_F')
+                self.copiar('HO_A', 'AUX_REL')
+                self.copiar('HO_B', 'C_AUXOS')
+
+                def apunta():
+                    for de, a in (('OS_NUM', 'NS'), ('OS_CN', 'CN'),
+                                  ('OS_CFIRST', 'CF'), ('OS_CLEN', 'CL')):
+                        lleva(de, a)
+                    ho.corre('apunta')
+                self.igual_celdas('OS_CNUM', 'OS_NUM', 'F1')
+                self.y('F1', 'OS_CACHED', 'F2')
+                self.si('F2', apunta)
+            self.si('F1', flujo)
+            lleva('HO_N', 'N')
+            ho.corre('marca')
+
+        def baja():
+            lleva('CUR', 'CU')
+            lleva('TARGET', 'TA')
+            self.igual('HO_NIV', 9, 'F1')
+            self.si('F1', lambda: ho.corre('prepara'))
+            ho.corre('empieza')
+            self.poner('HO_GO', 1)
+
+            def tanda():
+                ho.corre('baja')
+                trae('PI', 'HO_GO')
+                self.si('HO_GO', abre)
+            b.while_(c['HO_GO'], tanda)
+            for de, a in (('CU', 'CUR'), ('TA', 'TARGET'), ('UL', 'HO_N'),
+                          ('CI', 'HO_GO')):
+                trae(de, a)
+
+            def avanzo():
+                self.copiar('HO_N', 'HO_UL')
+                for k in range(len(hojas.HEREDA)):
+                    trae('R%d' % k, 'HO_R%d' % k)
+            self.si('HO_N', avanzo)
+            self.si('HO_GO', self.fallo_pagina)
+            self.poner('HO_GO', 0)
+        self.menor('CUR', 'C_OTMAX', 'F1')
+        self.si('F1', baja)
+
+    def _salta_padres(self, nombre, clave):
+        """Si es el último nodo por el que bajó hojas.py, pasa a ser el que
+        trae la clave, o uno de más arriba"""
+        if self.hojas is None:
+            return
+        de = 'HO_R%d' % hojas.HEREDA.index(clave[1:])
+        self._asegurar_celdas('HO_UL', de, 'HO_F')
+        self.igual_celdas(nombre, 'HO_UL', 'HO_F')
+        self.si('HO_F', lambda: self.copiar(de, nombre))
 
     def paso_pagina(self):
         b = self.b
@@ -6183,7 +6276,7 @@ class Parser:
         self.poner('RES_PAGE', 0)
         self.poner('RES_OK', 0)
         self.copiar('PAGEOFF', 'RES_OFF')
-        self.poner('RES_DEPTH', 32)
+        self.poner('RES_DEPTH', 4096)
         self.poner('RES_LOOP', 1)
         def vuelta():
             b.clear(c['RES_LOOP'])
@@ -6206,6 +6299,7 @@ class Parser:
                     self.saltar_ws('RES_POS')
                     self.parsear_ref('RES_POS', 'DO_N', 'DO_OK')
                     def ref_ok():
+                        self._salta_padres('DO_N', b'/Resources')
                         self.buscar_off('DO_N', 'X_POS', 'X_OK')
                         def off_ok():
                             self.copiar('X_POS', 'RES_OFF')

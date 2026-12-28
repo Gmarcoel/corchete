@@ -245,6 +245,7 @@ import imagen_bf as _imagen_bf
 import imagen_do as _imgdo
 import enlinea_bf as _enlinea
 import camino_bf as _camino_bf
+import hojas as _hojas
 import infla as _infla
 import jbig2_rt as _jbig2_rt
 import jpx_rt as _jpx_rt
@@ -803,7 +804,7 @@ _PIN_OTRAS = (_malla_bf.CELDAS + _imagen_bf.CELDAS + _imgdo.CELDAS
               + _enlinea.CELDAS
               + _jbig2_rt.CELDAS + _cifra_rt.CELDAS
               + _jpx_rt.CELDAS + _camino_bf.CELDAS + _infla.CELDAS
-              + ccitt.CELDAS)
+              + ccitt.CELDAS + _hojas.CELDAS)
 _PIN_OTRAS += ['RSAV', 'RSAF']
 _PIN_OTRAS += ['GRELLENO'] * (len(_PIN_OTRAS) % 2)
 _PIN_ARENA = _mosaico.Pintor(FB_MAX_PX, LADO_MAX, otras=_PIN_OTRAS).e.arena
@@ -922,6 +923,12 @@ CIFRA_FIS = JBIG2_FIS
 assert CIFRA_FIS + 2 * _cifra_rt.Cifra.TAM + 64 < TAPE_CELDAS
 CIFRA = _cifra_rt.Cifra(PIN.e, _pin_indice(fis=CIFRA_FIS),
                         _pin_indice(PDF_BASE))
+# Y el índice de los árboles de páginas muy hondos, igual.
+HOJAS = _hojas.Hojas(
+    PIN.e, _pin_indice(fis=JBIG2_FIS), JBIG2_CELDAS, _pp.OT_MAX,
+    _pin_indice(_pp.OT_TIPO), _pin_indice(_pp.OT_VAL), _pp.OT_NUEVO,
+    _pin_indice(_pp.OSBUF_BASE), _pin_indice(_pp.OBJ_NUMS_BASE),
+    _pin_indice(_pp.OBJ_OFFS_BASE))
 
 
 def pin(nombre):
@@ -2579,6 +2586,12 @@ def construir(b=None, config=None):
         b.emit(PIN.trozo(getattr(INFLA, metodo)))
     pars.infla = SimpleNamespace(celda=lambda n: pin('ZL' + n),
                                  corre=corre_infla)
+
+    def corre_hojas(*metodos):
+        b.at(PINTOR_LOG)
+        b.emit(PIN.trozo(*(getattr(HOJAS, m) for m in metodos)))
+    pars.hojas = SimpleNamespace(celda=lambda n: pin('HJ' + n),
+                                 corre=corre_hojas)
 
     def corre_infla2(*metodos):
         b.at(PINTOR_LOG)
