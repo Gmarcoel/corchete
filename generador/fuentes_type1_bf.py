@@ -265,6 +265,8 @@ def _if_nz(b, cond, body, tmp):
 def _es_igual_const(b, cell, k, out, tmp):
     """out = 1 si cell == k (constante), si no 0. Conserva cell."""
     _dir_ok(cell, out, tmp)
+    if indice.igual_k(b, cell, k, out, tmp):
+        return
     b.clear(tmp)
     b.copy(cell, tmp, SCRATCH)
     _resta_const(b, tmp, k)
@@ -275,6 +277,8 @@ def _es_igual_const(b, cell, k, out, tmp):
 def _eq_celda(b, a, c, out, tmp):
     """out = 1 si a == c, si no 0. Conserva a y c; tmp debe valer 0."""
     _dir_ok(a, c, out, tmp)
+    if indice.igual(b, a, c, out, tmp):
+        return
     b.clear(tmp)
     b.copy(a, tmp, SCRATCH)
     # sub_cell usa su tercer argumento como temporal: no puede ser SCRATCH.

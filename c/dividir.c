@@ -31,7 +31,7 @@
 #include <dirent.h>
 #include <unistd.h>
 
-#define LIMITE_BLOQUE 8000
+#define LIMITE_BLOQUE 12000
 #define UMBRAL_BUCLE 3000
 #define LIT_LEN(s) (sizeof(s) - 1)
 

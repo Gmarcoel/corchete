@@ -19,34 +19,10 @@ escribir en ella.
 
 import bisect
 
+import salto
+
 SCRATCH = 0
 SCRATCH2 = 1
-
-# Marcador compacto de desplazamiento de puntero para emisión compilada.
-# Forma: magia '<>+-'*3 (12) + bandera '+-' (int16) o '-+' (int32) + bits
-# zigzag en pares +-/ -+ (32 o 64). Total 46 B para |d|<=32767 y 78 B para
-# int32. En BF genérico todos los pares ><, +- y -+ son no-ops; bf2c lo baja
-# a un P_MOVE idéntico al de una racha literal. Solo se usa en modo mapa.
-MOV_UMBRAL = 128
-MARCA_MOV_ABRE = '<>+-' * 3
-_MOV8 = tuple(''.join('+-' if ch == '0' else '-+'
-                       for ch in format(v, '08b')) for v in range(256))
-
-
-def _bits_mov16(d):
-    x = ((d << 1) ^ (d >> 15)) & 0xFFFF
-    tab = _MOV8
-    return tab[x >> 8] + tab[x & 255]
-
-
-def _bits_mov32(d):
-    x = ((d << 1) ^ (d >> 31)) & 0xFFFFFFFF
-    tab = _MOV8
-    return tab[x >> 24] + tab[(x >> 16) & 255] + tab[(x >> 8) & 255] + tab[x & 255]
-
-
-_MOV16 = tuple(MARCA_MOV_ABRE + '+-' + _bits_mov16(d)
-               for d in range(-32768, 32768))
 
 _MAX_RUN = 2048
 _RUNS = {c: tuple(c * i for i in range(_MAX_RUN + 1)) for c in '+-<>'}
@@ -56,14 +32,6 @@ def _run(c, n):
     if n <= _MAX_RUN:
         return _RUNS[c][n]
     return c * n
-
-
-def _marca_mov(d):
-    if -32768 <= d <= 32767:
-        return _MOV16[d + 32768]
-    if -(1 << 31) <= d < (1 << 31):
-        return MARCA_MOV_ABRE + '-+' + _bits_mov32(d)
-    raise ValueError('desplazamiento fuera de int32: %r' % (d,))
 
 
 class FaltaCeldaLayout(KeyError):
@@ -92,6 +60,8 @@ class BF:
         # (base_fisica, cantidad) de huecos para celdas positivas nuevas.
         self._reserva_pos = reserva_pos
         self._reserva_usados = 0
+        # primera de las siete celdas de trabajo de `arit_puro.py`
+        self.marco_arit = None
         self.nuevos_pos = []
         # Región lineal opcional (dirección física == lógica a partir de
         # `lineal`).  La usan las tablas y cachés contiguas de formularios y
@@ -102,6 +72,8 @@ class BF:
         # None, la dirección física coincide con la lógica, como en la
         # disposición final del lector).
         self.lineal_fis = lineal_fis
+        # subprogramas (llamadas.py)
+        self.llamadas = None
         self.trans = {}
         self.prev = None
         self.n_tmp = 0
@@ -308,17 +280,24 @@ class BF:
         return addr
 
     def _mover_str(self, p):
-        d = p - self.pos
-        self.pos = p
-        if (self.mapa is not None and not self.solo
-                and abs(d) >= MOV_UMBRAL
-                and -(1 << 31) <= d < (1 << 31)):
-            return _marca_mov(d)
-        if d > 0:
-            return _run('>', d)
-        if d < 0:
-            return _run('<', -d)
-        return ''
+        de, self.pos = self.pos, p
+        return self._salto(de, p)
+
+    def _salto(self, de, a, evita=()):
+        """Órdenes que llevan el puntero de la posición `de` a la `a`."""
+        d = a - de
+        if (d >= 48 or d <= -48) and self.mapa is not None and not self.solo:
+            return salto.salto(de, a, evita)
+        return _run('>', d) if d > 0 else _run('<', -d)
+
+    def fila(self, addr, s):
+        """`s` desde `addr`; cada > o < pasa a la dirección contigua."""
+        if self.solo:
+            self.at(addr)
+            return
+        k = self._fis(addr + 1) - self._fis(addr)
+        self.at(addr)
+        self.raw(s.replace('>', '>' * k).replace('<', '<' * k))
 
     def _atf(self, p):
         s = self._mover_str(p)
@@ -400,7 +379,7 @@ class BF:
             digitos = str(val)
             if not self.solo and val <= 200_000:
                 try:
-                    d = abs(self._fis(addr) - self._fis(t))
+                    d = min(64, abs(self._fis(addr) - self._fis(t)))
                 except Exception:
                     d = 0
                 coste_dec = 6 * d * max(0, len(digitos) - 1) + 15 * len(digitos)
@@ -558,6 +537,12 @@ class BF:
 
     def while_(self, addr, body):
         """while addr != 0: body(). El cuerpo no debe poner addr a 0 (lo hace el bucle)."""
+        if self.llamadas is not None:
+            marca = self.llamadas.empieza(addr)
+            if marca is not None:
+                body()
+                self.llamadas.acaba(addr, marca, False)
+                return
         if not self.solo and self.mapa is not None:
             p = self.mapa.get(addr)
             if p is None:
@@ -572,8 +557,31 @@ class BF:
         self.at(addr)
         self.emit(']')
 
+    def abre(self, addr):
+        """Un while_ en dos partes: abre(addr) ... cierra(addr, lo que dio)"""
+        marca = None
+        if self.llamadas is not None:
+            marca = self.llamadas.empieza(addr)
+        if marca is None:
+            self.at(addr)
+            self.emit('[')
+        return marca
+
+    def cierra(self, addr, marca):
+        if marca is None:
+            self.at(addr)
+            self.emit(']')
+        else:
+            self.llamadas.acaba(addr, marca, False)
+
     def if_(self, addr, body):
         """if addr != 0: body(); addr = 0. El cuerpo no debe escribir en addr."""
+        if self.llamadas is not None:
+            marca = self.llamadas.empieza(addr)
+            if marca is not None:
+                body()
+                self.llamadas.acaba(addr, marca, True)
+                return
         if not self.solo and self.mapa is not None:
             p = self.mapa.get(addr)
             if p is None:
@@ -656,7 +664,7 @@ class BF:
         if alternativa is not None and not (self.solo or self.mapa is not None):
             return alternativa
         if self._tmp_pool:
-            # El ancla de los marcadores ARIT solo es un parámetro simbólico
+            # El ancla de la aritmética solo es un parámetro simbólico
             # del cuerpo lento (no se emite en BF); basta que sea distinta.
             self.n_tmp += 1
             return -(self._tmp_pool + 1000000 + self.n_tmp)
@@ -771,6 +779,9 @@ class BF:
                 tmp = self.nuevo_temporal(c, out)
                 propio = self._tmp_pool != 0
         try:
+            import indice
+            if indice.igual_k(self, c, k, out, tmp):
+                return
             self.clear(tmp)
             self.set(out, 0)
             self.copy(c, out, tmp)

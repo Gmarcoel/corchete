@@ -370,6 +370,8 @@ def _no_cero(b, C, a, out):
 
 
 def _igual_const(b, C, a, val, out):
+    if indice.igual_k(b, a, val, out, C['S3'], C['S2'], C['S0']):
+        return
     _copiar(b, C, C['S3'], a)
     _restar_const(b, C, C['S3'], val)
     _es_cero(b, C, C['S3'], out)
@@ -377,6 +379,8 @@ def _igual_const(b, C, a, val, out):
 
 
 def _igual_celda(b, C, a, c, out):
+    if indice.igual(b, a, c, out, C['S3'], C['S4'], C['S2'], C['S0']):
+        return
     _copiar(b, C, C['S3'], a)
     _copiar(b, C, C['S4'], c)
     _restar(b, C, C['S3'], C['S4'])
@@ -404,6 +408,8 @@ def _escribir_arr(b, C, nombre, idx, val):
 def _leer_buf(b, C, basebuf, idx, out):
     R = C['R']
     tmp = C['S6']
+    if indice._directo(b, False, basebuf, idx, out, tmp, 1):
+        return
     K = basebuf - R - 1
     b.clear(tmp)
     b.clear(R)
@@ -419,6 +425,8 @@ def _leer_buf(b, C, basebuf, idx, out):
 def _escribir_buf(b, C, basebuf, idx, val):
     R = C['R']
     tmp = C['S6']
+    if indice._directo(b, True, basebuf, idx, val, tmp, 1):
+        return
     K = basebuf - R - 1
     b.clear(tmp)
     b.clear(R)

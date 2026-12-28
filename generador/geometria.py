@@ -9,6 +9,7 @@ La matriz de aquí es la buena; las tiras D_CTM y la CTM 8.8 del texto se sacan
 de ella (`tiras`).  Va en su propio bloque, pegado a las celdas del lector,
 porque cruzar hasta el pintor cuesta un millón de pasos.
 """
+from grupos import T
 from puro import Emisor, ex, igual
 
 UNO = 10 ** 8
@@ -27,6 +28,17 @@ CTM = ['CT%d%s' % (i, c) for i in range(6) for c in 'SM']
 TEXTO = ['M%s%d%s' % (m, i, c) for m in 'TLG' for i in range(6) for c in 'SM']
 Q8 = UNO // 256
 PUNTOS = [p + c + s for p in 'MNO' for c in 'XY' for s in 'SM']
+
+
+SESGO = 1 << 60             # para comparar números con signo
+
+
+# Mosaicos que se ejecutan unos dentro de otros, y lo que se guarda del de fuera
+MOSAICOS = 3
+APILADAS = ['MO' + n for n in (
+    'ACT', 'TR', 'OBJ', 'I', 'J', 'I0', 'I1', 'J1', 'XS', 'YS', 'CLN', 'CX0', 'CY0',
+    'CX1', 'CY1', 'DEP', 'PT')]
+APILADAS = [n + '_' for n in APILADAS]
 
 
 class Geometria:
@@ -62,12 +74,18 @@ class Geometria:
                'SPA', 'SPT', 'SPQ']
             + ['QP%d' % i for i in range(7 * NIVELES_Q)]        # y su pila q/Q
             # mosaico que se ejecuta baldosa a baldosa: 1 pedido, 2 en marcha;
-            # objeto, índices con el sesgo de mosaico.IB, pasos en 1/65536,
+            # objeto, índices con el SESGO de mosaico.IB, pasos en 1/65536,
             # recorte de la figura y nivel de formulario al que vuelve
             + ['MOACT', 'MOTR', 'MOOBJ', 'MOI', 'MOJ', 'MOI0', 'MOI1', 'MOJ1', 'MOXS',
                'MOYS', 'MOCLN', 'MOCX0', 'MOCY0', 'MOCX1', 'MOCY1', 'MODEP',
-               'MOAHORA', 'MOPT']
+               'MOAHORA', 'MOPT', 'MOHON']
+            # y los que esperan a que acabe el de dentro
+            + [n + str(i) for i in range(MOSAICOS) for n in APILADAS]
             + ['TGEN', 'TCI', 'TCR', 'TCG', 'TCB', 'OPN']   # ver `color_busca`
+            # apariencia de una anotación: ver `coloca`
+            + ['A%s%d%s' % (n, i, c) for n, k in (('B', 4), ('M', 6), ('R', 4))
+               for i in range(k) for c in 'SM']
+            + ['AX0', 'AX1', 'AY0', 'AY1', 'ANAHORA', 'ANC']
             + ['P', 'N', 'T', 'U', 'V', 'A1', 'B1', 'S', 'R', 'V2', 'SIGUE',
                'XS', 'XM', 'YS', 'YM']
             + ['NW%d%s' % (i, c) for i in range(7) for c in 'SM'])
@@ -257,6 +275,117 @@ class Geometria:
         self.patron_listo('T')
         e.pon('BYTE', igual(e.TPI, 0) + igual(e.TPI, 1) * (1 - e.BYTE))
 
+    # --- anotaciones ---
+    def oculta(self):
+        """V = si la /F que hay en V pide no enseñarla (Hidden o NoView)"""
+        e = self.e
+        e.pon('V', 0 < e.V // 2 % 2 + e.V // 32 % 2)
+
+    def _lado(self, j):
+        """XM, YM = principio (sesgado) y largo del lado j del /Rect"""
+        e = self.e
+        for v, k in (('XM', j), ('YM', j + 2)):
+            self._cero()
+            self._suma(getattr(e, 'AR%dS' % k), getattr(e, 'AR%dM' % k))
+            e.pon(v, ex(SESGO) + e.P - e.N)
+        e.si(e.YM < e.XM, lambda: (e.pon('T', e.XM), e.pon('XM', e.YM),
+                                   e.pon('YM', e.T)))
+        e.pon('YM', e.YM - e.XM)
+
+    def borde_empieza(self):
+        """Borde de un enlace por defecto: un punto de grosor y negro."""
+        e = self.e
+        e.pon('ANCHO8', UNO)
+        e.pon('ANC', 1)
+        e.pon('AB0M', 0)
+
+    def borde(self):
+        """OP3..OP0 = el rectángulo que hay que trazar, por dentro del /Rect, y
+        AB0..AB2 su color en 0..255.  SIGUE = 0 si no hay nada que trazar."""
+        e = self.e
+        for j, d, largo in ((0, 'OP3', 'OP1'), (1, 'OP2', 'OP0')):
+            self._lado(j)
+            e.pon('V', e.ANCHO8)
+            e.si(e.YM < e.V, lambda: e.pon('V', e.YM))
+            e.pon('P', e.XM + e.V // 2)
+            e.pon('N', SESGO)
+            self._deja(d)
+            e.pon(largo + 'S', 0)
+            e.pon(largo + 'M', e.YM - e.V)
+        e.pon('SIGUE', (0 < e.ANCHO8) * (0 < e.ANC))
+        for i in range(4):
+            e.pon('AB%dS' % i, 0)
+            c = 'AB%dM' % i
+            e.si(ex(UNO) < getattr(e, c), lambda: e.pon(c, UNO))
+
+        def gris():
+            for i in (1, 2):
+                e.pon('AB%dM' % i, e.AB0M)
+
+        def cmyk():
+            for i in range(3):
+                c = 'AB%dM' % i
+                e.pon('T', getattr(e, c) + e.AB3M)
+                e.si(ex(UNO) < e.T, lambda: e.pon('T', UNO))
+                e.pon(c, ex(UNO) - e.T)
+        e.si(e.ANC < 3, gris)
+        e.si(3 < e.ANC, cmyk)
+        for i in range(3):
+            c = 'AB%dM' % i
+            e.pon(c, (getattr(e, c) * 255 + UNO // 2) // UNO)
+
+    def coloca(self):
+        """[OP5 .. OP0] = matriz que lleva la caja a su /Rect (12.5.5).
+
+        AB: /BBox, AM: /Matrix, AR: /Rect.  La caja transformada y el /Rect se
+        guardan con un sesgo para compararlos sin signo.
+        """
+        e = self.e
+        for k, (x, y) in enumerate(((0, 1), (2, 1), (2, 3), (0, 3))):
+            for eje, a, c, t in (('X', 0, 2, 4), ('Y', 1, 3, 5)):
+                lo, hi = 'A%s0' % eje, 'A%s1' % eje
+                self._cero()
+                self._mas('AM%d' % a, 'AB%d' % x)
+                self._mas('AM%d' % c, 'AB%d' % y)
+                self._suma(getattr(e, 'AM%dS' % t), getattr(e, 'AM%dM' % t))
+                e.pon('V2', ex(SESGO) + e.P - e.N)
+                if k == 0:
+                    e.pon(lo, e.V2)
+                    e.pon(hi, e.V2)
+                else:
+                    e.si(e.V2 < getattr(e, lo), lambda: e.pon(lo, e.V2))
+                    e.si(getattr(e, hi) < e.V2, lambda: e.pon(hi, e.V2))
+        for i in range(6):
+            e.pon('OP%dS' % i, 0)
+            e.pon('OP%dM' % i, 0)
+        for eje, i, esc, des in (('X', 0, 'OP5', 'OP1'), ('Y', 1, 'OP2', 'OP0')):
+            self._lado(i)
+            e.pon('XS', e.XM)                       # y dónde empieza
+            lo = getattr(e, 'A%s0' % eje)
+            e.pon('V', getattr(e, 'A%s1' % eje) - lo)
+
+            def divide():
+                e.pon('T', e.YM // e.V)
+                e.pon('U', e.YM % e.V * 10000)
+                e.pon('YM', e.T * UNO + e.U // e.V * 10000
+                      + e.U % e.V * 10000 // e.V)
+            # una caja sin ancho no estira; una escala disparatada no pinta
+            e.si(e.V, lambda: e.si(
+                (e.V < 10 ** 15) * (e.YM // e.V < 10 ** 6), divide,
+                lambda: e.pon('YM', 0)), lambda: e.pon('YM', UNO))
+            e.pon('YS', 0)
+            e.pon(esc + 'M', e.YM)
+            # des = principio del /Rect - escala * principio de la caja
+            e.pon('V2', e.XS)
+            e.pon('XS', 1 - (lo < SESGO))
+            e.si(e.XS, lambda: e.pon('XM', lo - SESGO),
+                 lambda: e.pon('XM', ex(SESGO) - lo))
+            self._cero()
+            self._mas('X', 'Y')
+            e.pon('P', e.P + e.V2)
+            e.pon('N', e.N + SESGO)
+            self._deja(des)
+
     # --- mosaico baldosa a baldosa ---
     def baldosa(self):
         """[OP5 .. OP0] = desplazamiento de la baldosa MOI, MOJ"""
@@ -269,6 +398,64 @@ class Geometria:
             e.si(i < IB, lambda: e.pon('T', IB - i), lambda: e.pon('T', i - IB))
             e.pon('T', e.T * p)
             e.pon(op + 'M', e.T // 65536 * UNO + e.T % 65536 * UNO // 65536)
+
+    def textura_lados(self):
+        """OP3..OP0 = x y ancho alto de una caja -> QA y QB, sus lados en 1/256
+        de los T de una textura (grupos.py); 0 si no se puede"""
+        e = self.e
+        e.pon('XM', e.OP1M)
+        e.si(e.XM < e.OP0M, lambda: e.pon('XM', e.OP0M))
+        e.pon('QS', (1 - e.OP1S) * (1 - e.OP0S) * (0 < e.OP1M) * (0 < e.OP0M)
+              * (ex(UNO // 100) < e.XM) * (e.XM < UNO * 10 ** 6))
+        for q, lado in (('QA', e.OP1M), ('QB', e.OP0M)):
+            e.pon(q, 0)
+            e.si(e.QS, lambda: e.pon(q, lado * (T * 256) // e.XM))
+
+    def textura(self):
+        """CTM = la que lleva esa caja a T píxeles, a un píxel de la esquina de
+        abajo a la izquierda"""
+        e = self.e
+        e.pon('XM', e.OP1M)
+        e.si(e.XM < e.OP0M, lambda: e.pon('XM', e.OP0M))
+        for k, o, px, pt in ((0, 'OP3', e.PXW, e.PTW), (1, 'OP2', e.PXH, e.PTH)):
+            esc = 'CT%d' % (3 * k)
+            for n in (esc, 'CT%d' % (2 - k)):
+                e.pon(n + 'S', 0)
+                e.pon(n + 'M', 0)
+            e.pon(esc + 'M', pt * (T * 10 ** 6) // px * 1000 // (e.XM // 1000))
+            self._cero()
+            self._producto(o, esc)
+            self._suma(1 - getattr(e, o + 'S'), e.T)
+            self._suma(0, pt * 10 ** 4 // px)
+            self._deja('CT%d' % (4 + k))
+
+    def mosaico_cabe(self):
+        """BYTE = se puede empezar otro"""
+        e = self.e
+        # y que no haya uno pedido y sin empezar
+        e.pon('BYTE', (e.MOHON < MOSAICOS) * (1 - igual(e.MOACT, 1)))
+
+    def mosaico_apila(self):
+        """Se empieza uno dentro del que hay"""
+        e = self.e
+        for i in reversed(range(MOSAICOS)):
+            for n in APILADAS:
+                e.pon(n + str(i),
+                      getattr(e, n + str(i - 1) if i else n[:-1]))
+        e.pon('MOHON', e.MOHON + 1)
+
+    def mosaico_saca(self):
+        """Acaba uno: vuelve el de fuera, si lo hay"""
+        e = self.e
+        e.pon('MOACT', 0)
+
+        def vuelve():
+            e.pon('MOHON', e.MOHON - 1)
+            for i in range(MOSAICOS):
+                for n in APILADAS:
+                    e.pon(n + str(i - 1) if i else n[:-1],
+                          getattr(e, n + str(i)))
+        e.si(e.MOHON, vuelve)
 
     def baldosa_sigue(self):
         """BYTE = queda otra baldosa, ya en MOI, MOJ"""
@@ -747,7 +934,7 @@ class Geometria:
         self.e.pon('PTH', self.e.PTH * 10000)
 
     # --- puntos ---
-    def _punto(self, d):
+    def _a_pixel(self, d):
         """d = punto de usuario (X, Y) en 1/256 px, con Y hacia abajo"""
         e = self.e
         for c, k, px, pt in (('X', 0, e.PXW, e.PTW), ('Y', 1, e.PXH, e.PTH)):
@@ -768,6 +955,11 @@ class Geometria:
                 e.pon('P', px * 256)
                 self._suma(1 - e.NW0S, e.T)
                 self._deja(d + 'Y')
+
+    def _punto(self, d):
+        """Lo mismo, y además empaquetado"""
+        e = self.e
+        self._a_pixel(d)
         e.pon('PAQ' + d, (getattr(e, d + 'YM') * 2 + getattr(e, d + 'YS'))
               * PAQUETE + getattr(e, d + 'XM') * 2 + getattr(e, d + 'XS'))
 

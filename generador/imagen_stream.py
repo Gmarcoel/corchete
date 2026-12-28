@@ -144,7 +144,6 @@ import importlib
 import math
 import re
 import zlib
-import ccitt
 
 try:  # El modelo Python puede importarse sin el resto del lector.
     from bfasm import BF
@@ -1503,7 +1502,7 @@ class SpecImagen:
         self.interpolate = bool(interpolate)
         self.filtros = list(filtros or [])
         # CCITT en imágenes PDF: /Columns y /Rows ausentes se toman del
-        # ancho/alto de la imagen (mismo criterio que parametros_ccitt).
+        # ancho/alto de la imagen.
         _fnorm = []
         for _nf, _pf in self.filtros:
             _pf = dict(_pf or {})
@@ -3522,6 +3521,8 @@ class ConsumidorBFImagen:
 
     def _igual_const(self, b, cell, val, out):
         t = self._c('TMP4')
+        if indice.igual_k(b, cell, int(val), out, t):
+            return
         self._copiar(b, t, cell)
         rest = int(val)
         while rest > 0:
@@ -3532,6 +3533,8 @@ class ConsumidorBFImagen:
 
     def _igual_celdas(self, b, a, c, out):
         t = self._c('TMP4')
+        if indice.igual(b, a, c, out, t):
+            return
         self._copiar(b, t, a)
         self._restar_celda(b, t, c)
         self._es_cero(b, t, out)
@@ -5302,7 +5305,7 @@ def _emitir_cadena_buffer_bf(b, C, L, alloc, cadena, *, spec,
     stdin hasta el final del stream zlib); con el resto hace falta
     ``long_entrada`` (bytes codificados) o, sin filtros, ``raw_nbytes``
     (bytes crudos).  Soporta ASCIIHex, ASCII85, RunLength, LZW, DCT (JPEG
-    gris 8 bpc vía ``jpeg.emitir_jpeg_bf``), CCITT (vía ``ccitt.emitir_ccitt``)
+    gris 8 bpc vía ``jpeg.emitir_jpeg_bf``)
     y predictores TIFF/PNG tras cualquier etapa.
     """
     import filtros as _filt
@@ -5470,37 +5473,6 @@ def _emitir_cadena_buffer_bf(b, C, L, alloc, cadena, *, spec,
             lay = _jpeg.emitir_jpeg_bf(
                 b, src=src, src_len=prev_len, dst=dst_base,
                 out_len=out_len, work=work, cap=cap_etapa, **pd)
-            layouts.append(lay)
-            prev_base, prev_len, prev_span = dst_base, out_len, cap_etapa
-        elif nombre_f == 'CCITTFaxDecode':
-            import ccitt as _cc
-            if not (spec.espacio == 'mask' or (spec.espacio == 'gray'
-                                               and spec.bpc == 1)):
-                raise FiltroNoDisponible(
-                    'CCITTFaxDecode BF conectado requiere ImageMask o gris '
-                    '1 bpc')
-            p = parametros_ccitt(params_f, width=spec.W, height=spec.H)
-            columns = int(p.get('columns', spec.W))
-            rows = int(p.get('rows', spec.H))
-            k = int(p.get('k', -1))
-            bytes_out = ((columns + 7) // 8) * rows
-            cap_etapa = int(max(int(cap), prev_span, bytes_out, 8))
-            src = prev_base
-            dst_base = alloc(cap_etapa + 16)
-            out_len = alloc(4)
-            tam = _cc.tamano_trabajo('ccitt', cap=cap_etapa, k=k,
-                                     columns=columns, rows=rows)
-            work = alloc(int(tam) + 8)
-            C._poner(b, out_len, 0)
-            lay = _cc.emitir_ccitt(
-                b, src=src, dst=dst_base, src_len=prev_len,
-                out_len=out_len, work=work, cap=cap_etapa, k=k,
-                columns=columns, rows=rows,
-                black_is1=bool(p.get('black_is1', False)),
-                encoded_byte_align=bool(p.get('encoded_byte_align', False)),
-                end_of_line=bool(p.get('end_of_line', False)),
-                end_of_block=bool(p.get('end_of_block', True)),
-                presupuesto=None)
             layouts.append(lay)
             prev_base, prev_len, prev_span = dst_base, out_len, cap_etapa
         else:
@@ -5826,10 +5798,6 @@ def emitir_programa_bf(spec, *, OW=None, OH=None, DX=0, DY=0, FW=None,
     return b, L, layout_flate
 
 
-# ---------------------------------------------------------------------------
-# Puente CCITTFaxDecode (ccitt.py) con streams de imagen PDF
-# ---------------------------------------------------------------------------
-
 def _normalizar_dic(dic):
     """Convierte un diccionario de PDF (bytes/str, con o sin `/`) a dict."""
     if dic is None:
@@ -5847,71 +5815,6 @@ def _normalizar_dic(dic):
             k = k[1:]
         out[k] = v
     return out
-
-
-def parametros_ccitt(dic=None, *, width=None, height=None):
-    """Extrae y completa los parámetros CCITT de un `/DecodeParms`.
-
-    Reconoce `/K`, `/Columns`, `/Rows`, `/BlackIs1`, `/EncodedByteAlign`,
-    `/EndOfLine`, `/EndOfBlock` y `/DamagedRowsBeforeError`.  Si `dic` es
-    una lista (array `/DecodeParms`), se toma el primer diccionario no nulo
-    que contenga alguna clave CCITT o, si no, el primero no nulo.  Las
-    claves ausentes `/Columns` y `/Rows` se rellenan con `width`/`height`.
-    """
-    if isinstance(dic, (list, tuple)):
-        elegido = None
-        for elem in dic:
-            d = _normalizar_dic(elem)
-            if any(clave in d for clave in ('K', 'Columns', 'Rows',
-                                            'BlackIs1', 'EncodedByteAlign',
-                                            'EndOfLine', 'EndOfBlock')):
-                elegido = d
-                break
-            if elegido is None and d:
-                elegido = d
-        dic = elegido
-    d = _normalizar_dic(dic)
-    p = ccitt.normalizar_parametros(d)
-    if 'columns' not in p and width is not None:
-        p['columns'] = int(width)
-    if 'rows' not in p and height is not None:
-        p['rows'] = int(height)
-    return p
-
-
-def emitir_ccitt_imagen(b, L, img, *, src, dst, src_len, out_len, work,
-                        cap=4096, dic=None, **overrides):
-    """Emite en BF `ccitt.emitir_ccitt` con la geometría de `img`.
-
-    `img` es un `imagenes.Imagen` cuyo espacio es 'mask' (o 'gray' con
-    `bpc=1` empaquetado); `L` es su `imagenes.Lienzo`.  `dic` es el
-    `/DecodeParms` de la imagen (o `None`); los parámetros explícitos en
-    `overrides` tienen prioridad.  Devuelve el layout de
-    `ccitt.emitir_ccitt` (incluye `ERR`).
-    """
-    if img.espacio == 'mask':
-        if (img.W + 7) // 8 != img.row_bytes:
-            raise ValueError('geometría de máscara inconsistente')
-    elif not (img.espacio == 'gray' and img.bpc == 1):
-        raise NotImplementedError(
-            'emitir_ccitt_imagen espera ImageMask o DeviceGray de 1 bpc')
-    if getattr(L, 'img', None) is not None and L.img is not img:
-        raise ValueError('el Lienzo no corresponde a la imagen')
-    p = parametros_ccitt(dic, width=img.W, height=img.H)
-    p.update(overrides)
-    params_bf = {
-        'k': int(p.get('k', -1)),
-        'columns': int(p.get('columns', img.W)),
-        'rows': int(p.get('rows', img.H)),
-        'black_is1': bool(p.get('black_is1', False)),
-        'encoded_byte_align': bool(p.get('encoded_byte_align', False)),
-        'end_of_line': bool(p.get('end_of_line', False)),
-        'end_of_block': bool(p.get('end_of_block', True)),
-        'presupuesto': None,
-    }
-    return ccitt.emitir_ccitt(
-        b, src=src, dst=dst, src_len=src_len, out_len=out_len, work=work,
-        cap=cap, **params_bf)
 
 
 # ---------------------------------------------------------------------------

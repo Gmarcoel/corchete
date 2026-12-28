@@ -44,7 +44,7 @@ XREF_MAX = 2048
 FORM_MAX_DEPTH = 8
 FORM_CONTENT_MAX = 102_400
 GSTATE_MAX = 32
-TAPE_CELDAS = 96_000_000
+TAPE_CELDAS = 208_000_000
 
 # --- topes de parser / estructura ------------------------------------------
 LIMITE_PDF_BYTES = PDF_MAX

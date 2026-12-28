@@ -14,7 +14,10 @@ from puro import ex, igual
 B = 1 << 24             # sesgo: 65536 píxeles a cada lado
 LADO_PARCHE = 24        # subdivisiones como mucho por lado de un parche
 
+# El flujo llega por trozos: ver `trozo`.
 MAX_DATOS = 3_000_000
+VENTANA = 32_768        # lo que el descompresor puede volver a mirar
+MAX_ELEMENTO = 256      # octetos de un vértice o un parche, y de sobra
 MAX_FILA = 400_000      # celdas para la fila anterior de vértices
 MAX_PIXELES = 1_000_000
 
@@ -22,7 +25,8 @@ ENTRADAS = [
     'MLTIPO', 'MLNC', 'MLFN',       # 4..7, componentes, 1 si hay /Function
     'MLBF', 'MLBC', 'MLBK',         # bits de marca, coordenada y componente
     'MLVPR',                        # vértices por fila (tipo 5)
-    'MLFIN',                        # bytes de datos
+    'MLFIN',                        # bytes de datos que hay
+    'MLACAB',                       # 1 si ya no vendrán más
     # píxel = A + u*Ux + v*Vx, con u y v en 0..1: signo y magnitud en 1/65536
     *(n + s for n in ('MLAX', 'MLUX', 'MLVX', 'MLAY', 'MLUY', 'MLVY')
       for s in 'SM'),
@@ -38,6 +42,7 @@ INTERNAS = [
     'MLY', 'MLYF', 'MLYC', 'MLX', 'MLXF', 'MLXC', 'MLIDX', 'MLNUM', 'MLDEN',
     'MLEX', 'MLER', 'MLEG', 'MLEB', 'MLFX', 'MLFR', 'MLFG', 'MLFB',
     'MLCR', 'MLCG', 'MLCB', 'MLPU', 'MLPV', 'MLLADO', 'MLQ', 'MLW', 'MLREST',
+    'MLTOPE',
 ]
 CELDAS = ENTRADAS + VERTICES + INTERNAS
 
@@ -264,7 +269,17 @@ class Malla:
                 for d, s in zip('PQS', tres):
                     self._copia_v(d, s)
                 self.triangulo()
-        e.si((e.MLVPR <= e.MLNV) * (ex(0) < e.MLJ), celda)
+        def quiza():
+            # diminuta y entre centros de píxel: no pinta nada
+            for k in 'XY':
+                e.pon('MLT', (self._v('N', k) + 127) // 256)
+                s = ex(1)
+                for v in 'IUL':
+                    s = s * igual((self._v(v, k) + 127) // 256, e.MLT)
+                e.si(s, lambda: e.pon('MLSIG', 0))
+        e.pon('MLSIG', (e.MLVPR <= e.MLNV) * (ex(0) < e.MLJ))
+        e.si(e.MLSIG, quiza)
+        e.si(e.MLSIG, celda)
         self._copia_v('I', 'U')
         self._copia_v('L', 'N')
         e.pon('MLNV', e.MLNV + 1)
@@ -383,14 +398,22 @@ class Malla:
         e.mientras(e.MLPU <= e.MLLADO, fila)
 
     # --- entrada ---
-    def malla(self):
-        """Rasteriza el flujo entero sobre la tabla de píxeles, que vacía antes."""
+    def empieza(self):
+        """Vacía la tabla de píxeles.  Luego, `trozo` con cada parte del flujo."""
         e = self.e
         e.pon('MLI', self.W * self.H)
         e.mientras(e.MLI, lambda: (e.pon('MLI', e.MLI - 1),
                                    e.escribe(e.MLI + self.PIX, 0)))
-        for n in ('MLPOS', 'MLQUE', 'MLEOF', 'MLNV'):
+        for n in ('MLPOS', 'MLQUE', 'MLEOF', 'MLNV', 'MLACAB'):
             e.pon(n, 0)
+
+    def trozo(self):
+        """Rasteriza los MLFIN octetos que hay en DATOS.
+
+        Si no son los últimos (MLACAB = 0) deja para luego lo que no llegue a un
+        elemento, pasa al principio los VENTANA finales y pone MLFIN = VENTANA.
+        """
+        e = self.e
 
         def suelto():
             e.pon('MLFLAG', 0)
@@ -420,7 +443,18 @@ class Malla:
             e.si(1 - e.MLEOF, lambda: e.si(
                 igual(e.MLTIPO, 4), libre, self._vertice_reticula))
 
-        e.pon('MLSIG', e.MLPOS < e.MLFIN)
-        e.mientras(e.MLSIG, lambda: (
-            e.si(e.MLTIPO < 6, suelto, self._parche),
-            e.pon('MLSIG', (e.MLPOS < e.MLFIN) * (1 - e.MLEOF))))
+        e.pon('MLTOPE', e.MLFIN)
+        e.si(1 - e.MLACAB, lambda: e.pon('MLTOPE', e.MLFIN - MAX_ELEMENTO))
+        e.mientras((e.MLPOS < e.MLTOPE) * (1 - e.MLEOF),
+                   lambda: e.si(e.MLTIPO < 6, suelto, self._parche))
+
+        def corre():
+            e.pon('MLT', e.MLFIN - VENTANA)
+            e.pon('MLPOS', e.MLPOS - e.MLT)
+            e.pon('MLI', 0)
+            e.mientras(e.MLI < VENTANA, lambda: (
+                e.escribe(e.MLI + self.DATOS,
+                          e.lee(e.MLI + e.MLT + self.DATOS)),
+                e.pon('MLI', e.MLI + 1)))
+            e.pon('MLFIN', VENTANA)
+        e.si(1 - e.MLACAB, corre)

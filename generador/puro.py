@@ -5,13 +5,16 @@ de 64 bits.  `c/bf2c.c` baja a una instrucción de C los cinco núcleos de abajo
 porque compara la secuencia ENTERA; si algo no encaja, lo ejecuta tal cual.
 
 Las celdas forman un bloque compacto que empieza en 0 (la posición real la pone
-quien lo incruste) y detrás va una única arena T0 D0 T1 D1 ...: el carril T
-queda siempre a cero, que es lo que hace correcto el acceso indexado.
+quien lo incruste, y tiene que ser FASE módulo salto.S) y detrás va una única
+arena T0 D0 T1 D1 ...: el carril T queda siempre a cero, que es lo que hace
+correcto el acceso indexado.  Las celdas esquivan el carril de `salto.py`.
 
 Los valores son enteros sin signo.  Una resta que baje de cero envuelve, y
 aunque el resultado sigue siendo correcto un intérprete tarda 2**64 pasos en
 vaciar la celda: el código que use el módulo debe evitarlo.
 """
+
+import salto
 
 # marco x y e z, puntero en e: x = x < y; y = e = z = 0
 NUC_MENOR = '[-]>[-]<<<[->>+<[->-]>[-<<[-]>>>]<<<]>[[-]<+>]<'
@@ -28,6 +31,13 @@ MARCO = 8            # celdas 0..7: marco de los núcleos
 TRASVASE = 8         # celda auxiliar de las copias
 N_TEMP = 40
 ESCALARES = TRASVASE + 1 + N_TEMP
+FASE = 4             # así el marco cae entero entre dos huecos del carril
+assert salto.esquiva(2 + TRASVASE) == FASE + TRASVASE
+
+
+def sitio(n):
+    """Celda n del bloque, contada desde su principio."""
+    return salto.esquiva(n + 2) - FASE
 
 
 class Ex:
@@ -60,6 +70,9 @@ def igual(a, b):
     return 1 - ((a < b) + (b < a))
 
 
+SUELO = 64 * salto.S + FASE     # para `salto`, que solo mira la fase
+
+
 class Emisor:
     def __init__(self, nombres):
         self.out = []
@@ -67,11 +80,12 @@ class Emisor:
         self.dir = {}
         for n in nombres:
             assert n not in self.dir and not hasattr(type(self), n), n
-            self.dir[n] = ESCALARES + len(self.dir)
+            self.dir[n] = sitio(ESCALARES + len(self.dir))
         # T_-1 (arena-2) y arena-1 quedan reservadas y a cero
-        self.arena = ESCALARES + len(self.dir) + 2
+        self.arena = sitio(ESCALARES + len(self.dir)) // 2 * 2 + 3
         assert not set(self.dir) & set(self.__dict__), 'nombre reservado'
-        self.libres = list(range(ESCALARES - 1, TRASVASE, -1))
+        self.libres = [sitio(n) for n in range(ESCALARES - 1, TRASVASE, -1)]
+        self.evita = ((SUELO + self.arena - 2, SUELO + self.arena + 4),)
 
     def __getattr__(self, n):
         d = self.__dict__.get('dir', {})
@@ -91,8 +105,8 @@ class Emisor:
         self.out.append(s)
 
     def at(self, a):
-        d = a - self.pos
-        self.out.append('>' * d if d > 0 else '<' * -d)
+        if a != self.pos:
+            self.out.append(salto.salto(SUELO + self.pos, SUELO + a, self.evita))
         self.pos = a
 
     def limpia(self, a):
@@ -310,13 +324,15 @@ class Emisor:
         self.at(t)
         self.emit(']')
         if u is not None:
+            self.suelta(t)      # ya vale 0
             self.at(u)
             self.emit('[-')
             si_no()
             self.at(u)
             self.emit(']')
             self.suelta(u)
-        self.suelta(t)
+        else:
+            self.suelta(t)
 
     def mientras(self, cond, cuerpo):
         t = self.toma()

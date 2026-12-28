@@ -1,16 +1,15 @@
 /* bf2c.c: transpilador de Brainfuck a C (portacion C de bf2c.py).
  *
  * Solo usa libc basica. Misma semantica que bf2c.py: tokenizador con
- * reconocimiento de los intrincados IDX de indice.py y de las marcas
- * DYN/ARIT de bf2c.py/indice.py, optimizaciones de pases a punto fijo
+ * reconocimiento de los pasillos IDX de indice.py, de los saltos de salto.py
+ * y de la aritmética y los accesos de arit_puro.py, optimizaciones a punto fijo
  * (fusiones, constantes, bucles lineales, asignaciones muertas) y emision
  * del mismo C (tape absoluto o puntero p, EOF=0; con --mas-uno cada byte
  * de entrada se guarda como byte+1 y EOF=0).
  *
  * Uso: bf2c [--mas-uno] [--solo8] lector.bf > lector.c
  *
- * --solo8 omite la verificacion de 8 bits de los datos de entrada (y el
- * escaneo de marcas que no se usan al compilar lector.bf).
+ * --solo8 omite la verificacion de 8 bits de los datos de entrada.
  * BF2C_TIEMPOS=1 imprime tiempos de cada fase por la salida de errores.
  */
 
@@ -26,7 +25,7 @@
 #include <unistd.h>
 #include <time.h>
 
-#define TAPE (96000000u)
+#define TAPE (208000000u)
 #define MASK (~(uint64_t)0)
 #define ITERACIONES_MAX 16
 
@@ -291,123 +290,6 @@ static void tokenizar_rango(const uint8_t *data, size_t start, size_t end,
 /* --- reconocimiento de intrincados ---------------------------------------- */
 
 static const char WALKER_DER[] = "[-[->+<]+>>[->+<]<]";
-static const char PREF_MARCA[] = "><><><><><><><><";         /* '><' * 8 */
-static const char PREF_CORREDOR[] = "[-[";
-
-#define MARCA_ABRE "><><><><><><><><><><"                    /* '><' * 10 */
-#define MARCA_FIN  "<><><><><><><><><><>"                     /* '<>' * 10 */
-#define MARCA_ARIT_ABRE "><><><><><><><><+><><><><><><><><"    /* '><'*8 + '+' + '><'*8 */
-#define MARCA_ARIT_FIN  "><><><><><><><><><-><><><><><><><><><" /* '><'*9 + '-' + '><'*9 */
-#define MARCA_MOV_ABRE  "<>+-<>+-<>+-"                         /* '<>+-'*3 */
-
-#define LARGO_MARCA_ABRE (sizeof(MARCA_ABRE) - 1)
-#define LARGO_MARCA_FIN  (sizeof(MARCA_FIN) - 1)
-#define LARGO_ARIT_ABRE  (sizeof(MARCA_ARIT_ABRE) - 1)
-#define LARGO_ARIT_FIN   (sizeof(MARCA_ARIT_FIN) - 1)
-#define LARGO_MOV_ABRE   (sizeof(MARCA_MOV_ABRE) - 1)
-#define MARCA_BITS 256
-
-static size_t buscar_bytes(const uint8_t *d, size_t n, const char *pat,
-                           size_t plen, size_t start) {
-    if (plen == 0) return start <= n ? start : (size_t)-1;
-    if (start > n || plen > n - start) return (size_t)-1;
-    size_t limite = n - plen;
-    const uint8_t *q = d + start;
-    const uint8_t *lim = d + limite;
-    uint8_t first = (uint8_t)pat[0];
-    uint8_t second = (uint8_t)pat[1];
-    while (q <= lim) {
-        const uint8_t *r = memchr(q, first, (size_t)(lim - q + 1));
-        if (!r) return (size_t)-1;
-        if (r[1] == second &&
-            (plen == 2 || memcmp(r + 2, pat + 2, plen - 2) == 0))
-            return (size_t)(r - d);
-        q = r + 1;
-    }
-    return (size_t)-1;
-}
-
-static int decodifica_bits(const uint8_t *bits, int64_t vals[4]) {
-    for (int v = 0; v < 4; v++) {
-        const uint8_t *trozo = bits + v * 64;
-        uint32_t x = 0;
-        for (int t = 0; t < 64; t += 2) {
-            uint8_t a = trozo[t], b = trozo[t + 1];
-            if (a == '+' && b == '-') {
-                x = (x << 1);
-            } else if (a == '-' && b == '+') {
-                x = (x << 1) | 1u;
-            } else {
-                return 0;
-            }
-        }
-        int64_t z = (int64_t)(x >> 1);
-        vals[v] = (x & 1u) ? (-z - 1) : z;
-    }
-    return 1;
-}
-
-static int reconocer_arit(const uint8_t *data, size_t n, size_t pos,
-                          int64_t vals[4], size_t *fin_out) {
-    if (pos + LARGO_ARIT_ABRE > n) return 0;
-    if (memcmp(data + pos, MARCA_ARIT_ABRE, LARGO_ARIT_ABRE) != 0) return 0;
-    size_t j = pos + LARGO_ARIT_ABRE;
-    size_t k = j + MARCA_BITS;
-    if (k > n) return 0;
-    if (!decodifica_bits(data + j, vals)) return 0;
-    size_t fin = buscar_bytes(data, n, MARCA_ARIT_FIN, LARGO_ARIT_FIN, k);
-    if (fin == (size_t)-1) return 0;
-    *fin_out = fin + LARGO_ARIT_FIN;
-    return 1;
-}
-
-static int decodifica_bits_val(const uint8_t *bits, int nchars, int64_t *val) {
-    uint32_t x = 0;
-    for (int t = 0; t < nchars; t += 2) {
-        uint8_t a = bits[t], b = bits[t + 1];
-        if (a == '+' && b == '-') {
-            x = (x << 1);
-        } else if (a == '-' && b == '+') {
-            x = (x << 1) | 1u;
-        } else {
-            return 0;
-        }
-    }
-    int64_t z = (int64_t)(x >> 1);
-    *val = (x & 1u) ? (-z - 1) : z;
-    return 1;
-}
-
-static int reconocer_mov(const uint8_t *data, size_t n, size_t pos,
-                         int64_t *val_out, size_t *fin_out) {
-    if (pos + LARGO_MOV_ABRE + 2 > n) return 0;
-    if (memcmp(data + pos, MARCA_MOV_ABRE, LARGO_MOV_ABRE) != 0) return 0;
-    size_t j = pos + LARGO_MOV_ABRE;
-    int nbits;
-    if (data[j] == '+' && data[j + 1] == '-') nbits = 32;
-    else if (data[j] == '-' && data[j + 1] == '+') nbits = 64;
-    else return 0;
-    j += 2;
-    size_t k = j + (size_t)nbits;
-    if (k > n) return 0;
-    if (!decodifica_bits_val(data + j, nbits, val_out)) return 0;
-    *fin_out = k;
-    return 1;
-}
-
-static int reconocer_dyn(const uint8_t *data, size_t n, size_t pos,
-                         int64_t vals[4], size_t *fin_out) {
-    if (pos + LARGO_MARCA_ABRE > n) return 0;
-    if (memcmp(data + pos, MARCA_ABRE, LARGO_MARCA_ABRE) != 0) return 0;
-    size_t j = pos + LARGO_MARCA_ABRE;
-    size_t k = j + MARCA_BITS;
-    if (k > n) return 0;
-    if (!decodifica_bits(data + j, vals)) return 0;
-    size_t fin = buscar_bytes(data, n, MARCA_FIN, LARGO_MARCA_FIN, k);
-    if (fin == (size_t)-1) return 0;
-    *fin_out = fin + LARGO_MARCA_FIN;
-    return 1;
-}
 
 typedef struct {
     const uint8_t *data;
@@ -567,6 +449,302 @@ static const struct { const char *s; int entra, sale; } NUCLEOS[N_NUCLEOS] = {
     {"[->>[->>+<<]<<[->>+<<]+>>]>[-]>[-<+>]<<<<[-<<]>>", 0, 0},
 };
 
+/* Aritmética de generador/arit_puro.py: las mismas plantillas, con la misma
+ * notación (dígitos: celdas del marco; A, B, C: operandos; `=n`: el puntero ya
+ * está en la celda n).  Son Brainfuck estándar con los operandos en cualquier
+ * sitio: se exige que coincida cada orden y cada movimiento, que los operandos
+ * queden fuera del marco, y se deja el marco a cero como la ejecución literal. */
+typedef struct { char *s; int tipo, celdas; } Plantilla;
+static void anota_marco(int64_t off, int64_t tipo);
+static Plantilla g_plant[40];
+static int g_nplant;
+
+static char *pl_pon(char *w, const char *s) {
+    size_t n = strlen(s);
+    memcpy(w, s, n + 1);
+    return w + n;
+}
+static char *pl_limpia(char *w, int n) {
+    for (int i = 0; i < n; i++) w += sprintf(w, "%d[-]", i);
+    return w;
+}
+static char *pl_copia(char *w, char de, char a, char aux) {
+    return w + sprintf(w, "%c[-%c+%c+%c]%c[-%c+%c]", de, a, aux, de, aux, de, aux);
+}
+static char *pl_saca(char *w, char de, char a) {
+    return w + sprintf(w, "%c[-]%c[-%c+%c]", a, de, a, de);
+}
+static char *pl_pot2(char *w, int k) {
+    w = pl_pon(w, "1+");
+    while (k-- > 0) w = pl_pon(w, "1[-2++1]2[-1+2]");
+    return w;
+}
+#define PL_DIVIDE "0[->->+>>>+<<<<[>->]>[->>>[-<<<<+>>>>]>+<<]<<<<]=0"
+
+#define PL_MENOR "0[->>+<[->-]>[-<<[-]>>>]<<<]=0>[[-]<+>]<"
+
+/* C = 1 si A es igual a lo que `b` deja en 1 y en 5; nada baja de cero */
+static void pl_igual(char *w, const char *b) {
+    w = pl_pon(pl_limpia(w, 7), "A[-0+6+2+A]2[-A+2]");
+    w = pl_pon(pl_pon(w, b), PL_MENOR "0[-4+0]5[-0+5]6[-1+6]");
+    pl_pon(w, PL_MENOR "0[-4+0]C[-]+4[-C-4]");
+}
+
+static void pl_nueva(const char *b, int tipo, int celdas) {
+    g_plant[g_nplant].s = strdup(b);
+    g_plant[g_nplant].tipo = tipo;
+    g_plant[g_nplant++].celdas = celdas;
+}
+
+static void plantillas_prepara(void) {
+    char b[2048], *w;
+    w = pl_limpia(b, 4);
+    w = pl_copia(w, 'A', '0', '2');
+    w = pl_copia(w, 'B', '1', '2');
+    w = pl_pon(w, PL_MENOR);
+    pl_saca(w, '0', 'C');
+    pl_nueva(b, 2, 4);
+    pl_igual(b, "B[-1+5+2+B]2[-B+2]");
+    pl_nueva(b, 5, 7);
+    pl_igual(b, "K3[-1+5+3]");
+    pl_nueva(b, 6, 7);
+    w = pl_limpia(b, 2);
+    w = pl_copia(w, 'B', '0', '1');
+    pl_pon(w, "0[-C-0]");
+    pl_nueva(b, 1, 2);
+    w = pl_limpia(b, 3);
+    w = pl_copia(w, 'A', '0', '2');
+    w = pl_copia(w, 'B', '1', '2');
+    pl_pon(w, "C[-]0[-C+0]1[-C-1]");
+    pl_nueva(b, 1, 3);
+    w = pl_limpia(b, 7);
+    w = pl_copia(w, 'A', '0', '2');
+    w = pl_copia(w, 'B', '1', '2');
+    w = pl_pon(w, "2+1[>-]>[<<[-]>>->]=3" PL_DIVIDE "1[-]5[-]");
+    pl_saca(w, '6', 'C');
+    pl_nueva(b, 4, 7);
+    w = pl_limpia(b, 7);
+    w = pl_copia(w, 'A', '0', '2');
+    w = pl_copia(w, 'B', '1', '2');
+    w = pl_pon(w, "0[-1[-2+3+1]3[-1+3]0]1[-]2[-0+2]");
+    w = pl_pot2(w, 16);
+    w = pl_pon(w, PL_DIVIDE "1[-]5[-]");
+    pl_saca(w, '6', 'C');
+    pl_nueva(b, 3, 7);
+    for (int k = 1; k <= 16; k++) {
+        w = pl_limpia(b, 2);
+        w = pl_copia(w, 'A', '0', '1');
+        for (int j = 0; j < k; j++) w = pl_pon(w, "0[-1++0]1[-0+1]");
+        pl_saca(w, '0', 'B');
+        pl_nueva(b, 40 + k, 2);
+        w = pl_limpia(b, 7);
+        w = pl_copia(w, 'A', '0', '2');
+        w = pl_pot2(w, k);
+        w = pl_pon(w, PL_DIVIDE "1[-]");
+        w = pl_saca(w, '6', 'B');
+        pl_saca(w, '5', 'C');
+        pl_nueva(b, 10 + k, 7);
+    }
+}
+
+static size_t largo_racha(const uint8_t *d, size_t n, size_t i, uint8_t c) {
+    size_t k = i;
+    while (k < n && d[k] == c && k - i < 4096) k++;
+    return k - i;
+}
+
+/* Salto largo de generador/salto.py, desde el primer `+`: deja un contador en el carril
+ * (constante por factores, alternando dos celdas a distancia 2) y lo pasa de
+ * tramo en tramo, `[-[->..+<..]>..]`.  Con el carril a cero solo mueve el
+ * puntero. */
+static int reconocer_salto(const uint8_t *d, size_t n, size_t i, int64_t *mv,
+                           size_t *fin) {
+    size_t p = i, k = largo_racha(d, n, p, '+');
+    int64_t v = (int64_t)k, off = 0;
+    p += k;
+    while (p + 4 < n && d[p] == '[' && d[p + 1] == '-') {
+        uint8_t va = d[p + 2], ve = va == '>' ? '<' : '>';
+        if (va == '[') {
+            if (d[p + 3] != '-') return 0;
+            va = d[p + 4];
+            if (va != '>' && va != '<') return 0;
+            ve = va == '>' ? '<' : '>';
+            size_t q = p + 4, s = largo_racha(d, n, q, va);
+            q += s;
+            if (q >= n || d[q++] != '+') return 0;
+            if (largo_racha(d, n, q, ve) != s) return 0;
+            q += s;
+            if (q >= n || d[q++] != ']') return 0;
+            if (largo_racha(d, n, q, va) != s) return 0;
+            q += s;
+            if (q >= n || d[q++] != ']') return 0;
+            if (v <= 0) return 0;
+            *mv = off + (va == '>' ? 1 : -1) * v * (int64_t)s;
+            *fin = q;
+            return 1;
+        }
+        if (va != '>' && va != '<') return 0;
+        size_t q = p + 2;
+        if (largo_racha(d, n, q, va) != 2) return 0;
+        q += 2;
+        size_t b = largo_racha(d, n, q, '+');
+        q += b;
+        if (!b || largo_racha(d, n, q, ve) != 2) return 0;
+        q += 2;
+        if (q >= n || d[q++] != ']' || largo_racha(d, n, q, va) != 2) return 0;
+        q += 2;
+        size_t mas = largo_racha(d, n, q, '+'), menos = largo_racha(d, n, q, '-');
+        q += mas + menos;
+        v = v * (int64_t)b + (int64_t)mas - (int64_t)menos;
+        if (v <= 0 || v > INT32_MAX) return 0;
+        off += va == '>' ? 2 : -2;
+        p = q;
+    }
+    return 0;
+}
+
+/* Mueve *pos por la racha de > y < (y saltos largos) que empieza ahí. */
+static int64_t racha(const uint8_t *data, size_t n, size_t *pos) {
+    int64_t v = 0, mv;
+    size_t i = *pos, fin;
+    while (i < n && (data[i] == '>' || data[i] == '<' || data[i] == '+')) {
+        if (data[i] == '+') {
+            if (!reconocer_salto(data, n, i, &mv, &fin)) break;
+            v += mv;
+            i = fin;
+        } else {
+            v += data[i] == '>' ? 1 : -1;
+            i++;
+        }
+    }
+    *pos = i;
+    return v;
+}
+
+/* Compara la plantilla `s` con el texto desde *pos, orden por orden, y anota
+ * en `op` los operandos nuevos.  *cur es la celda del puntero, al entrar y al
+ * salir; los operandos no pueden caer en las `celdas` primeras.  Con `sent` -1
+ * la plantilla va en espejo. */
+static int casa_texto(const uint8_t *data, size_t n, size_t *pos,
+                      const char *s, int celdas, int sent, int64_t *donde,
+                      int64_t op[3], int visto[3]) {
+    size_t p = *pos;
+    int64_t cur = *donde, pide = 0;   /* celda actual y movimiento pendiente */
+    int libre = -1;                   /* operando todavía sin sitio */
+    for (; *s; s++) {
+        char c = *s;
+        if (c >= '0' && c <= '9') {
+            if (libre >= 0) return 0;
+            pide += sent * (c - '0') - cur;
+            cur = sent * (c - '0');
+        } else if (c >= 'A' && c <= 'C') {
+            int k = c - 'A';
+            if (visto[k]) { pide += op[k] - cur; cur = op[k]; }
+            else libre = k;
+        } else if (c == '=') {
+            cur = sent * (*++s - '0');
+        } else if (c == 'K') {        /* constante en la celda 3: es el operando B */
+            if (racha(data, n, &p) != pide + 3 - cur) return 0;
+            pide = 0;
+            cur = 3;
+            size_t k = 0;
+            while (p < n && data[p] == '+') p++, k++;
+            op[1] = (int64_t)k;
+            visto[1] = 1;
+        } else if (c == '<' || c == '>') {
+            pide += c == '>' ? sent : -sent;
+            cur += c == '>' ? sent : -sent;
+        } else {
+            int64_t v = racha(data, n, &p);
+            if (libre >= 0) {
+                cur += v - pide;
+                if (cur >= 0 && cur < celdas) return 0;
+                op[libre] = cur;
+                visto[libre] = 1;
+                libre = -1;
+            } else if (v != pide) return 0;
+            pide = 0;
+            if (p >= n || data[p] != (uint8_t)c) return 0;
+            p++;
+        }
+    }
+    *donde = cur - pide;
+    *pos = p;
+    return 1;
+}
+
+/* Todas empiezan en la celda 0 del marco con `[-]>[-]`. */
+static int casa_plantilla(const uint8_t *data, size_t n, size_t i,
+                          const Plantilla *pl, int64_t op[3], int64_t *sale,
+                          size_t *largo) {
+    size_t p = i;
+    int visto[3] = {0, 0, 0};
+    *sale = 0;
+    if (!casa_texto(data, n, &p, pl->s, pl->celdas, 1, sale, op, visto)) return 0;
+    /* un operando que coincide con otro que no debe: la plantilla corta */
+    if (pl->tipo == 1 && !visto[0]) {
+        if (op[1] == op[2]) return 0;
+        op[0] = op[2];
+        visto[0] = 1;
+    }
+    if (pl->tipo > 10 && pl->tipo <= 26 && op[1] == op[2]) return 0;
+    for (int k = 0; k < 3; k++) if (!visto[k]) op[k] = 0;
+    *largo = p - i;
+    return 1;
+}
+
+static const Plantilla *reconocer_plantilla(const uint8_t *data, size_t n,
+                                            size_t i, int64_t op[3],
+                                            int64_t *sale, size_t *largo) {
+    if (!prefijo(data, n, i, "[-]>[-]")) return NULL;
+    if (!g_nplant) plantillas_prepara();
+    for (int k = 0; k < g_nplant; k++)
+        if (casa_plantilla(data, n, i, &g_plant[k], op, sale, largo))
+            return &g_plant[k];
+    return NULL;
+}
+
+/* Accesos indexados LEE y ESCRIBE de arit_puro.py, a partir de `A[-0`.  Las
+ * cifras son celdas de la arena T0 D0 T1 D1 ...  Bajan a un acceso directo con
+ * el carril T a cero, como los pasillos: si no lo está, la ejecución literal
+ * daría otra cosa.  La tabla puede ir en espejo.  En vals: tipo, índice, el otro operando y la base,
+ * relativos al puntero, que está en A. */
+static const char ACC_LEE[] =
+    "+2+A]2[-A+2]0[-[->>+<<]+>>]>[-<+>>+<]>[-<+>]<<<<[->>[-<<+>>]<<<<]>>=0"
+    "B[-]0[-B+0]";
+static const char ACC_ESCRIBE[] =
+    "+2+A]2[-A+2]B[-2+4+B]4[-B+4]"
+    "0[->>[->>+<<]<<[->>+<<]+>>]>[-]>[-<+>]<<<<[-<<]>>=0";
+static int reconocer_acceso(const uint8_t *data, size_t n, size_t i,
+                            int64_t vals[4], int64_t *sale, size_t *largo) {
+    if (i + 2 >= n || data[i + 1] != '-') return 0;
+    size_t p0 = i + 2;
+    int64_t a = -racha(data, n, &p0);
+    int sent = prefijo(data, n, p0, "+>>+") ? 1 : prefijo(data, n, p0, "+<<+") ? -1 : 0;
+    if (!a || !sent) return 0;
+    for (int k = 0; k < 2; k++) {
+        size_t p = p0;
+        int64_t op[3] = {a, 0, 0};
+        int visto[3] = {1, 0, 0};
+        *sale = 0;
+        if (!casa_texto(data, n, &p, k ? ACC_ESCRIBE : ACC_LEE, 0, sent, sale,
+                        op, visto)) continue;
+        /* ningún operando en las celdas de trabajo, T-1 a T2 */
+        int malo = 0;
+        for (int j = 0; j < 2; j++)
+            malo |= sent * op[j] >= -2 && sent * op[j] <= 4 && op[j] % 2 == 0;
+        if (malo) return 0;
+        vals[0] = sent > 0 ? k : k + 2;     /* +2: la tabla va hacia la izquierda */
+        vals[1] = 0;
+        vals[2] = op[1] - a;
+        vals[3] = sent - a;
+        *sale -= a;
+        *largo = p - i;
+        return 1;
+    }
+    return 0;
+}
+
 #define IDIOMA_CARGA ",[>>,]<<[<<]"
 
 /* Ventana deslizante sobre stdin: solo se empieza un token si quedan
@@ -597,13 +775,17 @@ static void ventana_llena(size_t *i, size_t *n) {
 static PNodeVec *tokenizar_con_indice(const uint8_t *data, size_t n) {
     Parser ps;
     parser_init(&ps);
-    const size_t ME = sizeof(PREF_MARCA) - 1;
     size_t i = 0;
     for (;;) {
         if (g_vent && !g_vent_fin && i + COLCHON > n) ventana_llena(&i, &n);
         if (i >= n) break;
         uint8_t c = data[i];
-        if (c == '+' || c == '-') {
+        int64_t mv;
+        size_t fin;
+        if (c == '+' && reconocer_salto(data, n, i, &mv, &fin)) {
+            parser_token(&ps, P_MOVE, mv);
+            i = fin;
+        } else if (c == '+' || c == '-') {
             int64_t v = 0;
             while (i < n && (data[i] == '+' || data[i] == '-')) {
                 v += (data[i] == '+') ? 1 : -1;
@@ -612,50 +794,16 @@ static PNodeVec *tokenizar_con_indice(const uint8_t *data, size_t n) {
             if (v) parser_token(&ps, P_ADD, v);
         } else if (c == '>' || c == '<') {
             int64_t v = 0;
-            int hecho = 0;
             while (i < n && (data[i] == '>' || data[i] == '<')) {
-                if (data[i] == '<' && i + LARGO_MOV_ABRE <= n &&
-                    data[i + 1] == '>' &&
-                    memcmp(data + i, MARCA_MOV_ABRE, LARGO_MOV_ABRE) == 0) {
-                    int64_t mv = 0;
-                    size_t fin;
-                    if (reconocer_mov(data, n, i, &mv, &fin)) {
-                        if (v) parser_token(&ps, P_MOVE, v);
-                        v = 0;
-                        if (mv) parser_token(&ps, P_MOVE, mv);
-                        i = fin;
-                        hecho = 1;
-                        continue;
-                    }
-                }
-                if (data[i] == '>' && i + ME <= n && data[i + 1] == '<' &&
-                    memcmp(data + i, PREF_MARCA, ME) == 0) {
-                    int64_t vals[4];
-                    size_t fin;
-                    if (reconocer_arit(data, n, i, vals, &fin)) {
-                        if (v) parser_token(&ps, P_MOVE, v);
-                        v = 0;
-                        parser_extra(&ps, P_ARIT, vals);
-                        i = fin;
-                        hecho = 1;
-                        break;
-                    }
-                    if (reconocer_dyn(data, n, i, vals, &fin)) {
-                        if (v) parser_token(&ps, P_MOVE, v);
-                        v = 0;
-                        parser_extra(&ps, P_DYN, vals);
-                        i = fin;
-                        hecho = 1;
-                        break;
-                    }
-                }
                 v += (data[i] == '>') ? 1 : -1;
                 i++;
             }
             if (v) parser_token(&ps, P_MOVE, v);
-            (void)hecho;
         } else if (c == '[') {
             Corredor r;
+            const Plantilla *pl;
+            int64_t op[3], vac[4], sale;
+            size_t largo;
             int nuc = 0;
             while (nuc < N_NUCLEOS && !prefijo(data, n, i, NUCLEOS[nuc].s)) nuc++;
             if (nuc < N_NUCLEOS) {
@@ -663,6 +811,25 @@ static PNodeVec *tokenizar_con_indice(const uint8_t *data, size_t n) {
                 parser_extra(&ps, P_NUC, vals);
                 if (NUCLEOS[nuc].sale) parser_token(&ps, P_MOVE, NUCLEOS[nuc].sale);
                 i += strlen(NUCLEOS[nuc].s);
+            } else if ((pl = reconocer_plantilla(data, n, i, op, &sale, &largo))) {
+                int64_t vals[4] = {pl->tipo, op[0], op[1], op[2]};
+                if (pl->tipo == 6) {            /* A == constante: va en el tipo */
+                    vals[0] = -1 - op[1];
+                    vals[2] = op[0];
+                }
+                parser_extra(&ps, P_ARIT, vals);
+                for (int k = 0; k < pl->celdas; k++) {
+                    if (k) parser_token(&ps, P_MOVE, 1);
+                    parser_abre(&ps);
+                    parser_token(&ps, P_ADD, -1);
+                    parser_cierra(&ps);
+                }
+                parser_token(&ps, P_MOVE, sale - (pl->celdas - 1));
+                i += largo;
+            } else if (reconocer_acceso(data, n, i, vac, &sale, &largo)) {
+                parser_extra(&ps, P_DYN, vac);
+                parser_token(&ps, P_MOVE, sale);
+                i += largo;
             } else if (i + 3 <= n && data[i + 1] == '-' && data[i + 2] == '[' &&
                 reconocer_corredor(data, n, i, &r)) {
                 parser_idx(&ps, r.tipo, r.K, r.lado);
@@ -705,6 +872,7 @@ typedef struct Efecto {
     int64_t dest;
     uint64_t coeff;
     uint8_t con_base;
+    uint8_t limpio;             /* dest valía 0: ver `junta_copia` */
     uint64_t base;
 } Efecto;
 
@@ -720,22 +888,27 @@ typedef struct Node {
         struct { int64_t off; } outin;
         struct { int64_t off; int64_t k; uint8_t tipo, lado; } idx;
         struct { int64_t kind, io, oo, bo; } op;
-        struct { int64_t off; NVec *body; } loop;
-        struct { int64_t off; Efecto *ef; size_t nef; } lin;
+        /* casillas de h que harán falta después y al entrar; lo pone `vivas` */
+        struct { int64_t off; NVec *body; struct Cuerpo *h; uint8_t *fuera; const uint8_t *entra; } loop;
+        struct { int64_t off; Efecto *ef; size_t nef; int queda; } lin;   /* queda: off no se borra */
         struct { int64_t d; } ptr;
         struct { NVec *body; int64_t fin; } dyn;
     } u;
 } Node;
 
+/* Órdenes seguidas [a, b) con casillas que pueden vivir en variables */
+typedef struct { size_t a, b, n; int64_t *c; uint8_t *como; } Trozo;
 struct NVec {
     Node *nodes;
     size_t n, cap;
+    Trozo *tz; size_t ntz;      /* los pone `vivas` */
 };
 
 static NVec *nvec_nuevo(void) {
     NVec *v = xmalloc(sizeof *v);
     v->nodes = NULL;
     v->n = v->cap = 0;
+    v->tz = NULL; v->ntz = 0;
     return v;
 }
 
@@ -992,6 +1165,7 @@ static void bajar(const PNodeVec *seq, int64_t off0, NVec **nodos_out,
             const int64_t *ex = g_extras[nd->extra];
             memset(&n, 0, sizeof n);
             n.type = N_ARIT;
+            anota_marco(off, ex[0]);
             n.u.op.kind = ex[0];
             n.u.op.io = off + ex[1];
             n.u.op.oo = off + ex[2];
@@ -1400,7 +1574,7 @@ static int igual_ambito(const NVec *a, const NVec *b) {
                 x->u.loop.body != y->u.loop.body) return 0;
             break;
         case N_LIN:
-            if (x->u.lin.off != y->u.lin.off ||
+            if (x->u.lin.off != y->u.lin.off || x->u.lin.queda != y->u.lin.queda ||
                 !efectos_iguales(x->u.lin.ef, x->u.lin.nef,
                                  y->u.lin.ef, y->u.lin.nef)) return 0;
             break;
@@ -1424,7 +1598,7 @@ static int escritura_dinamica(const NVec *nodos) {
         if (nd->type == N_DYN && escritura_dinamica(nd->u.dyn.body)) return 1;
         if (nd->type == N_CARGA) return 1;
         if (nd->type == N_NUC && nd->u.op.kind == NUC_ESCRIBE) return 1;
-        if (nd->type == N_DYNOP && nd->u.op.kind != 0) return 1;
+        if (nd->type == N_DYNOP && (nd->u.op.kind & 1)) return 1;
     }
     return 0;
 }
@@ -1444,7 +1618,7 @@ static void escrituras_rec(const NVec *nodos, IntSet *s) {
             }
             break;
         case N_LIN: {
-            iset_add(s, nd->u.lin.off);
+            if (!nd->u.lin.queda) iset_add(s, nd->u.lin.off);
             for (size_t k = 0; k < nd->u.lin.nef; k++)
                 iset_add(s, nd->u.lin.ef[k].dest);
             break;
@@ -1500,6 +1674,7 @@ static void emitir_lin(NVec *out, int64_t off, const Efecto *efectos, size_t nef
                 }
                 iset_add(&vistos, d);
             }
+            ef[idx].limpio = 0;
             if (nquitar == capq) {
                 capq = capq ? capq * 2 : 8;
                 quitar = xrealloc(quitar, capq * sizeof *quitar);
@@ -1606,10 +1781,9 @@ static NVec *pasada_segmento(const NVec *nodos, int cero_inicial, Memo *memo) {
             int64_t off = nd->u.lin.off;
             uint64_t v;
             int conocido = env_leer(&env, off, &v);
-            if (conocido && v == 0) break;
             if (conocido) {
                 env_fijar(&env, off, 1, 0);
-                emitir_set(out, off, 0);
+                if (v) emitir_set(out, off, 0);
                 for (size_t k = 0; k < nd->u.lin.nef; k++) {
                     const Efecto *ef = &nd->u.lin.ef[k];
                     int64_t dest = ef->dest;
@@ -1658,7 +1832,7 @@ static NVec *pasada_segmento(const NVec *nodos, int cero_inicial, Memo *memo) {
             break;
         case N_DYNOP:
             nvec_push(out, *nd);
-            if (nd->u.op.kind == 0) env_fijar(&env, nd->u.op.oo, 0, 0);
+            if (!(nd->u.op.kind & 1)) env_fijar(&env, nd->u.op.oo, 0, 0);
             else env_invalidar_todo(&env);
             break;
         case N_NUC: {
@@ -1810,8 +1984,9 @@ typedef struct {
  * Una región es una racha de nodos de desplazamiento fijo.  Una celda va a una
  * local si ningún acceso indexado de la región puede alcanzarla; se carga al
  * entrar y se guarda al salir si alguien la escribe. */
-static size_t g_lim_region = 0;        /* nodos por región; 0 = desactivado */
-static int g_si = 0;                   /* while de una vuelta -> if */
+static size_t g_lim_region = 12000;    /* nodos por región; 0 = sin regiones */
+static size_t g_lim_trozo = 1500;      /* nodos por trozo; 0 = sin trozos */
+static int g_en_region;
 static const IntSet *g_prom;           /* celdas promovidas de la región abierta */
 
 typedef struct { int64_t lo; int paso; } Alcance;   /* paso 0: hacia abajo */
@@ -1854,10 +2029,335 @@ static int alcanzable(const Region *r, int64_t o) {
     return 0;
 }
 
+/* --- lo que se sabe de cada casilla, a través de los bucles ----------------
+ * `optimizar_ambito` empieza cada cuerpo sin saber nada.  Aquí se entra en él
+ * con lo que valía cada casilla fuera, si sigue valiendo lo mismo al dar la
+ * vuelta.  Un acceso por índice borra lo que se sabía de todas las casillas a
+ * las que puede llegar, así que lo que queda está demostrado.  El mismo cuerpo
+ * con lo mismo sabido se hace una vez. */
+typedef struct { uint64_t v; uint8_t sabe; } Dato;
+typedef struct Cuerpo Cuerpo;
+typedef struct Version {
+    Dato *entra, *sale;
+    NVec *out;
+    struct Version *sig;
+} Version;
+struct Cuerpo {
+    const NVec *v;
+    int64_t *c; size_t n;       /* casillas fijas que nombra, en orden */
+    Alcance *a; size_t na;      /* hasta dónde escribe por índice */
+    Alcance *l; size_t nl;      /* y desde dónde lee */
+    Version *hechas; int cuantas;
+    struct Vuelta *vueltas; int nvueltas;
+};
+static Cuerpo **g_cp; static size_t g_cp_cap, g_cp_n;
+#define VERSIONES 24
+
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Lo que escribe un acceso por índice; 0 si no escribe así */
+static int alcance_de(const Node *nd, Alcance *a) {
+    if (nd->type == N_IDX && nd->u.idx.tipo == 'W') {
+        int izq = nd->u.idx.lado == 'I';
+        a->lo = izq ? nd->u.idx.off + nd->u.idx.k - 1 : nd->u.idx.off + 1 + nd->u.idx.k;
+        a->paso = izq ? 0 : 1;
+    } else if (nd->type == N_DYNOP && (nd->u.op.kind & 1)) {
+        a->lo = nd->u.op.bo;
+        a->paso = nd->u.op.kind & 2 ? 0 : 2;
+    } else if (nd->type == N_NUC && nd->u.op.kind == NUC_ESCRIBE) {
+        a->lo = nd->u.op.io + 1; a->paso = 2;
+    } else if (nd->type == N_CARGA) {
+        a->lo = nd->u.outin.off; a->paso = 2;
+    } else return 0;
+    /* fuera de la cinta se queda en el borde */
+    if (a->lo < 0) { a->lo = 0; if (a->paso) a->paso = 1; }
+    if (a->lo >= (int64_t)TAPE) { a->lo = TAPE - 1; if (a->paso) a->paso = 1; }
+    return 1;
+}
+
+static int alcance_lee(const Node *nd, Alcance *a);
+static Cuerpo *cuerpo_de(const NVec *v) {
+    if (2 * (g_cp_n + 1) > g_cp_cap) {
+        size_t vc = g_cp_cap; Cuerpo **w = g_cp;
+        g_cp_cap = vc ? vc * 2 : 1 << 16;
+        g_cp = xcalloc(g_cp_cap, sizeof *g_cp);
+        for (size_t i = 0; i < vc; i++) if (w[i]) {
+            size_t k = mezcla((uint64_t)(uintptr_t)w[i]->v) & (g_cp_cap - 1);
+            while (g_cp[k]) k = (k + 1) & (g_cp_cap - 1);
+            g_cp[k] = w[i];
+        }
+        free(w);
+    }
+    size_t h = mezcla((uint64_t)(uintptr_t)v) & (g_cp_cap - 1);
+    while (g_cp[h] && g_cp[h]->v != v) h = (h + 1) & (g_cp_cap - 1);
+    if (g_cp[h]) return g_cp[h];
+    Cuerpo *q = xcalloc(1, sizeof *q);
+    q->v = v; g_cp[h] = q; g_cp_n++;
+    IntSet s; iset_init(&s, 32);
+    Region r, l; memset(&r, 0, sizeof r); memset(&l, 0, sizeof l);
+    for (size_t i = 0; i < v->n; i++) {
+        const Node *nd = &v->nodes[i];
+        Alcance a;
+        if (alcance_de(nd, &a)) alcance(&r, a.lo, a.paso);
+        if (alcance_lee(nd, &a)) alcance(&l, a.lo, a.paso);
+        if (nd->type == N_CARGA) iset_add(&s, nd->u.outin.off - 2);
+        switch (nd->type) {
+        case N_ADD: case N_SET: case N_IN: case N_OUT: case N_CARGA:
+            iset_add(&s, nd->u.outin.off); break;
+        case N_IDX:
+            iset_add(&s, nd->u.idx.off);
+            if (nd->u.idx.tipo == 'W')
+                iset_add(&s, nd->u.idx.off + (nd->u.idx.lado == 'I' ? -2 : 2));
+            break;
+        case N_DYNOP: iset_add(&s, nd->u.op.io); iset_add(&s, nd->u.op.oo); break;
+        case N_ARIT:
+            iset_add(&s, nd->u.op.io); iset_add(&s, nd->u.op.oo);
+            iset_add(&s, nd->u.op.bo); break;
+        case N_NUC: {
+            static const int marco[N_NUCLEOS] = {4, 7, 4, 3, 3};
+            for (int k = 0; k < marco[nd->u.op.kind]; k++) iset_add(&s, nd->u.op.io + k);
+            break;
+        }
+        case N_LIN:
+            iset_add(&s, nd->u.lin.off);
+            for (size_t k = 0; k < nd->u.lin.nef; k++) iset_add(&s, nd->u.lin.ef[k].dest);
+            break;
+        case N_LOOP: {
+            iset_add(&s, nd->u.loop.off);
+            const Cuerpo *d = cuerpo_de(nd->u.loop.body);
+            for (size_t k = 0; k < d->n; k++) iset_add(&s, d->c[k]);
+            for (size_t k = 0; k < d->na; k++) alcance(&r, d->a[k].lo, d->a[k].paso);
+            for (size_t k = 0; k < d->nl; k++) alcance(&l, d->l[k].lo, d->l[k].paso);
+            break;
+        }
+        default: morir("puntero suelto");
+        }
+    }
+    q->c = xmalloc((s.count + 1) * sizeof *q->c);
+    for (size_t k = 0; k < s.cap; k++) if (s.used[k]) q->c[q->n++] = s.keys[k];
+    qsort(q->c, q->n, sizeof *q->c, cmp_i64);
+    iset_free(&s);
+    q->a = r.a; q->na = r.na; q->l = l.a; q->nl = l.na;
+    return q;
+}
+
+static size_t sitio(const Cuerpo *q, int64_t c) {
+    size_t a = 0, b = q->n;
+    while (a + 1 < b) { size_t m = (a + b) / 2; if (q->c[m] <= c) a = m; else b = m; }
+    return a;
+}
+static void olvida(const Cuerpo *q, Dato *d, const Alcance *a, size_t na) {
+    for (size_t j = 0; j < na; j++) {
+        size_t i = 0, fin = q->n;
+        if (a[j].paso) { if (!q->n) return; i = sitio(q, a[j].lo); if (q->c[i] < a[j].lo) i++; }
+        for (; i < fin; i++) {
+            if (!a[j].paso) { if (q->c[i] > a[j].lo) break; }
+            else if ((q->c[i] - a[j].lo) % a[j].paso) continue;
+            d[i].sabe = 0; d[i].v = 0;
+        }
+    }
+}
+
+/* {v = a; a = 0; b += k*v; t = v}  a = t; t = 0   ->   b += k*a
+ * Si no consta que t valiera 0 antes, hay que ponerlo. */
+static int junta_copia(NVec *out, int64_t t, const Efecto *ef, size_t nef) {
+    if (!out->n) return 0;
+    Node *p = &out->nodes[out->n - 1];
+    if (p->type != N_LIN || p->u.lin.queda || p->u.lin.off == t) return 0;
+    int64_t a = p->u.lin.off;
+    size_t it = p->u.lin.nef, ia = nef;
+    for (size_t k = 0; k < p->u.lin.nef; k++) if (p->u.lin.ef[k].dest == t) it = k;
+    for (size_t k = 0; k < nef; k++) if (ef[k].dest == a) ia = k;
+    if (it == p->u.lin.nef || ia == nef) return 0;
+    const Efecto *et = &p->u.lin.ef[it];
+    if (!et->con_base || et->base || et->coeff != 1) return 0;
+    if (!ef[ia].con_base || ef[ia].base || ef[ia].coeff != 1) return 0;
+    for (size_t k = 0; k < nef; k++) {
+        if (k != ia && ef[k].dest == t) return 0;
+        for (size_t j = 0; j < p->u.lin.nef; j++)
+            if (k != ia && p->u.lin.ef[j].dest == ef[k].dest) return 0;
+    }
+    int limpio = et->limpio;
+    size_t n = 0;
+    Efecto *e = xmalloc((p->u.lin.nef + nef) * sizeof *e);
+    for (size_t k = 0; k < p->u.lin.nef; k++) if (k != it) e[n++] = p->u.lin.ef[k];
+    for (size_t k = 0; k < nef; k++) if (k != ia) e[n++] = ef[k];
+    if (!n) { free(e); out->n--; }
+    else { p->u.lin.ef = e; p->u.lin.nef = n; p->u.lin.queda = 1; }
+    if (!limpio) emitir_set(out, t, 0);
+    return 1;
+}
+
+static const Version *conoce(Cuerpo *q, const Dato *entra);
+
+static NVec *conoce_vec(const Cuerpo *q, const NVec *nodos, Dato *d) {
+    NVec *out = nvec_nuevo();
+#define D_(o) d[sitio(q, (o))]
+#define PON_(o, s_, x) do { Dato *z_ = &D_(o); z_->sabe = (s_); z_->v = (s_) ? (x) : 0; } while (0)
+    for (size_t i = 0; i < nodos->n; i++) {
+        const Node *nd = &nodos->nodes[i];
+        Alcance al;
+        int dina = alcance_de(nd, &al);
+        switch (nd->type) {
+        case N_ADD: {
+            Dato *x = &D_(nd->u.add.off);
+            if (x->sabe) { x->v += nd->u.add.n; emitir_set(out, nd->u.add.off, x->v); }
+            else emitir_add(out, nd->u.add.off, nd->u.add.n);
+            break;
+        }
+        case N_SET: {
+            Dato *x = &D_(nd->u.set.off);
+            if (x->sabe && x->v == nd->u.set.v) break;
+            emitir_set(out, nd->u.set.off, nd->u.set.v);
+            x->sabe = 1; x->v = nd->u.set.v;
+            break;
+        }
+        case N_IN:
+            emitir_in(out, nd->u.outin.off); PON_(nd->u.outin.off, 0, 0); break;
+        case N_LIN: {
+            int64_t off = nd->u.lin.off;
+            size_t nef = nd->u.lin.nef;
+            Dato x = D_(off);
+            Efecto *ef = xmalloc((nef + 1) * sizeof *ef);
+            for (size_t k = 0; k < nef; k++) {
+                ef[k] = nd->u.lin.ef[k];
+                Dato *y = &D_(ef[k].dest);
+                ef[k].limpio = y->sabe && !y->v;
+                if (!ef[k].con_base && y->sabe) { ef[k].con_base = 1; ef[k].base = y->v; }
+            }
+            if (x.sabe) {
+                if (x.v) emitir_set(out, off, 0);
+                for (size_t k = 0; k < nef; k++) {
+                    uint64_t m = ef[k].coeff * x.v;
+                    if (!m && !nd->u.lin.ef[k].con_base) continue;
+                    if (ef[k].con_base) {
+                        emitir_set(out, ef[k].dest, ef[k].base + m);
+                        PON_(ef[k].dest, 1, ef[k].base + m);
+                    } else emitir_add(out, ef[k].dest, m);
+                }
+            } else {
+                if (!junta_copia(out, off, ef, nef)) emitir_lin(out, off, ef, nef);
+                for (size_t k = 0; k < nef; k++) PON_(ef[k].dest, 0, 0);
+            }
+            free(ef);
+            PON_(off, 1, 0);
+            break;
+        }
+        case N_IDX:
+            nvec_push(out, *nd);
+            if (dina) {
+                olvida(q, d, &al, 1);
+                PON_(nd->u.idx.off + (nd->u.idx.lado == 'I' ? -2 : 2), 1, 0);
+                PON_(nd->u.idx.off, 1, 0);
+            } else PON_(nd->u.idx.off, 0, 0);
+            break;
+        case N_OUT: nvec_push(out, *nd); break;
+        case N_CARGA:
+            nvec_push(out, *nd); olvida(q, d, &al, 1); break;
+        case N_DYNOP:
+            nvec_push(out, *nd);
+            if (dina) olvida(q, d, &al, 1); else PON_(nd->u.op.oo, 0, 0);
+            break;
+        case N_ARIT:
+            nvec_push(out, *nd);
+            if (nd->u.op.kind >= 10) PON_(nd->u.op.oo, 0, 0);
+            if (nd->u.op.kind < 40) PON_(nd->u.op.bo, 0, 0);
+            break;
+        case N_NUC: {
+            int64_t m = nd->u.op.io;
+            nvec_push(out, *nd);
+            switch (nd->u.op.kind) {
+            case NUC_MENOR:
+                PON_(m, 0, 0); for (int k = 1; k < 4; k++) PON_(m + k, 1, 0); break;
+            case NUC_DIV:
+                for (int k = 0; k < 7; k++) PON_(m + k, k == 0 || (k > 1 && k < 5), 0);
+                break;
+            case NUC_MUL: PON_(m, 1, 0); PON_(m + 2, 0, 0); PON_(m + 3, 1, 0); break;
+            case NUC_LEE: PON_(m, 0, 0); break;
+            default: olvida(q, d, &al, 1); PON_(m, 1, 0); PON_(m + 2, 1, 0); break;
+            }
+            break;
+        }
+        case N_LOOP: {
+            int64_t off = nd->u.loop.off;
+            Dato c = D_(off);
+            if (c.sabe && !c.v) break;
+            Cuerpo *h = cuerpo_de(nd->u.loop.body);
+            size_t ic = sitio(h, off);
+            int esta = h->n && h->c[ic] == off;
+            size_t *donde = xmalloc((h->n + 1) * sizeof *donde);
+            Dato *e = xcalloc(h->n + 1, sizeof *e);
+            for (size_t k = 0; k < h->n; k++) { donde[k] = sitio(q, h->c[k]); e[k] = d[donde[k]]; }
+            const Version *v;
+            int una = 0;
+            for (;;) {
+                v = conoce(h, e);
+                if (esta && v->sale[ic].sabe && !v->sale[ic].v) { una = 1; break; }
+                int cambia = 0;
+                for (size_t k = 0; k < h->n; k++)
+                    if (e[k].sabe && (!v->sale[k].sabe || v->sale[k].v != e[k].v)) {
+                        e[k].sabe = 0; e[k].v = 0; cambia = 1;
+                    }
+                if (!cambia) break;
+            }
+            olvida(q, d, h->a, h->na);
+            if (una && c.sabe) {
+                /* entra siempre y una sola vez */
+                nvec_extiende(out, v->out);
+                for (size_t k = 0; k < h->n; k++) d[donde[k]] = v->sale[k];
+            } else {
+                Node nn; memset(&nn, 0, sizeof nn);
+                nn.type = N_LOOP; nn.u.loop.off = off; nn.u.loop.body = v->out;
+                nvec_push(out, nn);
+                /* lo que se sabe entre o no entre */
+                for (size_t k = 0; k < h->n; k++) {
+                    Dato x = e[k];
+                    if (h->c[k] == off) { x.sabe = 1; x.v = 0; }
+                    if (x.sabe && !(v->sale[k].sabe && v->sale[k].v == x.v)) { x.sabe = 0; x.v = 0; }
+                    d[donde[k]] = x;
+                }
+            }
+            PON_(off, 1, 0);
+            free(donde); free(e);
+            break;
+        }
+        default: morir("puntero suelto");
+        }
+    }
+    return out;
+}
+
+static const Version *conoce(Cuerpo *q, const Dato *entra) {
+    size_t t = q->n * sizeof(Dato);
+    Dato *nada = NULL;
+    for (;;) {
+        for (Version *v = q->hechas; v; v = v->sig) {
+            size_t k = 0;
+            while (k < q->n && v->entra[k].sabe == entra[k].sabe && v->entra[k].v == entra[k].v) k++;
+            if (k == q->n) { free(nada); return v; }
+        }
+        /* demasiadas versiones: la que no supone nada */
+        if (q->cuantas < VERSIONES || nada) break;
+        entra = nada = xcalloc(q->n + 1, sizeof *nada);
+    }
+    Version *v = xcalloc(1, sizeof *v);
+    v->entra = xmalloc(t + 1); memcpy(v->entra, entra, t);
+    v->sale = xmalloc(t + 1); memcpy(v->sale, entra, t);
+    v->out = conoce_vec(q, q->v, v->sale);
+    v->sig = q->hechas; q->hechas = v; q->cuantas++;
+    free(nada);
+    return v;
+}
+
+static int sobra(const Node *nd);
 static void mira_region(Region *r, const NVec *v) {
     static const int marco[N_NUCLEOS] = {4, 7, 4, 0, 0};
     for (size_t i = 0; i < v->n; i++) {
         const Node *nd = &v->nodes[i];
+        if (sobra(nd)) continue;
         switch (nd->type) {
         case N_ADD: case N_SET: case N_IN: case N_OUT:
             iset_add(&r->toca, nd->u.outin.off); break;
@@ -1895,11 +2395,11 @@ static void mira_region(Region *r, const NVec *v) {
 static int acaba_en_cero(const NVec *v, int64_t c) {
     for (size_t i = v->n; i-- > 0;) {
         const Node *nd = &v->nodes[i];
-        NVec uno = {(Node *)nd, 1, 1};
+        NVec uno = {.nodes = (Node *)nd, .n = 1};
         switch (nd->type) {
         case N_OUT: continue;
         case N_SET: if (nd->u.set.off == c) return nd->u.set.v == 0; continue;
-        case N_LIN: if (nd->u.lin.off == c) return 1; break;
+        case N_LIN: if (nd->u.lin.off == c && !nd->u.lin.queda) return 1; break;
         case N_LOOP: if (nd->u.loop.off == c) return 1; break;
         case N_ADD: case N_NUC: case N_IDX: case N_IN: break;
         default: return 0;
@@ -1920,6 +2420,255 @@ static int acaba_en_cero(const NVec *v, int64_t c) {
     return 0;
 }
 
+/* --- lo que nadie va a leer -------------------------------------------------
+ * Hacia atrás: con las casillas que harán falta después de cada orden, fuera
+ * las escrituras de las demás.  Un acceso por índice hace falta que encuentre
+ * todas las casillas a las que puede llegar. */
+typedef struct Vuelta {
+    uint8_t *sale, *entra;      /* casillas de su cuerpo que harán falta */
+    NVec *out;
+    struct Vuelta *sig;
+} Vuelta;
+
+/* Lo que lee un acceso por índice; 0 si no lee así */
+static int alcance_lee(const Node *nd, Alcance *a) {
+    if (nd->type == N_IDX && nd->u.idx.tipo == 'L') {
+        int izq = nd->u.idx.lado == 'I';
+        a->lo = izq ? nd->u.idx.off + nd->u.idx.k - 1 : nd->u.idx.off + 1 + nd->u.idx.k;
+        a->paso = izq ? 0 : 1;
+    } else if (nd->type == N_DYNOP && !(nd->u.op.kind & 1)) {
+        a->lo = nd->u.op.bo;
+        a->paso = nd->u.op.kind & 2 ? 0 : 2;
+    } else if (nd->type == N_NUC && nd->u.op.kind == NUC_LEE) {
+        a->lo = nd->u.op.io + 1; a->paso = 2;
+    } else return 0;
+    if (a->lo < 0) { a->lo = 0; if (a->paso) a->paso = 1; }
+    if (a->lo >= (int64_t)TAPE) { a->lo = TAPE - 1; if (a->paso) a->paso = 1; }
+    return 1;
+}
+
+static void despierta(const Cuerpo *q, uint8_t *d, const Alcance *a, size_t na) {
+    for (size_t j = 0; j < na; j++) {
+        size_t i = 0;
+        if (!q->n) return;
+        if (a[j].paso) { i = sitio(q, a[j].lo); if (q->c[i] < a[j].lo) i++; }
+        for (; i < q->n; i++) {
+            if (!a[j].paso) { if (q->c[i] > a[j].lo) break; }
+            else if ((q->c[i] - a[j].lo) % a[j].paso) continue;
+            d[i] = 1;
+        }
+    }
+}
+
+static void pon_nodo(NVec *out, int type, int64_t off, uint64_t v) {
+    Node n; memset(&n, 0, sizeof n);
+    n.type = type; n.u.set.off = off; n.u.set.v = v;
+    nvec_push(out, n);
+}
+
+static const Vuelta *vivas(Cuerpo *q, const uint8_t *sale);
+
+/* Cierra el trozo abierto en out[a..]: `d` es lo que hace falta al entrar y
+ * `fin` lo que hará falta al salir. */
+enum { CARGA = 1, GUARDA = 2 };
+static void cierra_trozo(const Cuerpo *q, NVec *out, size_t a, const uint8_t *d,
+                         const uint8_t *fin) {
+    if (out->n < a + 2) return;
+    Region r, fijo; memset(&r, 0, sizeof r); memset(&fijo, 0, sizeof fijo);
+    iset_init(&r.toca, 32); iset_init(&fijo.toca, 32);
+    for (size_t i = a; i < out->n; i++) {
+        NVec uno = {.nodes = &out->nodes[i], .n = 1};
+        mira_region(&r, &uno);
+        if (out->nodes[i].type != N_LOOP) mira_region(&fijo, &uno);
+    }
+    int64_t *c = xmalloc((r.toca.count + 1) * sizeof *c);
+    size_t n = 0;
+    for (size_t k = 0; k < r.toca.cap; k++) {
+        if (!r.toca.used[k]) continue;
+        int64_t o = r.toca.keys[k];
+        size_t s = sitio(q, o);
+        if (q->c[s] != o || alcanzable(&r, o)) continue;
+        if (d[s] && (fin[s] || !iset_tiene(&fijo.toca, o))) continue;
+        c[n++] = o;
+    }
+    qsort(c, n, sizeof *c, cmp_i64);
+    if (n) {
+        uint8_t *como = xmalloc(n);
+        for (size_t k = 0; k < n; k++) {
+            size_t s = sitio(q, c[k]);
+            como[k] = (d[s] ? CARGA : 0) | (fin[s] ? GUARDA : 0);
+        }
+        if (!(out->ntz & (out->ntz - 1)))
+            out->tz = xrealloc(out->tz, (out->ntz ? 2 * out->ntz : 1) * sizeof *out->tz);
+        out->tz[out->ntz++] = (Trozo){a, out->n, n, c, como};
+    } else free(c);
+    iset_free(&r.toca); iset_free(&fijo.toca); free(r.a); free(fijo.a);
+}
+
+/* Las órdenes salen del revés; al final se les da la vuelta */
+static NVec *vivas_vec(const Cuerpo *q, const NVec *nodos, uint8_t *d) {
+    NVec *out = nvec_nuevo();
+    uint8_t *fin = xmalloc(q->n + 1);
+    size_t peso = 0, desde = 0;
+#define V_(o) d[sitio(q, (o))]
+    for (size_t i = nodos->n; i-- > 0;) {
+        const Node *nd = &nodos->nodes[i];
+        if (g_lim_trozo) {
+            NVec uno = {.nodes = (Node *)nd, .n = 1};
+            size_t w = cuenta_nodos(&uno, g_lim_trozo);
+            if (peso && peso + w > g_lim_trozo) { cierra_trozo(q, out, desde, d, fin); peso = 0; }
+            if (!peso && w <= g_lim_trozo) { memcpy(fin, d, q->n); desde = out->n; }
+            if (w <= g_lim_trozo) peso += w;
+        }
+        Node nn = *nd;
+        Alcance al;
+        int lee = alcance_lee(nd, &al);
+        switch (nd->type) {
+        case N_SET:
+            if (!V_(nd->u.set.off)) break;
+            V_(nd->u.set.off) = 0;
+            nvec_push(out, nn);
+            break;
+        case N_ADD:
+            if (V_(nd->u.add.off)) nvec_push(out, nn);
+            break;
+        case N_OUT: V_(nd->u.outin.off) = 1; nvec_push(out, nn); break;
+        case N_IN: V_(nd->u.outin.off) = 0; nvec_push(out, nn); break;
+        case N_CARGA: V_(nd->u.outin.off - 2) = 1; nvec_push(out, nn); break;
+        case N_LIN: {
+            int64_t off = nd->u.lin.off;
+            Efecto *ef = xmalloc((nd->u.lin.nef + 1) * sizeof *ef);
+            size_t n = 0;
+            for (size_t k = 0; k < nd->u.lin.nef; k++)
+                if (V_(nd->u.lin.ef[k].dest)) ef[n++] = nd->u.lin.ef[k];
+            int cero = !nd->u.lin.queda && V_(off);
+            if (!n) {
+                free(ef);
+                if (cero) { pon_nodo(out, N_SET, off, 0); V_(off) = 0; }
+                break;
+            }
+            for (size_t k = 0; k < n; k++) if (ef[k].con_base) V_(ef[k].dest) = 0;
+            V_(off) = 1;
+            nn.u.lin.ef = ef; nn.u.lin.nef = n; nn.u.lin.queda = !cero;
+            nvec_push(out, nn);
+            break;
+        }
+        case N_IDX: {
+            int64_t off = nd->u.idx.off;
+            if (lee) {
+                if (!V_(off)) break;
+                despierta(q, d, &al, 1);
+            } else V_(off + (nd->u.idx.lado == 'I' ? -2 : 2)) = 1;
+            V_(off) = 1;
+            nvec_push(out, nn);
+            break;
+        }
+        case N_DYNOP:
+            if (lee) {
+                if (!V_(nd->u.op.oo)) break;
+                V_(nd->u.op.oo) = 0;
+                despierta(q, d, &al, 1);
+            } else V_(nd->u.op.oo) = 1;
+            V_(nd->u.op.io) = 1;
+            nvec_push(out, nn);
+            break;
+        case N_ARIT: {
+            int64_t kd = nd->u.op.kind;
+            int so = kd >= 10, sb = kd < 40;
+            if (!(so && V_(nd->u.op.oo)) && !(sb && V_(nd->u.op.bo))) break;
+            if (so) V_(nd->u.op.oo) = 0; 
+            if (sb) V_(nd->u.op.bo) = 0;
+            if (!so) V_(nd->u.op.oo) = 1;
+            V_(nd->u.op.io) = 1;
+            nvec_push(out, nn);
+            break;
+        }
+        case N_NUC: {
+            /* op.oo: casillas del marco que no hace falta poner a cero */
+            static const uint8_t ceros[N_NUCLEOS] = {14, 29, 9, 0, 5};
+            static const uint8_t datos[N_NUCLEOS] = {1, 98, 4, 1, 0};
+            int64_t m = nd->u.op.io, kd = nd->u.op.kind;
+            int c = ceros[kd], s = datos[kd], sirve = kd == NUC_LEE || kd == NUC_ESCRIBE;
+            for (int k = 0; k < 7; k++) if (s >> k & 1 && V_(m + k)) sirve = 1;
+            nn.u.op.oo = 0;
+            for (int k = 6; k >= 0; k--) {
+                if (!(c >> k & 1)) continue;
+                if (!V_(m + k)) nn.u.op.oo |= 1 << k;
+                else if (!sirve) { pon_nodo(out, N_SET, m + k, 0); V_(m + k) = 0; }
+            }
+            if (!sirve) break;
+            for (int k = 0; k < 7; k++) if ((c | s) >> k & 1) V_(m + k) = 0;
+            V_(m) = 1;
+            V_(m + (kd == NUC_LEE || kd == NUC_ESCRIBE ? 2 : 1)) = 1;
+            if (lee) despierta(q, d, &al, 1);
+            nvec_push(out, nn);
+            break;
+        }
+        case N_LOOP: {
+            int64_t off = nd->u.loop.off;
+            Cuerpo *h = cuerpo_de(nd->u.loop.body);
+            size_t *donde = xmalloc((h->n + 1) * sizeof *donde);
+            uint8_t *fuera = xmalloc(h->n + 1), *e = xmalloc(h->n + 1);
+            for (size_t k = 0; k < h->n; k++) { donde[k] = sitio(q, h->c[k]); fuera[k] = d[donde[k]]; }
+            memcpy(e, fuera, h->n);
+            size_t ic = sitio(h, off);
+            int esta = h->n && h->c[ic] == off;
+            if (esta) e[ic] = 1;
+            int una = acaba_en_cero(nd->u.loop.body, off);
+            const Vuelta *v;
+            for (;;) {
+                v = vivas(h, e);
+                if (una) break;
+                int cambia = 0;
+                for (size_t k = 0; k < h->n; k++)
+                    if (v->entra[k] && !e[k]) { e[k] = 1; cambia = 1; }
+                if (!cambia) break;
+            }
+            for (size_t k = 0; k < h->n; k++) d[donde[k]] = fuera[k] | v->entra[k];
+            despierta(q, d, h->l, h->nl);
+            V_(off) = 1;
+            nn.u.loop.body = v->out; nn.u.loop.h = h; nn.u.loop.fuera = fuera;
+            nn.u.loop.entra = v->entra;
+            nvec_push(out, nn);
+            free(donde); free(e);
+            break;
+        }
+        default: morir("puntero suelto");
+        }
+    }
+    if (peso) cierra_trozo(q, out, desde, d, fin);
+    free(fin);
+    for (size_t a = 0, b = out->ntz; a + 1 < b; a++) {
+        Trozo x = out->tz[a]; out->tz[a] = out->tz[--b]; out->tz[b] = x;
+    }
+    for (size_t k = 0; k < out->ntz; k++) {
+        size_t a = out->tz[k].a;
+        out->tz[k].a = out->n - out->tz[k].b; out->tz[k].b = out->n - a;
+    }
+    for (size_t a = 0, b = out->n; a + 1 < b; a++) {
+        Node x = out->nodes[a]; out->nodes[a] = out->nodes[--b]; out->nodes[b] = x;
+    }
+    return out;
+}
+
+static const Vuelta *vivas(Cuerpo *q, const uint8_t *sale) {
+    uint8_t *todas = NULL;
+    for (;;) {
+        for (Vuelta *v = q->vueltas; v; v = v->sig)
+            if (!memcmp(v->sale, sale, q->n)) { free(todas); return v; }
+        if (q->nvueltas < VERSIONES || todas) break;
+        sale = todas = xmalloc(q->n + 1);
+        memset(todas, 1, q->n);
+    }
+    Vuelta *v = xcalloc(1, sizeof *v);
+    v->sale = xmalloc(q->n + 1); memcpy(v->sale, sale, q->n);
+    v->entra = xmalloc(q->n + 1); memcpy(v->entra, sale, q->n);
+    v->out = vivas_vec(q, q->v, v->entra);
+    v->sig = q->vueltas; q->vueltas = v; q->nvueltas++;
+    free(todas);
+    return v;
+}
+
 static void acc(Emisor *e, int64_t o) {
     if (g_prom && iset_tiene(g_prom, o)) {
         fprintf(e->f, o < 0 ? "rn%lld" : "r%lld", (long long)(o < 0 ? -o : o));
@@ -1929,7 +2678,7 @@ static void acc(Emisor *e, int64_t o) {
     else fprintf(e->f, "p[%lld]", (long long)o);
 }
 
-typedef struct { const NVec *v; char *t; size_t n; uint32_t refs; } TSlot;
+typedef struct { const NVec *v; char *t; size_t n; uint64_t visto; uint32_t refs; int vueltas; } TSlot;
 static TSlot *g_ts; static size_t g_ts_cap, g_ts_n;
 static TSlot *ts_de(const NVec *v) {
     if (2 * (g_ts_n + 1) > g_ts_cap) {
@@ -1948,9 +2697,65 @@ static TSlot *ts_de(const NVec *v) {
     if (!g_ts[k].v) { g_ts[k].v = v; g_ts_n++; }
     return &g_ts[k];
 }
+/* Las plantillas de aritmética dejan su marco a cero.  Si a esas celdas nadie
+ * más las usa, ponerlas a cero no hace falta: siempre lo están.  Se cuenta con
+ * que ningún acceso indexado se sale de su tabla hasta caer en el marco. */
+static IntSet g_marcos, g_vivas;
+static int g_sin_marcos;
+/* Celdas del marco de una plantilla, por su tipo. */
+static int celdas_marco(int64_t tipo) {
+    int n = 7;
+    for (int k = 0; k < g_nplant; k++)
+        if (g_plant[k].tipo == (tipo < 0 ? 6 : tipo) && g_plant[k].celdas < n)
+            n = g_plant[k].celdas;
+    return n;
+}
+
+static void anota_marco(int64_t off, int64_t tipo) {
+    for (int k = celdas_marco(tipo); k--;) iset_add(&g_marcos, off + k);
+}
+static void mira_vivas(const Node *nd) {
+    switch (nd->type) {
+    case N_SET:
+        if (nd->u.set.v) iset_add(&g_vivas, nd->u.set.off);
+        break;
+    case N_ADD: case N_IN: case N_OUT: case N_CARGA:
+        iset_add(&g_vivas, nd->u.outin.off);
+        break;
+    case N_IDX:
+        for (int k = -2; k <= 2; k++) iset_add(&g_vivas, nd->u.idx.off + k);
+        break;
+    case N_ARIT:
+        iset_add(&g_vivas, nd->u.op.bo);
+        /* fallthrough */
+    case N_DYNOP:
+        iset_add(&g_vivas, nd->u.op.io);
+        iset_add(&g_vivas, nd->u.op.oo);
+        break;
+    case N_NUC:
+        for (int k = 0; k < 7; k++) iset_add(&g_vivas, nd->u.op.io + k);
+        break;
+    case N_LIN:
+        iset_add(&g_vivas, nd->u.lin.off);
+        for (size_t k = 0; k < nd->u.lin.nef; k++)
+            iset_add(&g_vivas, nd->u.lin.ef[k].dest);
+        break;
+    case N_LOOP:
+        iset_add(&g_vivas, nd->u.loop.off);
+        break;
+    default:
+        g_sin_marcos = 0;       /* puntero suelto: las celdas no son fijas */
+    }
+}
+static int sobra(const Node *nd) {
+    return g_sin_marcos && nd->type == N_SET && !nd->u.set.v &&
+           iset_tiene(&g_marcos, nd->u.set.off) &&
+           !iset_tiene(&g_vivas, nd->u.set.off);
+}
 static void cuenta_refs(const NVec *v) {
     for (size_t i = 0; i < v->n; i++) {
         const Node *nd = &v->nodes[i];
+        mira_vivas(nd);
         const NVec *b = nd->type == N_LOOP ? nd->u.loop.body : nd->type == N_DYN ? nd->u.dyn.body : NULL;
         if (b && ts_de(b)->refs++ == 0) cuenta_refs(b);
     }
@@ -1973,15 +2778,11 @@ static void emitir_cuerpo(Emisor *e, const NVec *v) {
     fwrite(s->t, 1, s->n, e->f);
 }
 
-static int cmp_i64(const void *a, const void *b) {
-    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
-    return (x > y) - (x < y);
-}
-
 static void emitir_nodos(Emisor *e, const NVec *nodos);
 
 static void emitir_region(Emisor *e, const NVec *v) {
     FILE *f = e->f;
+    const Node *nl = &v->nodes[0];      /* el bucle */
     Region r; memset(&r, 0, sizeof r);
     iset_init(&r.toca, 64); iset_init(&r.escribe, 64);
     mira_region(&r, v);
@@ -1991,48 +2792,102 @@ static void emitir_region(Emisor *e, const NVec *v) {
     for (size_t k = 0; k < r.toca.cap; k++)
         if (r.toca.used[k] && !alcanzable(&r, r.toca.keys[k])) c[n++] = r.toca.keys[k];
     qsort(c, n, sizeof *c, cmp_i64);
+    const IntSet *antes = g_prom;       /* las del trozo que la contiene */
     IntSet prom; iset_init(&prom, 64);
+    if (antes) {
+        size_t w = 0;
+        for (size_t k = 0; k < n; k++) if (!iset_tiene(antes, c[k])) c[w++] = c[k];
+        n = w;
+        for (size_t k = 0; k < antes->cap; k++) if (antes->used[k]) iset_add(&prom, antes->keys[k]);
+    }
     for (size_t k = 0; k < n; k++) iset_add(&prom, c[k]);
     const char *b = e->absoluto ? "tape" : "p";
     fputs("    {", f);
     for (size_t k = 0; k < n; k++) {
         fputs(" uint64_t ", f);
         g_prom = &prom; acc(e, c[k]); g_prom = NULL;
-        fprintf(f, " = %s[%lld];%s", b, (long long)c[k], k % 6 == 5 ? "\n" : "");
+        const Cuerpo *h = nl->u.loop.h;
+        size_t s = h && h->n ? sitio(h, c[k]) : 0;
+        if (h && h->n && h->c[s] == c[k] && c[k] != nl->u.loop.off && !nl->u.loop.entra[s])
+            fputs(" = 0;", f);          /* se escribe antes de leerse */
+        else fprintf(f, " = %s[%lld];", b, (long long)c[k]);
+        if (k % 6 == 5) fputs("\n", f);
     }
     fputs("\n", f);
-    g_prom = &prom;
+    g_prom = &prom; g_en_region = 1;
     emitir_nodos(e, v);
+    g_en_region = 0;
     for (size_t k = 0; k < n; k++) {
         if (!iset_tiene(&r.escribe, c[k])) continue;
+        if (nl->u.loop.fuera && c[k] != nl->u.loop.off) {
+            const Cuerpo *h = nl->u.loop.h;
+            size_t s = h->n ? sitio(h, c[k]) : 0;
+            if (h->n && h->c[s] == c[k] && !nl->u.loop.fuera[s]) continue;
+        }
         fprintf(f, "    %s[%lld] = ", b, (long long)c[k]);
         acc(e, c[k]);
         fputs(";\n", f);
     }
-    g_prom = NULL;
+    g_prom = antes;
     fputs("    }\n", f);
     iset_free(&prom); iset_free(&r.toca); iset_free(&r.escribe);
     free(r.a); free(c);
 }
 
-/* parte la lista en rachas que quepan en una región */
+/* ¿es un bucle de verdad, y no un «si» escrito como bucle? */
+static int da_vueltas(const Node *nd) {
+    TSlot *t = ts_de(nd->u.loop.body);
+    if (t->visto == (uint64_t)nd->u.loop.off + 1) return t->vueltas;
+    int r = !acaba_en_cero(nd->u.loop.body, nd->u.loop.off);
+    t = ts_de(nd->u.loop.body);
+    t->visto = (uint64_t)nd->u.loop.off + 1; t->vueltas = r;
+    return r;
+}
+
+/* Una región es el bucle más de fuera que quepa entero: se carga y se guarda
+ * una vez, no en cada vuelta.  Lo que se ejecuta una vez se queda en la cinta. */
 static void emitir_rec(Emisor *e, const NVec *nodos) {
-    if (g_prom || !g_lim_region) { emitir_nodos(e, nodos); return; }
-    size_t i = 0;
-    while (i < nodos->n) {
-        size_t j = i, t = 0;
-        int bucle = 0;
-        while (j < nodos->n) {
-            NVec uno = {&nodos->nodes[j], 1, 1};
-            size_t k = cuenta_nodos(&uno, g_lim_region);
-            if (t + k > g_lim_region) break;
-            t += k; bucle |= nodos->nodes[j].type == N_LOOP;
-            j++;
+    if (g_en_region || !g_lim_region) { emitir_nodos(e, nodos); return; }
+    const Trozo *t = nodos->tz, *tope = t + (g_prom ? 0 : nodos->ntz);
+    IntSet prom;
+    for (size_t i = 0; i < nodos->n; i++) {
+        if (t < tope && t->a == i) {
+            iset_init(&prom, 32);
+            fputs("    {", e->f);
+            for (size_t k = 0; k < t->n; k++) iset_add(&prom, t->c[k]);
+            for (size_t k = 0; k < t->n; k++) {
+                fputs(" uint64_t ", e->f);
+                g_prom = &prom; acc(e, t->c[k]); g_prom = NULL;
+                if (t->como[k] & CARGA) { fputs(" = ", e->f); acc(e, t->c[k]); }
+                else fputs(" = 0", e->f);
+                fputs(k % 6 == 5 ? ";\n" : ";", e->f);
+            }
+            fputs("\n", e->f);
+            g_prom = &prom;
         }
-        NVec racha = {&nodos->nodes[i], j > i ? j - i : 1, 0};
-        if (j > i && (bucle || t > 8)) emitir_region(e, &racha);
-        else emitir_nodos(e, &racha);
-        i += racha.n;
+        const Node *nd = &nodos->nodes[i];
+        NVec uno = {.nodes = (Node *)nd, .n = 1};
+        if (nd->type == N_LOOP && cuenta_nodos(&uno, g_lim_region) <= g_lim_region
+            && da_vueltas(nd)) {
+            /* no se carga nada si no va a entrar */
+            fputs("    while (", e->f);
+            acc(e, nd->u.loop.off);
+            fputs(") {\n", e->f);
+            emitir_region(e, &uno);
+            fputs("    }\n", e->f);
+        } else emitir_nodos(e, &uno);
+        if (t < tope && t->b == i + 1) {
+            g_prom = NULL;
+            for (size_t k = 0; k < t->n; k++) {
+                if (!(t->como[k] & GUARDA)) continue;
+                fputs("    ", e->f); acc(e, t->c[k]); fputs(" = ", e->f);
+                g_prom = &prom; acc(e, t->c[k]); g_prom = NULL;
+                fputs(";\n", e->f);
+            }
+            fputs("    }\n", e->f);
+            iset_free(&prom);
+            t++;
+        }
     }
 }
 
@@ -2058,6 +2913,7 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
             break;
         }
         case N_SET: {
+            if (sobra(nd)) break;
             char lit[64];
             formato_literal(nd->u.set.v & MASK, lit);
             fputs("    ", f);
@@ -2083,23 +2939,23 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
             int64_t m = nd->u.op.io;
 #define M_(k) (fputc(' ', f), acc(e, m + (k)))
 #define T_(t) fputs(t, f)
+#define Z_(k) do { if (!(nd->u.op.oo >> (k) & 1)) { M_(k); T_(" = 0;"); } } while (0)
             T_("    {");
             switch (nd->u.op.kind) {
             case NUC_MENOR:
                 M_(0); T_(" ="); M_(0); T_(" <"); M_(1); T_(";");
-                M_(1); T_(" ="); M_(2); T_(" ="); M_(3); T_(" = 0;");
+                Z_(1); Z_(2); Z_(3);
                 break;
             case NUC_DIV:
                 T_(" uint64_t n_ ="); M_(0); T_(", d_ ="); M_(1);
                 T_(", q_ = d_ ? n_ / d_ : 0, r_ = n_ - q_ * d_;");
                 M_(6); T_(" = q_;"); M_(5); T_(" = r_;");
                 M_(1); T_(" = d_ - r_;");
-                M_(0); T_(" ="); M_(2); T_(" ="); M_(3); T_(" ="); M_(4);
-                T_(" = 0;");
+                Z_(0); Z_(2); Z_(3); Z_(4);
                 break;
             case NUC_MUL:
                 M_(2); T_(" ="); M_(0); T_(" *"); M_(1); T_(";");
-                M_(0); T_(" ="); M_(3); T_(" = 0;");
+                Z_(0); Z_(3);
                 break;
             default:
                 /* fuera de la cinta se aborta; el carril T va a cero */
@@ -2112,8 +2968,7 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
                     T_(" if ("); M_(2); T_(") abort();"); M_(0);
                     fprintf(f, " = %s[%lld + 2 * i_];", b_, (long long)m + 1);
                 } else {
-                    T_(" uint64_t v_ ="); M_(2); T_(";"); M_(0); T_(" =");
-                    M_(2); T_(" = 0;");
+                    T_(" uint64_t v_ ="); M_(2); T_(";"); Z_(0); Z_(2);
                     fprintf(f, " %s[%lld + 2 * i_] = v_;", b_, (long long)m + 1);
                 }
                 }
@@ -2121,6 +2976,7 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
             }
             T_(" }\n");
 #undef M_
+#undef Z_
 #undef T_
             break;
         }
@@ -2255,16 +3111,20 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
                         fprintf(f, " = %s + %s;\n", lit, mul);
                     }
                 }
-                fputs("    ", f);
-                acc(e, off);
-                fputs(" = 0;\n", f);
+                if (!nd->u.lin.queda) {
+                    fputs("    ", f);
+                    acc(e, off);
+                    fputs(" = 0;\n", f);
+                }
             } else {
                 fputs("    { uint64_t v_ = ", f);
                 acc(e, off);
                 fputs(";\n", f);
-                fputs("      ", f);
-                acc(e, off);
-                fputs(" = 0;\n", f);
+                if (!nd->u.lin.queda) {
+                    fputs("      ", f);
+                    acc(e, off);
+                    fputs(" = 0;\n", f);
+                }
                 for (size_t k = 0; k < nef; k++) {
                     int64_t dest = ef[k].dest;
                     uint64_t coeff = ef[k].coeff & MASK;
@@ -2333,6 +3193,14 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
                 fputs("    ", f);
                 acc(e, o3); fputs(" = (", f); acc(e, o1);
                 fputs(" < ", f); acc(e, o2); fputs(") ? 1ULL : 0ULL;\n", f);
+            } else if (kind == 5) {
+                fputs("    ", f);
+                acc(e, o3); fputs(" = (", f); acc(e, o1);
+                fputs(" == ", f); acc(e, o2); fputs(") ? 1ULL : 0ULL;\n", f);
+            } else if (kind < 0) {
+                fputs("    ", f);
+                acc(e, o3); fputs(" = (", f); acc(e, o1);
+                fprintf(f, " == %lldULL) ? 1ULL : 0ULL;\n", (long long)(-1 - kind));
             } else if (kind == 3) {
                 fputs("    ", f);
                 acc(e, o3); fputs(" = (uint64_t)(((uint64_t)", f);
@@ -2365,11 +3233,13 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
                 fprintf(f, "%lld)", (long long)bo);
             }
             fputs("; uint64_t base_ = (b_ < 0) ? 0ULL : "
-                  "((uint64_t)b_ >= TAPE ? (uint64_t)(TAPE - 1) : (uint64_t)b_); "
-                  "uint64_t max_i_ = ((uint64_t)(TAPE - 1) - base_) / 2ULL; "
-                  "if (i_ > max_i_) i_ = max_i_; "
-                  "uint64_t pos_ = base_ + 2ULL * i_; ", f);
-            if (kind == 0) {
+                  "((uint64_t)b_ >= TAPE ? (uint64_t)(TAPE - 1) : (uint64_t)b_); ", f);
+            fputs(kind & 2 ? "uint64_t max_i_ = base_ / 2ULL; "
+                           : "uint64_t max_i_ = ((uint64_t)(TAPE - 1) - base_) / 2ULL; ", f);
+            fputs("if (i_ > max_i_) i_ = max_i_; ", f);
+            fputs(kind & 2 ? "uint64_t pos_ = base_ - 2ULL * i_; "
+                           : "uint64_t pos_ = base_ + 2ULL * i_; ", f);
+            if (!(kind & 1)) {
                 acc(e, oo);
                 fputs(" = tape[pos_]; }\n", f);
             } else {
@@ -2380,7 +3250,7 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
             break;
         }
         case N_LOOP: {
-            fputs(g_si && acaba_en_cero(nd->u.loop.body, nd->u.loop.off)
+            fputs(g_prom && !da_vueltas(nd)
                   ? "    if (" : "    while (", f);
             acc(e, nd->u.loop.off);
             fputs(") {\n", f);
@@ -2467,8 +3337,8 @@ int main(int argc, char **argv) {
     }
 
     int tiempos = getenv("BF2C_TIEMPOS") != NULL;
+    if (getenv("BF2C_TROZO")) g_lim_trozo = strtoull(getenv("BF2C_TROZO"), 0, 10);
     if (getenv("BF2C_REGION")) g_lim_region = strtoull(getenv("BF2C_REGION"), 0, 10);
-    if (getenv("BF2C_SI")) g_si = atoi(getenv("BF2C_SI"));
     double t0 = ahora_t();
     size_t n;
     uint8_t *buf;
@@ -2517,6 +3387,8 @@ int main(int argc, char **argv) {
     NVec *nodos;
     int64_t fin_off;
     t1 = ahora_t();
+    iset_init(&g_marcos, 16);
+    iset_init(&g_vivas, 1 << 16);
     bajar(seq, 0, &nodos, &fin_off);
     if (tiempos) fprintf(stderr, "bf2c: bajar %.2fs\n", ahora_t()-t1);
     Memo memo;
@@ -2524,6 +3396,21 @@ int main(int argc, char **argv) {
     t1 = ahora_t();
     NVec *opt = optimizar_ambito(nodos, 1, &memo);
     if (tiempos) fprintf(stderr, "bf2c: optimizar %.2fs (nodos %zu)\n", ahora_t()-t1, opt->n);
+
+    if (absoluto && !getenv("BF2C_NO_SABE")) {
+        t1 = ahora_t();
+        Cuerpo *q = cuerpo_de(opt);
+        Dato *cero = xcalloc(q->n + 1, sizeof *cero);
+        for (size_t k = 0; k < q->n; k++) cero[k].sabe = 1;     /* la cinta */
+        opt = conoce(q, cero)->out;
+        if (!getenv("BF2C_NO_VIVE")) {
+            q = cuerpo_de(opt);
+            uint8_t *nada = xcalloc(q->n + 1, 1);
+            opt = vivas(q, nada)->out;
+        }
+        if (tiempos) fprintf(stderr, "bf2c: conocer %.2fs (%zu cuerpos, %zu casillas)\n",
+                             ahora_t()-t1, g_cp_n, q->n);
+    }
 
     static char outbuf[1 << 20];
     setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
@@ -2575,6 +3462,7 @@ int main(int argc, char **argv) {
     if (!absoluto) fputs("    uint64_t *p = tape;\n", f);
     Emisor e = {absoluto, mas_uno, f};
     t1 = ahora_t();
+    g_sin_marcos = absoluto;
     cuenta_refs(opt);
     emitir_rec(&e, opt);
     if (tiempos) fprintf(stderr, "bf2c: emitir %.2fs\n", ahora_t()-t1);

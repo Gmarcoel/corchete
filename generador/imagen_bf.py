@@ -23,6 +23,7 @@ MAX_BLOQUES = 24            # bloques de un MCU
 
 S1, S2 = 1 << 21, 1 << 42   # carriles de verde y azul en las sumas
 P32, P48 = 1 << 32, 1 << 48
+N1, N2 = 1 << 11, 1 << 4    # los dos niveles de las tablas de Flate
 P17, P34 = 1 << 17, 1 << 34
 CERO4 = 0x8000800080008000  # cuatro coeficientes a cero
 DEC_UNO = 10 ** 8           # el 1 de /Decode, y el sesgo de sus valores
@@ -30,7 +31,10 @@ DEC_CERO = 1 << 40
 UNO = 1 << 28               # lado de la imagen en las coordenadas inversas
 SESGO_U = 1 << 60
 PRED = 1 << 20              # sesgo del predictor DC
+CACHE = 65_521              # colores generales recordados: clave y color
+COLORES = 1_000_000         # exactos; los demás, de cuatro en cuatro niveles
 
+CAJA = ('CX0', 'CY0', 'CX1', 'CY1')
 ENTRADAS = [
     'IMW', 'IMH', 'IMCS', 'IMBPC', 'IMNC',  # CS: 1 gris 2 RGB 3 CMYK 4 paleta 5 máscara
     'IMV0',                                 # máscara: /Decode invertido
@@ -47,9 +51,18 @@ ENTRADAS = [
     'IMCODN', 'IMPREDN', 'IMCOLN', 'IMCLSN', 'IMBPN', 'IMEARN',  # etapa que se apunta
     'IMCT',                                 # /ColorTransform + 1 (0 = no hay)
     'IMPASO',                               # 0 imagen, 1 su máscara
+    'IMGEN',                                # el color lo da `funcion_lee`
+    'IMGC',                                 # y es este: R + S1 G + S2 B
+    'IMZ',                                  # máscara que se pinta con un patrón
+    # lo que sale no es una imagen, sino un xref stream: anchos de los campos,
+    # lo que ocupa una entrada, tramos de /Index y lo que se suma al tipo
+    'IMXR', 'IXW0', 'IXW1', 'IXW2', 'IXL', 'IXNT', 'IXSU',
 ]
 SALIDAS = [
-    'IMPIDE',                       # hace falta otra ventana
+    'IMPIDE',                       # 1 hace falta otra ventana; 2 el color IMGK
+    'IMGK',                         # sus componentes, un octeto cada una
+    # la máscara de IMZ, como figura: su nivel de recorte (0 = no hay) y su caja
+    'IMZN', *('IMZ' + n for n in CAJA),
     'IMERR',                        # no se ha podido: que lo intente otro
     'IMHAY', 'IMHAYM',              # hay almacén de imagen y de máscara
 ]
@@ -59,7 +72,7 @@ INTERNAS = [
     'IMPRE', 'IMBPP', 'IMFA', 'IMFB', 'IMFT', 'IMC', 'IMN', 'IMACC',
     'IMI', 'IMJ', 'IMK', 'IMT', 'IMU', 'IMQ', 'IMA', 'IMB', 'IMP',
     'IMDX', 'IMDY',
-    'IMBITS', 'IMS', 'IMML', 'IMMD', 'IMBF', 'IMFE', 'IMSYM', 'IMLEN', 'IMDIST',
+    'IMBITS', 'IMS', 'IMML', 'IMPT', 'IMSUB', 'IMBF', 'IMFE', 'IMSYM', 'IMLEN', 'IMDIST',
     'IMLN0', 'IMMAX', 'IMR', 'IMBIT', 'IMHL', 'IMHD',
     'IMPW', 'IMPREV', 'IMNEXT', 'IMEAR',
     'IMFX', 'IMFY', 'IMDW', 'IMDH', 'IMALM', 'IMMXV', 'IMRN', 'IMREPS', 'IMCNT',
@@ -82,8 +95,15 @@ INTERNAS = [
     'IJAL', 'IJADO', 'IJSIG', 'IJM', 'IJB8', 'IJPL', 'IJACC', 'IJTOP',
     *('IJT%d' % k for k in range(64)),
     *('IJW%d' % k for k in range(8)),
+    # color general: fase (1 fila, 2 tabla), índice, destino, si se espera el
+    # color, cuántos van, sitio en la caché, fila lista y tablas por hacer
+    *('IMG' + c for c in 'EIJWMSFT'),
+    # xref: octetos de la entrada, objeto, cuántos quedan, tramo y cuentas
+    *('IX' + c for c in 'KNCITVUJF'),
 ]
 CELDAS = ENTRADAS + SALIDAS + INTERNAS
+if len(CELDAS) % 2:
+    CELDAS.append('IMPAR')
 
 ZIGZAG = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33,
           40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50,
@@ -103,7 +123,7 @@ class Imagen:
     """
 
     def __init__(self, pintor, base, tam, sec, tam_sec, alm, tam_alm, coe,
-                 tam_coe):
+                 tam_coe, xref=None):
         self.pin, self.e = pintor, pintor.e
         c = base
 
@@ -114,8 +134,8 @@ class Imagen:
             return a
         self.FUE = zona(VENTANA + MARGEN + 64)
         self.ETA = zona(MAX_ETAPAS * 8 + 8)
-        self.LIT = zona(1 << 15)
-        self.DST = zona(1 << 15)
+        self.LIT = zona(N1 + 288 * N2)
+        self.DST = zona(N1 + 32 * N2)
         self.LARG = zona(480)
         self.LEXT = zona(32)
         self.DEXT = zona(32)
@@ -131,6 +151,8 @@ class Imagen:
         #                                 el barrido, avance por MCU y por fila
         self.BL = zona(MAX_BLOQUES * 4)     # componente, sitio, paso, coeficientes
         self.POT = zona(17)
+        self.xref = xref                # sus tablas: tramos, valores y tipos
+        self.XFI = zona(32)
         self.CAR = zona(4)              # carriles de una celda de coeficientes
         self.PALE = zona(768)
         self.IFIN = c
@@ -149,7 +171,8 @@ class Imagen:
         assert c <= base + tam, 'poca arena'
         self.SEC, self.SECFIN = sec, sec + tam_sec
         self.ALM, self.ALMFIN = alm, alm + tam_alm
-        self.COE, self.COEFIN = coe, coe + tam_coe
+        self.COE, self.COEFIN = coe, coe + tam_coe - 2 * CACHE
+        self.CAC = self.COEFIN
 
     # --- utilidades ---
     def _bucle(self, i, n, cuerpo, paso=1):
@@ -167,7 +190,7 @@ class Imagen:
     def empieza(self):
         """Antes de apuntar etapas"""
         e = self.e
-        for n in ('IMNET', 'IMERR', 'IMPIDE', 'IMDIR', 'IMCT', 'IMNK'):
+        for n in ('IMNET', 'IMERR', 'IMPIDE', 'IMDIR', 'IMCT', 'IMNK', 'IMGEN', 'IMXR'):
             e.pon(n, 0)
 
     def sin_etapas(self):
@@ -211,6 +234,10 @@ class Imagen:
         e.pon('IMSP', self.SEC)
         e.pon('IMYCC', 0)
         self._coef_a_cero()
+        for n in 'EWMFT':
+            e.pon('IMG' + n, 0)
+        e.si(e.IMGEN, lambda: self._bucle(
+            'IMI', CACHE, lambda: e.escribe(e.IMI * 2 + self.CAC, 0)))
         for n in ('IMHAYM', 'IMHAY'):
             e.si(igual(e.IMPASO, 1 if n == 'IMHAYM' else 0),
                  lambda n=n: e.pon(n, 0))
@@ -402,21 +429,26 @@ class Imagen:
                               lambda: e.pon('IMTOPE', 0),
                               lambda: e.pon('IMTOPE', e.IMLFIN - MARGEN)))
         tope()
+        e.si(e.IMGW, self._color_dado)
 
         # La vuelta decide un paso y lo da al mismo nivel, para no anidar.
         # 1..9 decodifica (código + 1), 10 fila, 11 fin, 12 línea de JPEG,
-        # 13 el JPEG ya tiene todos los coeficientes
+        # 13 el JPEG ya tiene todos los coeficientes, 14 colores por convertir
         def vuelta():
             # preparar la fila en cuanto se sepa qué viene
             e.si((1 - e.IMLISTO) * ((1 - igual(e.IMCOD, 8)) + e.IJSC),
                  self._prepara_filas)
+            e.si(e.IMGT, self._tablas_color)
             e.pon('IMDAR', 0)
-            e.si(e.IMERR, lambda: e.pon('IMSI', 0), decide)
+            e.si(e.IMERR, lambda: e.pon('IMSI', 0), lambda: e.si(
+                e.IMGE, lambda: e.pon('IMDAR', 14), decide))
             for cod, f in ((1, self._flate), (8, self._jpeg), (5, self._lzw),
                            (3, self._a85), (2, self._hexa), (4, self._rl),
                            (0, self._crudo)):
                 e.si(igual(e.IMDAR, cod + 1), f)
             e.si(igual(e.IMDAR, 10), self._fila)
+            e.si(igual(e.IMDAR, 14), self._convierte)
+            e.si(e.IMGF, self._acaba_fila)
             e.si(igual(e.IMDAR, 11), acaba)
             e.si(igual(e.IMDAR, 12), self._linea_jpeg)
             e.si(igual(e.IMDAR, 13), self._empieza_salida)
@@ -462,7 +494,8 @@ class Imagen:
                     e.mientras(e.IMVP < e.IMRP + e.IMROWL, lambda: (
                         e.escribe(e.IMVP, 0), e.pon('IMVP', e.IMVP + 1)))
                     e.pon('IMLN', e.IMVP)
-                e.si(e.IMULT, completa, lambda: e.pon('IMROWL', e.IMU))
+                e.si(e.IMULT * (1 - e.IMXR), completa,
+                     lambda: e.pon('IMROWL', e.IMU))
 
             def fin():
                 def otra():
@@ -482,7 +515,7 @@ class Imagen:
                 def ya():
                     # filas de un bloque a medias (datos cortados)
                     e.si(e.IMRN, self._saca_fila)
-                    self._cierra()
+                    e.si(1 - e.IMXR, self._cierra)
                     e.pon('IMSI', 0)
                 e.si(e.IMULT, ya, otra)
             e.si(e.IMN * (igual(e.IMCOD, 3) + igual(e.IMCOD, 2)), suelta,
@@ -750,6 +783,102 @@ class Imagen:
             e.pon('IMS', e.IMS // e.IMP)
         e.si(e.IMP, gasta, lambda: (e.pon('IMFIN', 1), e.pon('IMFE', 4)))
 
+    def _llena4(self):
+        """Al menos 31 bits en IMBITS, de cuatro octetos en cuatro"""
+        e = self.e
+
+        # sin saltos: cuando toca es imprevisible
+        e.pon('IMC', e.IMS < 1 << 31)
+        v = e.lee(e.IMLP + 3)
+        for k in (2, 1, 0):
+            v = v * 256 + e.lee(e.IMLP + k)
+        e.pon('IMBITS', v * e.IMC * e.IMS + e.IMBITS)
+        e.pon('IMS', (e.IMC * (P32 - 1) + 1) * e.IMS)
+        e.pon('IMLP', e.IMC * 4 + e.IMLP)
+
+    def _dos_niveles(self, larg, n, tabla, valor):
+        """Tabla de N1 entradas y, para los códigos más largos, otras de N2.
+
+        Entrada: 2^largo + 2^16 · 2^(largo + bits extra) + 2^48 · valor, o
+        2^16 · la tabla donde seguir.  `valor` deja en IMT 2^16 · valor +
+        2^(bits extra) del símbolo IMI.
+        """
+        e = self.e
+        e.pon('IMMAX', 0)
+        self._bucle('IMI', n, lambda: (
+            e.pon('IMT', e.lee(e.IMI + larg)),
+            e.si(e.IMMAX < e.IMT, lambda: e.pon('IMMAX', e.IMT))))
+        self._bucle('IMI', ex(N1), lambda: e.escribe(e.IMI + tabla, 0))
+        e.pon('IMSUB', tabla + N1)
+        e.pon('IMR', 0)         # código, con los bits del revés
+        e.pon('IMK', 1)         # largo
+        e.pon('IMP', 2)         # 2^largo
+
+        def corto():
+            e.pon('IMJ', e.IMR)
+            e.mientras(e.IMJ < N1, lambda: (
+                e.escribe(e.IMJ + tabla, e.IMT),
+                e.pon('IMJ', e.IMJ + e.IMP)))
+
+        def largo():
+            e.pon('IMQ', e.IMR % N1 + tabla)
+            e.pon('IMU', e.lee(e.IMQ))
+
+            def nueva():
+                e.pon('IMU', e.IMSUB * 65536)
+                e.escribe(e.IMQ, e.IMU)
+                for k in range(N2):
+                    e.escribe(e.IMSUB + k, 0)
+                e.pon('IMSUB', e.IMSUB + N2)
+            e.si(1 - (0 < e.IMU), nueva)
+
+            def llena():
+                e.pon('IMU', e.IMU // 65536)
+                e.pon('IMJ', e.IMR // N1)
+                e.mientras(e.IMJ < N2, lambda: (
+                    e.escribe(e.IMJ + e.IMU, e.IMT),
+                    e.pon('IMJ', e.IMJ + e.IMP // N1)))
+            # si no, sobran códigos: el fichero está mal
+            e.si(1 - (0 < e.IMU % 65536), llena)
+
+        def de_largo():
+            def suyo():
+                valor()
+                e.pon('IMU', e.IMT % 65536)
+                e.pon('IMU', e.IMU + igual(e.IMU, 0))
+                e.pon('IMT', (e.IMT // 65536 * P32 + e.IMU * e.IMP) * 65536
+                      + e.IMP)
+                e.si(e.IMP <= N1, corto, largo)
+                # siguiente código: suma uno por el bit de más peso
+                e.pon('IMBIT', e.IMP // 2)
+                e.mientras(e.IMBIT * (e.IMR // (e.IMBIT + (1 - (0 < e.IMBIT)))
+                                      % 2), lambda: (
+                    e.pon('IMR', e.IMR - e.IMBIT),
+                    e.pon('IMBIT', e.IMBIT // 2)))
+                e.pon('IMR', e.IMR + e.IMBIT)
+            self._bucle('IMI', n, lambda: e.si(
+                igual(e.lee(e.IMI + larg), e.IMK), suyo))
+            e.pon('IMK', e.IMK + 1)
+            e.pon('IMP', e.IMP * 2)
+        e.mientras(e.IMK <= e.IMMAX, de_largo)
+
+    def _valor(self, d, tabla, malo):
+        """d = valor del código que viene más sus bits extra; `malo` si no existe"""
+        e = self.e
+        e.pon('IMT', e.lee(e.IMBITS % N1 + tabla))
+        e.pon('IMP', e.IMT % 65536)
+
+        def raro():
+            e.si(e.IMT, lambda: e.pon(
+                'IMT', e.lee(e.IMBITS // N1 % N2 + e.IMT // 65536)))
+            e.si(1 - (0 < e.IMT), lambda: e.pon('IMT', malo * P48 + 65537))
+            e.pon('IMP', e.IMT % 65536)
+        e.si(1 - (0 < e.IMP), raro)
+        e.pon('IMPT', e.IMT // 65536 % P32)
+        e.pon(d, e.IMT // P48 + e.IMBITS % e.IMPT // e.IMP)
+        e.pon('IMBITS', e.IMBITS // e.IMPT)
+        e.pon('IMS', e.IMS // e.IMPT)
+
     def _flate(self):
         """IMFE: 0 cabecera zlib, 1 bloque nuevo, 2 comprimido, 3 sin comprimir,
         4 error; 5 a 8 la cabecera de cada clase de bloque y 9 sus tablas"""
@@ -853,8 +982,13 @@ class Imagen:
             e.si(1 - e.IMFIN, lambda: e.pon('IMFE', 9))
 
         def tablas():
-            self._huffman(self.LARG, e.IMHL, self.LIT, 'IMML')
-            self._huffman(self.LARG + 288, 32, self.DST, 'IMMD')
+            # literales, 256 el fin y desde 512 los largos de copia
+            self._dos_niveles(self.LARG, e.IMHL, self.LIT, lambda: e.si(
+                e.IMI < 257, lambda: e.pon('IMT', e.IMI * 65536 + 1),
+                lambda: e.pon('IMT', e.lee(e.IMI + (self.LEXT - 257))
+                              + 512 * 65536)))
+            self._dos_niveles(self.LARG + 288, 32, self.DST, lambda: e.pon(
+                'IMT', e.lee(e.IMI + self.DEXT)))
             e.pon('IMFE', 2)
 
         def guardados():
@@ -870,53 +1004,41 @@ class Imagen:
             e.si(e.IMBF, lambda: e.pon('IMFIN', 1))
 
         def simbolo():
-            self._llena()
-            self._codigo('IMSYM', self.LIT, 'IMML')
+            self._llena4()
+            self._valor('IMSYM', self.LIT, 257)
 
             def literal():
                 e.escribe(e.IMVP, e.IMSYM)
                 e.pon('IMVP', e.IMVP + 1)
                 e.pon('IMLN', e.IMVP)
 
-            def copia():
-                e.pon('IMT', e.lee(e.IMSYM + (self.LEXT - 257)))
-                e.pon('IMP', e.IMT % 65536)
-                e.pon('IMLEN', e.IMT // 65536 + e.IMBITS % e.IMP)
-                e.pon('IMBITS', e.IMBITS // e.IMP)
-                e.pon('IMS', e.IMS // e.IMP)
-                self._codigo('IMSYM', self.DST, 'IMMD')
+            def mal():
+                e.pon('IMFIN', 1)
+                e.pon('IMFE', 4)
 
-                def dist():
-                    e.pon('IMT', e.lee(e.IMSYM + self.DEXT))
-                    e.pon('IMP', e.IMT % 65536)
-                    e.pon('IMDIST', e.IMT // 65536 + e.IMBITS % e.IMP)
-                    e.pon('IMBITS', e.IMBITS // e.IMP)
-                    e.pon('IMS', e.IMS // e.IMP)
-                    e.si(e.IMVP < e.IMDIST + self.TRAB, lambda: (
-                        e.pon('IMFIN', 1), e.pon('IMFE', 4)), traslada)
-                e.si(e.IMP * (e.IMSYM < 30), dist, lambda: (
-                    e.pon('IMFIN', 1), e.pon('IMFE', 4)))
+            def copia():
+                self._llena4()
+                self._valor('IMDIST', self.DST, 0)
+                e.si(e.IMDIST * (e.IMDIST + self.TRAB <= e.IMVP), traslada, mal)
 
             def traslada():
                 e.pon('IMQ', e.IMVP - e.IMDIST)
+                e.pon('IMLEN', e.IMSYM - 512)
 
+                # de ocho en ocho: lo que sobre lo pisa lo siguiente
                 def ocho():
                     for k in range(8):
                         e.escribe(e.IMVP + k, e.lee(e.IMQ + k))
-                    e.pon('IMVP', e.IMVP + 8)
-                    e.pon('IMQ', e.IMQ + 8)
-                    e.pon('IMLEN', e.IMLEN - 8)
-                e.mientras(ex(7) < e.IMLEN, ocho)
-                e.mientras(e.IMLEN, lambda: (
-                    e.escribe(e.IMVP, e.lee(e.IMQ)),
-                    e.pon('IMVP', e.IMVP + 1), e.pon('IMQ', e.IMQ + 1),
-                    e.pon('IMLEN', e.IMLEN - 1)))
+                ocho()
+                e.mientras(ex(8) < e.IMLEN, lambda: (
+                    e.pon('IMVP', e.IMVP + 8), e.pon('IMQ', e.IMQ + 8),
+                    e.pon('IMLEN', e.IMLEN - 8), ocho()))
+                e.pon('IMVP', e.IMVP + e.IMLEN)
                 e.si(1 - igual(e.IMDIST, e.IMROWL),
                      lambda: e.pon('IMLN', e.IMVP))
-            e.si(e.IMP, lambda: e.si(e.IMSYM < 256, literal, lambda: e.si(
-                igual(e.IMSYM, 256), acaba_bloque, lambda: e.si(
-                    e.IMSYM < 286, copia, lambda: (
-                        e.pon('IMFIN', 1), e.pon('IMFE', 4))))))
+            e.si(e.IMSYM < 256, literal, lambda: e.si(
+                ex(514) < e.IMSYM, copia, lambda: e.si(
+                    igual(e.IMSYM, 256), acaba_bloque, mal)))
         e.si(igual(e.IMFE, 0), zlib)
         e.si(igual(e.IMFE, 1), bloque)
         e.si(igual(e.IMFE, 5), guardado)
@@ -976,11 +1098,16 @@ class Imagen:
                     e.pon('IMCNT', e.IMSP)
                 e.si(1 - igual(e.IMT, e.IMU), aparte)
             e.si(ex(1) < e.IMPRE, pred)
-            e.si(e.IMULT * (1 - e.IMERR), self._tablas_color)
+            # la tabla de un color general de una componente, antes
+            e.si(e.IMGEN * igual(e.IMNC, 1), lambda: (
+                e.pon('IMGE', 2), e.pon('IMGI', 0),
+                e.pon('IMPAL', self.PALE), e.pon('IMHIV', 255)),
+                lambda: e.pon('IMGT', 1))
         # dimensiones absurdas: no se multiplica con ellas
         e.si((ex(MAX_FILA) < e.IMCOLN) + (ex(64) < e.IMCLSN)
              + (ex(16) < e.IMBPN), lambda: e.pon('IMERR', 1))
-        e.si(1 - e.IMERR, lambda: e.si(e.IMULT, ultima, intermedia))
+        e.si(1 - e.IMERR, lambda: e.si(
+            e.IMULT * (1 - e.IMXR), ultima, intermedia))
         e.si(ex(MAX_FILA) < e.IMROWL, lambda: e.pon('IMERR', 1))
         e.si(igual(e.IMROWL, 0), lambda: e.pon('IMERR', 1))
         e.pon('IMVT', e.IMRP + e.IMROWL)
@@ -1050,6 +1177,7 @@ class Imagen:
 
     def _tablas_color(self):
         e = self.e
+        e.pon('IMGT', 0)
         e.pon('IMMXV', 255)
         e.si(e.IMBPC < 8, lambda: e.pon(
             'IMMXV', e.lee(e.IMBPC + self.POT) - 1))
@@ -1135,19 +1263,173 @@ class Imagen:
             def nueva():
                 self._acumula_filas()
                 e.si(1 - igual(e.IMBPC, 8), self._desempaqueta)
-                e.si(igual(e.IMNC, 4), self._cmyk)
-                self._reduce()
+
+                def general():
+                    e.pon('IMGE', 1)
+                    e.pon('IMGF', 0)
+                    e.pon('IMGI', 0)
+                    e.pon('IMGJ', self.MUE)
+                e.si(e.IMGEN * (ex(1) < e.IMNC), general,
+                     lambda: e.si(igual(e.IMNC, 4), self._cmyk))
+            e.pon('IMGF', 1 + e.IMK)
             e.si(e.IMK, lambda: None, nueva)
-            e.pon('IMREPS', e.IMREPS + 1)
-            e.pon('IMRN', e.IMRN + 1)
-            e.pon('IMFILY', e.IMFILY + 1)
-            e.si(igual(e.IMRN, e.IMFY) + igual(e.IMFILY, e.IMH),
-                 self._saca_fila)
-            e.si(e.IMH <= e.IMFILY, lambda: (
-                e.pon('IMFIN', 1), e.pon('IMVP', e.IMRP + e.IMROWL),
-                e.pon('IJLINS', 0), e.pon('IMN', 0)))
-        e.si(e.IMULT, a_imagen, a_sec)
+        e.si(e.IMULT * (1 - e.IMXR), a_imagen, lambda: (
+            e.si(e.IMXR, self._a_xref, a_sec),
+            e.pon('IMRP', e.IMRP + e.IMROWL)))
+
+    # --- xref stream ---
+    def empieza_xref(self):
+        e = self.e
+        e.pon('IMXR', 1)
+        e.pon('IMBPC', 8)
+        e.pon('IXK', 0)
+        e.pon('IXI', 0)
+        self._tramo_xref()
+
+    def _tramo_xref(self):
+        """IXN, IXC = primer objeto y cuántos, del siguiente tramo que tenga"""
+        e = self.e
+        tramos, cuantos = self.xref['tramos']
+        e.pon('IXC', 0)
+        e.mientras(igual(e.IXC, 0) * (e.IXI < e.IXNT), lambda: (
+            e.pon('IXN', e.lee(e.IXI + tramos)),
+            e.pon('IXC', e.lee(e.IXI + (tramos + cuantos))),
+            e.pon('IXI', e.IXI + 1)))
+
+    def _a_xref(self):
+        """La fila son entradas, que pueden empezar en una y acabar en otra"""
+        def uno():
+            e = self.e
+            e.escribe(e.IXK + self.XFI, e.lee(e.IMQP + e.IMI))
+            e.pon('IXK', e.IXK + 1)
+            e.si(e.IXL <= e.IXK, self._entrada_xref)
+        self._bucle('IMI', self.e.IMNN, uno)
+
+    def _entrada_xref(self):
+        """Las secciones van de la más nueva a la más vieja: solo se escribe el
+        objeto que aún no está en la tabla.  Tipo 1, en su posición; 2, libre;
+        3 + índice, en un flujo de objetos."""
+        e = self.e
+        x = self.xref
+        e.pon('IXK', 0)
+        e.pon('IXJ', self.XFI)
+
+        def campo(n):
+            e.pon('IXV', 0)
+            e.pon('IXU', getattr(e, n))
+            e.mientras(e.IXU, lambda: (
+                e.pon('IXV', e.IXV * 256 + e.lee(e.IXJ)),
+                e.pon('IXJ', e.IXJ + 1), e.pon('IXU', e.IXU - 1)))
+        campo('IXW0')
+        e.si(igual(e.IXW0, 0), lambda: e.pon('IXV', 1))
+        e.pon('IXT', e.IXV)
+        campo('IXW1')
+        e.pon('IXF', e.IXV)
+        campo('IXW2')
+
+        def nueva():
+            e.pon('IXV', igual(e.IXT, 2) * (e.IXV + 3) + igual(e.IXT, 1)
+                  + igual(e.IXT, 0) * 2)
+            e.si(e.IXV, lambda: e.pon('IXV', e.IXV + e.IXSU))
+            e.escribe(e.IXN + x['tipo'], e.IXV)
+            e.escribe(e.IXN + x['valor'], e.IXF)
+
+        def suya():
+            e.si(e.IXN < x['max'], lambda: e.si(
+                igual(e.lee(e.IXN + x['tipo']), 0), nueva))
+            e.pon('IXN', e.IXN + 1)
+            e.pon('IXC', e.IXC - 1)
+            e.si(igual(e.IXC, 0), self._tramo_xref)
+        e.si(e.IXC, suya)
+
+    def _acaba_fila(self):
+        """Reduce la fila de IMQP, salvo que IMGF = 2, y la da por consumida"""
+        e = self.e
+        e.si(igual(e.IMGF, 1), self._reduce)
+        e.pon('IMGF', 0)
+        e.pon('IMREPS', e.IMREPS + 1)
+        e.pon('IMRN', e.IMRN + 1)
+        e.pon('IMFILY', e.IMFILY + 1)
+        e.si(igual(e.IMRN, e.IMFY) + igual(e.IMFILY, e.IMH),
+             self._saca_fila)
+        e.si(e.IMH <= e.IMFILY, lambda: (
+            e.pon('IMFIN', 1), e.pon('IMVP', e.IMRP + e.IMROWL),
+            e.pon('IJLINS', 0), e.pon('IMN', 0)))
         e.pon('IMRP', e.IMRP + e.IMROWL)
+
+    # --- color general: lo calcula quien llama, de uno en uno ---
+    def _convierte(self):
+        """Pasa la fila de IMQP a un color por celda en MUE, o llena la paleta.
+        Lo que no esté en la caché se pide con IMPIDE = 2."""
+        e = self.e
+
+        def pide():
+            e.pon('IMGW', 1)
+            e.pon('IMPIDE', 2)
+            e.pon('IMSI', 0)
+
+        def tabla():
+            e.pon('IMGK', e.IMGI)
+            e.pon('IMT', 256)
+            e.si(e.IMBPC < 8, lambda: e.pon('IMT', e.lee(e.IMBPC + self.POT)))
+            e.si(e.IMGI < e.IMT, pide, lambda: (
+                e.pon('IMGE', 0), e.pon('IMGT', 1)))
+
+        def pixel():
+            def ycc():
+                for k, c in enumerate(('IMCR', 'IMCG', 'IMCB')):
+                    e.pon(c, e.lee(e.IMQP + k))
+                self._a_rgb()
+                for k, c in enumerate(('IMCR', 'IMCG', 'IMCB')):
+                    e.si(igual(e.IMNC, 4), lambda c=c: (
+                        e.pon('IMT', 255 - getattr(e, c)), e.pon(c, e.IMT)))
+                    e.escribe(e.IMQP + k, getattr(e, c))
+            e.si(e.IMYCC, ycc)
+            e.pon('IMGK', 0)
+            e.pon('IMK', e.IMNC)
+
+            def comp():
+                e.pon('IMT', e.lee(e.IMQP))
+                e.si(ex(COLORES) < e.IMGM, lambda: e.pon(
+                    'IMT', e.IMT // 4 * 4 + e.IMT // 64))
+                e.pon('IMGK', e.IMGK * 256 + e.IMT)
+                e.pon('IMQP', e.IMQP + 1)
+                e.pon('IMK', e.IMK - 1)
+            e.mientras(e.IMK, comp)
+            e.pon('IMGS', e.IMGK % CACHE * 2 + self.CAC)
+            e.si(igual(e.lee(e.IMGS), e.IMGK + 1), lambda: (
+                e.escribe(e.IMGJ, e.lee(e.IMGS + 1)),
+                e.pon('IMGJ', e.IMGJ + 1), e.pon('IMGI', e.IMGI + 1)), pide)
+
+        def fila():
+            e.mientras((e.IMGI < e.IMW) * (1 - e.IMGW), pixel)
+
+            def acaba():
+                e.pon('IMGE', 0)
+                e.pon('IMGF', 1)
+                e.pon('IMQP', self.MUE)
+            e.si(1 - e.IMGW, acaba)
+        e.si(igual(e.IMGE, 2), tabla, fila)
+
+    def _color_dado(self):
+        """IMGC es el color que se había pedido"""
+        e = self.e
+        e.pon('IMGW', 0)
+
+        def tabla():
+            e.pon('IMQ', e.IMGI * 3 + self.PALE)
+            e.escribe(e.IMQ, e.IMGC % S1)
+            e.escribe(e.IMQ + 1, e.IMGC // S1 % S1)
+            e.escribe(e.IMQ + 2, e.IMGC // S2)
+
+        def fila():
+            e.escribe(e.IMGS, e.IMGK + 1)
+            e.escribe(e.IMGS + 1, e.IMGC)
+            e.escribe(e.IMGJ, e.IMGC)
+            e.pon('IMGJ', e.IMGJ + 1)
+            e.pon('IMGM', e.IMGM + 1)
+        e.si(igual(e.IMGE, 2), tabla, fila)
+        e.pon('IMGI', e.IMGI + 1)
 
     def _igual_que_antes(self):
         """IMK = 1 si los IMNN octetos de IMQP son los de la fila anterior"""
@@ -1383,9 +1665,11 @@ class Imagen:
                 e.escribe(e.IMD + self.RN, e.IMA)
                 e.pon('IMD', e.IMD + 1)
             e.mientras(e.IMD < e.IMDW, columna)
-        e.si(e.IMNK, con_clave, lambda: e.si(
-            igual(e.IMNC, 1), uno, lambda: e.si(
-                e.IMID + igual(e.IMNC, 4), directo, tablas)))
+        ya = bloque(1, q)
+        e.si(e.IMGEN * (ex(1) < e.IMNC), ya, lambda: e.si(
+            e.IMNK, con_clave, lambda: e.si(
+                igual(e.IMNC, 1), uno, lambda: e.si(
+                    e.IMID + igual(e.IMNC, 4), directo, tablas))))
 
     def _acumula_filas(self):
         """AC += RS * veces que ha salido la fila"""
@@ -1427,7 +1711,7 @@ class Imagen:
                         self._decode(k, getattr(e, c), ex(255), 255),
                         e.si(ex(255) < e.IMDX, lambda: e.pon('IMDX', 255)),
                         e.pon(c, e.IMDX)))
-            e.si(e.IMYCC * igual(e.IMNC, 3), ycc)
+            e.si(e.IMYCC * igual(e.IMNC, 3) * (1 - e.IMGEN), ycc)
             e.pon('IMA', 255)
 
             def clave():
@@ -1599,6 +1883,7 @@ class Imagen:
                 e.pon('IMT', e.IJMX * e.IMA)
                 e.escribe(e.IMJ + 1, e.IMT)
                 e.pon('IJBC', e.IMT * e.IJMF * e.IMB * 16 + e.IJBC)
+                e.pon('IMP', e.IMT * e.IMB * 64 + e.IMP)
                 # si va solo en un barrido no trae los bloques de relleno
                 e.escribe(e.IMJ + 2, (e.IMW * e.IMA + e.IJHM * 8 - 1)
                           // (e.IJHM * 8))
@@ -1611,9 +1896,13 @@ class Imagen:
                 e.pon('IJMX', (e.IMW + e.IJHM * 8 - 1) // (e.IJHM * 8))
                 e.pon('IJMF', (e.IMH + e.IJVM * 8 - 1) // (e.IJVM * 8))
                 e.pon('IJBC', self.COE)
+                e.pon('IMP', 0)             # celdas de los planos
                 self._bucle('IMI', e.IJNC, coeficientes)
                 # sin sitio para ellos, del progresivo solo se ve el primer DC
-                e.si(e.IJPRO * (ex(self.COEFIN) < e.IJBC) + (e.IMPXU * 8 <= e.IMW) * (e.IMPXV * 8 <= e.IMH),
+                # y si una fila de MCU no cabe entera, lo mismo
+                e.si(e.IJPRO * (ex(self.COEFIN) < e.IJBC)
+                     + (ex(self.LINEA - self.PLA) < e.IMP)
+                     + (e.IMPXU * 8 <= e.IMW) * (e.IMPXV * 8 <= e.IMH),
                      lambda: e.pon('IJB8', 1))
                 e.pon('IMP', self.PLA)
 
@@ -1625,6 +1914,8 @@ class Imagen:
                     e.pon('IMP', e.IMT * e.lee(e.IMQ + 1) * e.IJB8 + e.IMP)
                 self._bucle('IMI', e.IJNC, plano)
                 e.si(ex(self.LINEA) < e.IMP, mal)
+                # las componentes no son las del espacio de color
+                e.si(e.IMGEN * (1 - igual(e.IMNC, e.IJNC)), mal)
                 # con la escala, la imagen que se ve es la de los DC
                 e.si(igual(e.IJB8, 1), lambda: (
                     e.pon('IMEXU', e.IMW * 32), e.pon('IMEXV', e.IMH * 32),
@@ -1744,13 +2035,16 @@ class Imagen:
                         e.IMJ * e.lee(e.IMP + 1) + e.IMK) * 16 + e.lee(e.IMP))
                     e.pon('IJNB', e.IJNB + 1)
                 self._bucle('IMK', e.lee(e.IMQ), ancho)
-            si = e.IJNB <= MAX_BLOQUES - 16
+            # la norma permite 10 bloques; aquí caben 8 y los de otra más
+            def pone():
+                e.si(ex(MAX_BLOQUES - 16) < e.IJNB,
+                     lambda: (e.pon('IMERR', 1), e.pon('IMFIN', 1)),
+                     lambda: self._bucle('IMJ', e.lee(e.IMQ + 1), alto))
             if solo:
-                si = si * e.lee(e.IMP + 5)
-            e.si(si, lambda: self._bucle('IMJ', e.lee(e.IMQ + 1), alto))
+                e.si(e.lee(e.IMP + 5), pone)
+            else:
+                pone()
         self._bucle('IMI', e.IJNC, bloques)
-        e.si(ex(MAX_BLOQUES - 16) < e.IJNB, lambda: (
-            e.pon('IMERR', 1), e.pon('IMFIN', 1), e.pon('IJNB', 0)))
 
     def _reinicia_entropia(self):
         e = self.e
@@ -2328,9 +2622,14 @@ class Imagen:
     def pinta(self):
         """Compone el almacén (con su máscara) dentro del paralelogramo.
 
-        Necesita ALFA, el recorte y, en las de una tinta, RR RG RB.
+        Necesita ALFA, el recorte y, en las de una tinta, RR RG RB.  Con IMZ, una
+        máscara no se pinta: queda en un nivel de recorte libre a partir de
+        NIVEL, para que `pintar_pendiente` la rellene con un patrón.
         """
         e, B = self.e, self.pin.B
+        self.pin.vuelca()
+        e.si(1 - e.IMSOLO, lambda: e.pon('IMZ', 0))
+        e.pon('IMZN', 0)
         # columnas de la matriz: dx1 dy1 (u) y dx2 dy2 (v), signo y magnitud
         lados = {}
         for n, k, eje, (s, m) in ((0, 1, 'X', ('MXS', 'MXM')),
@@ -2415,6 +2714,22 @@ class Imagen:
         e.pon('IMLIA', (e.IMAW < e.IMPXU + 1) * (e.IMAH < e.IMPXV + 1))
         e.pon('IMLIM', (e.IMMW < e.IMPXU + 1) * (e.IMMH < e.IMPXV + 1) * e.IMHAYM)
 
+        def nivel():
+            """Como `recorta`, pero la cobertura la da la máscara"""
+            for d, a, b, f in (('CX0', 'CX0', 'MINX', pin._max),
+                               ('CY0', 'CY0', 'MINY', pin._max),
+                               ('CX1', 'CX1', 'MAXX', pin._min),
+                               ('CY1', 'CY1', 'MAXY', pin._min)):
+                f(d, getattr(e, a), getattr(e, b))
+            pin._max('IMZN', e.NIVEL, e.CLN + 1)
+            e.si(e.NPL - e.USO < e.IMZN, lambda: (
+                e.pon('IMZN', 0), e.pon('CX1', e.CX0)))
+            e.si(e.IMZN, lambda: e.pon(
+                'BCLN', (e.IMZN - 1) * e.NPX + pin.CL))
+            for n in CAJA:
+                e.pon('IMZ' + n, getattr(e, n))
+        e.si(e.IMZ, nivel)
+
         def pixel():
             def fila():
                 # u y v en el primer píxel visible de la fila
@@ -2430,6 +2745,7 @@ class Imagen:
                         e.si(e.IMU, lambda d=d: e.pon(d, getattr(e, d) - e.IMB),
                              lambda d=d: e.pon(d, getattr(e, d) + e.IMB))
             e.si(1 - igual(e.IMYA, e.Y), fila)
+            e.si(e.IMZN, lambda: e.escribe(e.BCLN + e.I, 0))
             e.si(e.A, cubierto)
             e.pon('IMUU', e.IMUU + e.IMUX - SESGO_U)
             e.pon('IMVV', e.IMVV + e.IMVX - SESGO_U)
@@ -2544,7 +2860,11 @@ class Imagen:
             e.si(e.IMSOLO, tinta, color)
             e.si(e.IMHAYM, lambda: e.pon('A', (e.IMSM * e.A + 510) // 1020))
             e.pon('COLOR', (e.CB * 256 + e.CG) * 256 + e.CR)
-            e.si(e.A, pin.compone)
+
+            def figura():
+                e.si(e.CLN, lambda: pin._por(e.lee(e.BCL + e.I)))
+                e.escribe(e.BCLN + e.I, e.A)
+            e.si(e.IMZN, figura, lambda: e.si(e.A, pin.compone))
             e.pon('A', e.IMA0)
 
         pin._barre(pixel)

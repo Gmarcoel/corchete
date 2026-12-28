@@ -690,6 +690,7 @@ class _Gen:
         pars.scan_key_dict(dict_pos, clave, 'SH_V0', 'SH_OPID')
         def hay():
             pars.saltar_ws('SH_V0')
+            pars.resolver_ref_en('SH_V0')
             pars.leer_pdf('SH_V0', 'SH_C')
             self._eqchar('SH_C', 91, 'SH_V4')
             def arr():
@@ -785,6 +786,8 @@ class _Gen:
                 pars.menor('FT_CPOS', 'FT_CLEN', 'SH_TB1')
 
                 def uno():
+                    if malla:
+                        self._malla_hace_sitio('SH_V1')
                     pars._flat_leer(pp.FILT_SRC, 'FT_CPOS', 'SH_C')
                     self._buf_escribir('SH_V1', 'SH_C', malla)
                     b.add(self.A('SH_V1'), 1)
@@ -811,15 +814,22 @@ class _Gen:
                     self.cp(dst_cell, 'SH_V1')
                     self.cp('SH_LEN', 'SH_TB0')
                     if malla:
-                        self.setc('SH_TB4', tope)
-                        self.lt_u('SH_TB4', 'SH_TB0', 'SH_TB2')
-                        self._si('SH_TB2', lambda: self.cp('SH_TB4', 'SH_TB0'))
+                        self.lt_u('LEN', 'SH_TB0', 'SH_TB2')
+                        self._si('SH_TB2', lambda: self.cp('LEN', 'SH_TB0'))
                     self.setc('SH_TB1', 1)
                     def paso():
                         self.clr('SH_TB1')
                         self.eq0('SH_TB0', 'SH_TB2')
                         self.not_b('SH_TB2', 'SH_TB3')
                         def dentro():
+                            if malla:
+                                self._malla_hace_sitio('SH_V1')
+                            elif self._vacia_func:
+                                self.setc('SH_TB4', tope - 1)
+                                self.lt_u('SH_V1', 'SH_TB4', 'SH_D1')
+                                self.not_b('SH_D1', 'SH_D0')
+                                self._si('SH_D0', lambda: self._vacia_func(
+                                    self.A('SH_V1')))
                             pars.leer_pdf('SH_V0', 'SH_C')
                             self._buf_escribir('SH_V1', 'SH_C', malla)
                             b.add(self.A('SH_V0'), 1)
@@ -845,66 +855,78 @@ class _Gen:
 
     def _flate_llama(self, dst_cell, out_end, malla=False):
         import pdfparse as pp
-        import inflate as _inf
-        b = self.b
         pars = self.pars
-
-        # El PDF entra por ventanas: SH_SPOS es una posición del fichero, así
-        # que cada byte se pide a través de la ventana.
-        def leer(bb, C, idx, out):
-            bb.clear(self.c['SH_V0'])
-            bb.clear(self.c['SH_Z0'])
-            bb.copy(idx, self.c['SH_V0'], self.c['SH_Z0'])
-            pars.leer_pdf('SH_V0', 'SH_C')
-            bb.clear(out)
-            bb.move(self.c['SH_C'], out)
-
-        inflate.emitir_inflate(
-            b, pp.PDF_BASE, self.c['SH_LEN'], self._base_buf(malla),
-            self.c[out_end], pp.INFLATE_WORK,
-            src_off=self.c['SH_SPOS'], dst_off=self.c[dst_cell],
-            limite_salida=self.c['SH_TB4'], src_leer=leer)
+        # lo que diga /Length no manda: hasta el final del flujo o del fichero
+        self.setc('SH_TB4', self.malla_max_datos if malla
+                  else HEAP_GLOBAL - 4096)
+        pars.descomprime('SH_SPOS', 'LENR', 'malla' if malla else pp.PDF_BASE,
+                         dst_cell, 'SH_TB4',
+                         vacia=self._malla_vacia if malla
+                         else self._vacia_func)
+        self.cp('IA_SA', out_end)
         if malla:
             # de un flujo roto o cortado se pinta lo que haya salido
             return
-        ab = pp.INFLATE_WORK + _inf.NOMBRES_ESTADO.index('ABORTA')
-        b.is_zero(ab, self.c['SH_D0'], self.c['SH_Z0'], self.c['SH_Z1'])
-        self._rama2('SH_D0', lambda: None, self._fallo)
         self.setc('SH_TB5', HEAP_GLOBAL - 2048)
         self.lt_u(out_end, 'SH_TB5', 'SH_D0')
         self._rama2('SH_D0', lambda: None, self._fallo)
 
     def _zona(self):
-        """SH_OFF = zona de trabajo tras el PDF; por ventanas, tras las dos
+        """SH_OFF = zona de trabajo tras el PDF; por ventanas, tras las tres
         (LEN es el tamaño del fichero y puede no caber)."""
         import pdfparse as pp
         self.cp('LEN', 'SH_OFF')
         if self.pars.rango is not None:
             self.pars._si_addr(self.pars.rango, lambda: self.setc(
-                'SH_OFF', 2 * pp.PDF_VENTANA))
+                'SH_OFF', 3 * pp.PDF_VENTANA))
         self.b.add(self.A('SH_OFF'), 32)
+
+    _vacia_func = None
 
     # `funcion_lee.Lectura`, que engancha el lector: pon(nombre, celda),
     # saca(nombre, celda), corre(método) y atiende()
     fun = None
 
     def leer_stream(self, dict_pos, pone):
-        """pone(celda) con cada byte del stream del diccionario `dict_pos`."""
+        """pone(celda) con cada byte del stream del diccionario `dict_pos`.
+        SH_V3 = el siguiente; si no cabe todo se va llevando a trozos."""
         self.init_constantes()
         self.setc('SH_FOUND', 1)
         self._zona()
+        self.cp('SH_OFF', 'SH_V3')
+
+        def hasta(fin):
+            def uno():
+                self._buf_leer('SH_V3', 'SH_C')
+                pone(self.A('SH_C'))
+                self.b.add(self.A('SH_V3'), 1)
+                self.lt_u('SH_V3', fin, 'SH_TB1')
+            self.lt_u('SH_V3', fin, 'SH_TB1')
+            self.b.while_(self.A('SH_TB1'), uno)
+
+        def vacia(celda):
+            """Lo de antes de `celda`, fuera; los 32768 últimos, al principio"""
+            b = self.b
+            self.clr('SH_V4')
+            b.copy(celda, self.A('SH_V4'), self.A('SH_Z0'))
+            hasta('SH_V4')
+            self.setc('SH_TB2', 32768)
+            self.sub_u('SH_V4', 'SH_V4', 'SH_TB2')
+            self.cp('SH_OFF', 'SH_V3')
+
+            def baja():
+                self._buf_leer('SH_V4', 'SH_C')
+                self._buf_escribir('SH_V3', 'SH_C')
+                b.add(self.A('SH_V4'), 1)
+                b.add(self.A('SH_V3'), 1)
+                b.sub(self.A('SH_TB2'), 1)
+            b.while_(self.A('SH_TB2'), baja)
+            b.clear(celda)
+            b.copy(self.A('SH_V3'), celda, self.A('SH_Z0'))
+        self._vacia_func = vacia
         self._decodificar_stream_func(dict_pos, 'SH_OFF', 'SH_LEN')
-
-        def uno():
-            self._buf_leer('SH_OFF', 'SH_C')
-            pone(self.A('SH_C'))
-            self.b.add(self.A('SH_OFF'), 1)
-
-        def todos():
-            self.lt_u('SH_OFF', 'SH_LEN', 'SH_TB1')
-            self.b.while_(self.A('SH_TB1'), lambda: (
-                uno(), self.lt_u('SH_OFF', 'SH_LEN', 'SH_TB1')))
-        self._si_vivo(todos)
+        self._vacia_func = None
+        self._si_vivo(lambda: hasta('SH_LEN'))
 
     def _leer_color(self):
         """El espacio y la función del sombreado.  SH_MFUN = lleva función,
@@ -916,6 +938,11 @@ class _Gen:
         f.pon('FNVAL', self.A('SH_V0'))
         f.corre('pide_sombra')
         f.atiende()
+        # los números de /Domain: dos entradas en el tipo 1, una en los demás
+        self._eqchar('SH_TYPE', 1, 'SH_D0')
+        self.setc('SH_D1', 2)
+        self._si('SH_D0', lambda: self.setc('SH_D1', 4))
+        f.pon('FNVAL', self.A('SH_D1'))
         f.corre('clase_sombra')
         for n, d in (('FNOK', 'SH_D0'), ('FNNE', 'SH_COMP'),
                      ('FSMO', 'SH_MODO')):
@@ -1069,9 +1096,10 @@ class _Gen:
     # -- mallas (ShadingType 4 a 7) ----------------------------------------
     # `malla_bf.Malla`, que quien crea el generador engancha aquí:
     #   malla_pon(nombre, celda)  copia un dato de entrada
-    #   malla_corre()             rasteriza y deja un valor por píxel
+    #   malla_empieza()           prepara la tabla de píxeles
+    #   malla_trozo()             rasteriza lo que hay de flujo: ver malla_bf
     #   malla_datos, malla_pixeles  posiciones en la arena de mallas
-    malla_pon = malla_corre = None
+    malla_pon = malla_empieza = malla_trozo = None
     malla_datos = malla_pixeles = malla_max_datos = malla_max_fila = 0
 
     def _cuerpo_malla(self, d_ctm, wpx_addr, hpx_addr, pw_addr, ph_addr,
@@ -1134,15 +1162,32 @@ class _Gen:
             self._si_vivo(dibuja)
         def dibuja():
             self._malla_entradas(wpx_addr, hpx_addr)
+            self.malla_empieza()
             self.setc('SH_TB6', 0)
             self._decodificar_stream_func('SH_POS', 'SH_TB6', 'SH_LEN',
                                           malla=True)
             self._si_vivo(rasteriza)
         def rasteriza():
             self.malla_pon('MLFIN', self.A('SH_LEN'))
-            self.malla_corre()
+            self.setc('SH_TB6', 1)
+            self.malla_pon('MLACAB', self.A('SH_TB6'))
+            self.malla_trozo()
             self.setc('SH_ACT', 1)
         self._si_vivo(sigue)
+
+    def _malla_vacia(self, celda):
+        """Pinta lo descomprimido; en `celda`, dónde seguir escribiendo"""
+        self.malla_pon('MLFIN', celda)
+        self.malla_trozo()
+        self.b.clear(celda)
+        self.setc('SH_TB7', 32768)
+        self.b.copy(self.A('SH_TB7'), celda, self.A('SH_Z0'))
+
+    def _malla_hace_sitio(self, pos):
+        self.setc('SH_TB7', self.malla_max_datos)
+        self.lt_u(pos, 'SH_TB7', 'SH_D1')
+        self.not_b('SH_D1', 'SH_D0')
+        self._si('SH_D0', lambda: self._malla_vacia(self.A(pos)))
 
     def _malla_entradas(self, wpx_addr, hpx_addr):
         """Pasa al rasterizador todo menos los datos del flujo."""
@@ -1222,7 +1267,7 @@ class _Gen:
         self._si('SH_D0', bytes_sueltos)
 
     def _pixel_malla(self, pos_cell):
-        """Color del píxel `pos_cell` en la tabla que dejó `malla_corre`."""
+        """Color del píxel `pos_cell` en la tabla que dejó `malla_trozo`."""
         from malla_runtime_bf import MALLA_ARENA_BASE
         b = self.b
         self.cp(pos_cell, 'SH_V6')
@@ -1303,12 +1348,13 @@ class _Gen:
         # BBox opcional
         pars.scan_key_dict('SH_POS', b'/BBox', 'SH_V0', 'SH_OPID')
         def hay_bb():
-            self.setc('SH_HASBB', 1)
             pars.saltar_ws('SH_V0')
+            pars.resolver_ref_en('SH_V0')
             pars.leer_pdf('SH_V0', 'SH_C')
             self._eqchar('SH_C', 91, 'SH_V4')
             def arr():
                 b.add(self.A('SH_V0'), 1)
+                self.setc('SH_HASBB', 1)
                 for d in ('SH_BB0', 'SH_BB1', 'SH_BB2', 'SH_BB3'):
                     self.leer_num_pdf_q40('SH_V0', d)
             self._si('SH_V4', arr)
@@ -1592,7 +1638,8 @@ class _Gen:
                 self.lt_u('SH_TYPE', 'SH_TB0', 'SH_D0')
                 self._rama2('SH_D0', self._pixel_tipo23,
                             lambda: self._pixel_malla(pos_cell))
-            self._rama2('SH_D0', lambda: self._pixel_tipo1(), no_tipo1)
+            self._rama2('SH_D0', lambda: self._pixel_tipo1(x_cell, y_cell),
+                        no_tipo1)
         self._si('SH_P0', dentro)
         # donde no llega el sombreado de un patrón se ve su /Background
         self.eq0('SH_FOUND', 'SH_D0')
@@ -1605,10 +1652,18 @@ class _Gen:
             self.setc('SH_FOUND', 1)
         self._si('SH_D0', fondo)
 
-    def _pixel_tipo1(self):
+    def _pixel_tipo1(self, x_cell=None, y_cell=None):
         for i, c in enumerate(('SH_U', 'SH_V')):
             self.to_q16_q40(c, 'SH_TB0')
             self._entrada(i, 'SH_TB0')
+        if x_cell is not None and y_cell is not None:
+            # lo que queda de fila, por si se puede calcular de una vez
+            self.cp(x_cell, 'SH_TB2')
+            self.sub_u('SH_TB1', 'SH_CX1', 'SH_TB2')
+            for n, c in (('FQQN', 'SH_TB1'), ('FQPX', x_cell),
+                         ('FQPY', y_cell), ('FQU', 'SH_U'), ('FQVV', 'SH_V'),
+                         ('FQDU', 'SH_INV0'), ('FQDV', 'SH_INV1')):
+                self.fun.pon(n, self.A(c) if isinstance(c, str) else c)
         self._color_calculado('sombra')
 
     def _pixel_tipo23(self):

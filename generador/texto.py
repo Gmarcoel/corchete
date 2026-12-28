@@ -21,7 +21,7 @@ Este módulo reúne dos capas que comparten la misma semántica:
    - Utilidades SWAR para máscaras de cobertura de 4 bits (documentadas y
      probadas en Python; el blit BF del lector usa bitmap 8x8 binario).
 
-Límites deliberados de esta pasada (documentados también en README.md):
+Límites deliberados de esta pasada (documentados también en readme.md):
   - Las métricas de las 14 fuentes estándar, codificaciones (Standard,
     WinAnsi, MacRoman, MacExpert, Symbol, ZapfDingbats), `/Differences`
     (AGL, uniXXXX, uXXXX, ligaduras), `/Widths`/`/MissingWidth`,

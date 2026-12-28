@@ -14,6 +14,7 @@ resultado temporal en `corredor`), y la versión compilada puede dejarlas con
 basura; no deben usarse para guardar datos.
 """
 
+import arit_puro
 from bfasm import BF
 
 WALKER_DER = '[-[->+<]+>>[->+<]<]'
@@ -73,6 +74,20 @@ def k_para(base, corredor):
     return base - corredor + 1
 
 
+def _directo(b, escribir, base, idx, otro, tmp, sent):
+    """Acceso por el carril a cero (`arit_puro.py`), si la cinta lo tiene."""
+    if not b.solo and b.mapa is None:
+        return False
+    b.clear(tmp)
+    if b.solo:
+        b.at(idx)
+        b.at(otro)
+    else:
+        import inflate
+        inflate._acceso(b, escribir, base, idx, otro, sent)
+    return True
+
+
 def leer_idx(b, *, corredor, base, idx, out, tmp):
     """Emite `out = base[idx]` en el dialecto de corredor izquierdo.
 
@@ -83,6 +98,8 @@ def leer_idx(b, *, corredor, base, idx, out, tmp):
     assert isinstance(b, BF)
     assert tmp != idx and tmp != out and tmp != corredor
     assert base > corredor
+    if _directo(b, False, base, idx, out, tmp, -1):
+        return
     K = k_para(base, corredor)
     b.clear(tmp)
     b.clear(corredor)
@@ -104,6 +121,8 @@ def escribir_idx(b, *, corredor, base, idx, val, tmp):
     assert isinstance(b, BF)
     assert tmp != idx and tmp != val and tmp != corredor
     assert base > corredor
+    if _directo(b, True, base, idx, val, tmp, -1):
+        return
     K = k_para(base, corredor)
     b.clear(tmp)
     b.clear(corredor)
@@ -138,39 +157,54 @@ def acotar_idx(b, *, idx, maximo, out, t, u, tmp, scratch):
     b.if_(out, fija)
 
 
-MARCA_ARIT_ABRE = '><' * 8 + '+' + '><' * 8
-MARCA_ARIT_FIN = '><' * 9 + '-' + '><' * 9
-
-
-def _bits_arit(vals):
-    partes = []
-    for v in vals:
-        x = (v << 1) ^ (v >> 63)
-        x &= (1 << 64) - 1
-        for bit in format(x, '032b'):
-            partes.append('+-' if bit == '0' else '-+')
-    return ''.join(partes)
-
-
 def _emitir_arit(b, anchor, kind, destinos, computed):
-    """Emite la marca de una operación aritmética, que bf2c baja a O(1).
+    """Emite la operación en Brainfuck estándar (`arit_puro.py`).
 
-    `anchor` es una celda temporal a cero que el bloque no toca: las marcas
-    de apertura/cierre suman y restan 1 allí y los bits de parámetros son
-    pares `+-`/`-+` (no-ops en BF genérico).  `computed` es la función del
-    cálculo BF lento equivalente, que ya no se emite: en un intérprete
-    corriente la marca no calcula nada.
+    Trabaja en el marco `b.marco_arit`, siete celdas seguidas que nadie más
+    usa; `bf2c` baja el bloque entero a O(1).  Sin marco (emisores sueltos)
+    se usa `computed`, el mismo cálculo con temporales de quien llama.
     """
-    # El marcador se emite en la celda actual: sus pares >< y +-/ -+ no
-    # mueven el puntero ni cambian la celda (el + inicial y el - final se
-    # cancelan).  Evitamos asi ir al ancla y volver en cada intrinsico.
-    ap = b.pos
-    vals = [kind] + [b._fis(d) - ap for d in destinos]
-    while len(vals) < 4:
-        vals.append(0)
-    b.emit(MARCA_ARIT_ABRE)
-    b.emit(_bits_arit(vals))
-    b.emit(MARCA_ARIT_FIN)
+    if b.solo:
+        return
+    if b.marco_arit is None:
+        computed()
+        return
+    ops = [b._fis(d) for d in destinos]
+    s, pos = arit_puro.escribe(arit_puro.plantilla(kind, *ops), b.pos,
+                               b.marco_arit, ops, b._salto)
+    b.emit(s)
+    b.pos = pos
+
+
+def _emitir_plantilla(b, texto, *celdas):
+    s, pos = arit_puro.escribe(texto, b.pos, b.marco_arit,
+                               [b._fis(d) for d in celdas], b._salto)
+    b.emit(s)
+    b.pos = pos
+
+
+def igual_k(b, a, k, out, *limpia):
+    """out = (a == k), sin restas que bajen de cero, y deja `limpia` a cero.
+
+    Sin `marco_arit`, o con k grande, no emite nada y devuelve False."""
+    if b.solo or b.marco_arit is None or not 0 <= k <= 2000:
+        return False
+    _emitir_plantilla(b, arit_puro.igual_k(k), a, a, out)
+    for x in limpia:
+        if x != out:
+            b.clear(x)
+    return True
+
+
+def igual(b, a, c, out, *limpia):
+    """out = (a == c); lo demás, como `igual_k`."""
+    if b.solo or b.marco_arit is None:
+        return False
+    _emitir_plantilla(b, arit_puro.IGUAL, a, c, out)
+    for x in limpia:
+        if x != out:
+            b.clear(x)
+    return True
 
 
 def descomponer_pow2(b, *, anchor, shift, val, q, rem, kcell, flag,

@@ -65,7 +65,7 @@ if [ ! -x dividir ] || [ c/dividir.c -nt dividir ]; then
     "$CC" -O3 -w -o dividir c/dividir.c
 fi
 
-if [ ! -s lector.c ] || [ lector.bf -nt lector.c ]; then
+if [ ! -s lector.c ] || [ lector.bf -nt lector.c ] || [ bf2c -nt lector.c ]; then
     log "traduciendo Brainfuck a C (un par de minutos)"
     ./bf2c --mas-uno --solo8 lector.bf > lector.c.tmp
     mv -f lector.c.tmp lector.c

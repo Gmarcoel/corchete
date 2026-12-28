@@ -14,8 +14,8 @@ Runtime acotado para `/Pattern cs /Nombre scn ... f`:
     64x32 muestras empaquetadas en una celda por píxel y la consulta por
     píxel con fase incremental Q16.16.
 
-El código generado usa las ocho órdenes de Brainfuck.  Las operaciones de
-`indice.py` (mul_q16, div_u) van como marcas que solo calcula `bf2c`.
+El código generado es Brainfuck estándar, también las operaciones de
+`indice.py` (mul_q16, div_u), que `bf2c` baja a una operación de C.
 """
 
 import indice
@@ -94,6 +94,7 @@ for _n in (
     'PAT_OK', 'PAT_POS', 'PAT_POS2', 'PAT_FOUND', 'PAT_OK2',
     'PAT_OP_TOTAL', 'PAT_STREAM_LEN', 'PAT_ST_DST', 'PAT_ST_LEN',
     'PAT_DICT', 'PAT_RES', 'PAT_TMP0', 'PAT_TMP1', 'PAT_TMP2',
+    'PAT_HAY', 'PAT_HIJO', 'PAT_HIJO_OFF', 'PAT_HIJO_OK', 'PAT_HIJO_NO',
     'PAT_LARGO', 'PAT_CPOS', 'PAT_CLEN', 'PAT_BYTE', 'PAT_BYTE2',
     'BM_DESC', 'BM_MODE', 'BM_TARGET', 'BM_X0S', 'BM_X0M', 'BM_X0E',
     'BM_Y0S', 'BM_Y0M', 'BM_Y0E', 'BM_WS', 'BM_WM', 'BM_WE',
@@ -161,7 +162,7 @@ for _n in ('BIAS', 'FIX', 'MAXINT', 'C255', 'C256', 'C64', 'C32',
 # decimales de 13 celdas (signo + 12 digitos), como D_CTM de lector.py.
 _DEF_F = _alloc_list(6 * 13, 'defctm')
 DEF_CTM = [_DEF_F[13 * i] for i in range(6)]
-MAX_DEF_STACK = 2
+MAX_DEF_STACK = 6
 DEF_STACK = []
 for _ds in range(MAX_DEF_STACK):
     _f = _alloc_list(6 * 13, 'defstk')
@@ -248,6 +249,8 @@ def _if0(b, cond, body):
 
 def _eq_const(b, cell, val, out):
     """out = (cell == val) para val pequeno (0..2000)."""
+    if indice.igual_k(b, cell, val, out, C['PTMP30'], C['PTMP29']):
+        return
     b.clear(out)
     b.copy(cell, out, SCRATCH)
     b.sub(out, val)
@@ -723,8 +726,8 @@ def f_div(b, os, om, oe, as_, am, ae, bs, bm, be, w=None):
     _cp(b, om, w[1], SCRATCH)
     b.clear(oe)
     b.copy(ae, oe, SCRATCH)
-    b.sub_cell(oe, be, w[4])
     b.add(oe, BIAS)
+    b.sub_cell(oe, be, w[4])
     b.is_zero(om, w[2], w[3], SCRATCH)
     _if(b, w[2], lambda: (b.clear(os), b.clear(oe), b.add(oe, BIAS)))
 
@@ -996,6 +999,7 @@ def parse_pdf_float(b, pars, pos_name, os, om, oe, w):
                                                    w[4], w[5], w[6], w[7])
     for x in (mant, sig, exp10, sign, any, ch, flag, dig):
         b.clear(x)
+    b.add(exp10, BIAS)      # va desplazado para no bajar de cero
     pars.saltar_ws(pos_name)
     pos = pars.c[pos_name]
     _pdf_leer(b, pars, pos_name, ch)
@@ -1108,10 +1112,9 @@ def parse_pdf_float(b, pars, pos_name, os, om, oe, w):
         b.clear(w[20])
         indice.div_u(b, C['ANCHOR'], w[17], w[14], w[20], w[21:29])
         _cp(b, om, w[20], SCRATCH)
-        # exp = exp10 + k + BIAS
+        # exp = exp10 (ya con BIAS) + k
         b.clear(oe); b.copy(exp10, oe, SCRATCH)
         b.copy(k, oe, SCRATCH)
-        b.add(oe, BIAS)
         # signo
         _cp(b, os, sign, SCRATCH)
         # si mag==0 -> exp BIAS sign 0
@@ -1288,6 +1291,8 @@ def parsear_patron_obj(b, pars, d, obj_off, w):
     _cp(b, C['PAT_DICT'], C['DESC_TMP'], SCRATCH)
     fail = C['PAT_PEND']
     b.clear(fail)
+    PINTOR.pon('CELN', d)
+    PINTOR.corre('cel_vacia')
 
     # PatternType == 1
     _leer_clave(b, pars, b'/PatternType', w)
@@ -1461,6 +1466,8 @@ def leer_celda(b, pars, d, w):
         desc_leer(b, d, D_BBOX + i, p.pin(n), w)
     desc_leer(b, d, D_STEP + 1, p.pin('CSX'), w)
     desc_leer(b, d, D_STEP + 3, p.pin('CSY'), w)
+    for i in range(18):
+        desc_leer(b, d, D_MAT + i, p.pin('MP%d%s' % (i // 3, 'SME'[i % 3])), w)
     p.corre('cel_ini')
     pos, sigue = C['PAT_CPOS'], C['PAT_CLEN']
     b.clear(pos)
@@ -1537,6 +1544,38 @@ def leer_celda(b, pars, d, w):
         b.is_nonzero(pars.c['RT_RES'], W_PA[40], W_PA[41], SCRATCH)
         _if(b, W_PA[40], con_recursos)
 
+    def hijo():
+        """Un patrón de los recursos de la celda; si es nuevo, a la cola"""
+        desc_leer(b, d, D_RES, pars.c['RT_RES'], w)
+        _cp(b, pars.c['RT_NHASH'], p.pin('JNH'), SCRATCH)
+        _cp(b, pars.c['RT_NLEN'], p.pin('JNL'), SCRATCH)
+        hay, sin, cual = C['PAT_HIJO_OK'], C['PAT_HIJO_NO'], C['PAT_HIJO']
+        b.clear(hay)
+
+        def apunta():
+            _cp(b, C['PAT_HIJO_OFF'], pars.c['RT_OBJ'], SCRATCH)
+            _desc_buscar_off(b, C['PAT_HIJO_OFF'], cual, hay, w)
+            b.clear(sin)
+            b.not_(hay, sin, C['PTMP29'])
+
+            def nuevo():
+                b.clear(C['PAT_TMP1'])
+                _desc_nuevo(b, C['PAT_HIJO_OFF'], C['PAT_TMP1'], cual, hay, w)
+            _if(b, sin, nuevo)
+
+        def busca():
+            pars.emitir_localizar_recurso_runtime(b'Pattern', 'RT_RES')
+            _if(b, pars.c['RT_OK'],
+                lambda: _if0(b, pars.c['RT_KIND'], apunta))
+        b.clear(W_PA[40])
+        b.is_nonzero(pars.c['RT_RES'], W_PA[40], W_PA[41], SCRATCH)
+        _if(b, W_PA[40], busca)
+
+        def es():
+            p.pon('CELH', cual)
+            p.corre('cel_hijo')
+        _if(b, hay, es)
+
     def byte():
         # tras el último va un espacio, que cierra la palabra pendiente
         _lt_u(b, pos, C['PAT_STREAM_LEN'], sigue, w[50:54])
@@ -1547,10 +1586,12 @@ def leer_celda(b, pars, d, w):
         _eq_const(b, p.pin('JPIDE'), 1, W_PA[42])
         _eq_const(b, p.pin('JPIDE'), 2, W_PA[43])
         _eq_const(b, p.pin('JPIDE'), 3, W_PA[44])
+        _eq_const(b, p.pin('JPIDE'), 4, W_PA[46])
         b.clear(p.pin('JPIDE'))
         _if(b, W_PA[42], espacio)
         _if(b, W_PA[43], color)
         _if(b, W_PA[44], estado)
+        _if(b, W_PA[46], hijo)
     b.while_(sigue, byte)
     _if(b, C['PAT_LARGO'], lambda: b.clear(p.pin('JOK')))
     p.corre('cel_fin')
@@ -1678,6 +1719,9 @@ def seleccionar_patron(b, pars, patron_id_cell, w=None):
     _if(b, pars.c['RT_OK'], lambda: _if(b, fkind, con_ref))
     # loop: repetir hasta que no haya pendientes; usamos PAT_PEND como
     # condicion pero parsear_patron_obj puede anadir hijos
+    # leer un patrón, él o sus hijos, cambia PAT_OK
+    hay_raiz = C['PAT_HAY']
+    _cp(b, hay_raiz, okc, SCRATCH)
     b.set(C['PAT_TMP0'], 1)
     def vuelta():
         b.clear(C['PAT_TMP0'])
@@ -1708,6 +1752,7 @@ def seleccionar_patron(b, pars, patron_id_cell, w=None):
             b.set(C['PAT_TMP0'], 1)
         _if(b, C['PAT_PEND'], parsea)
     b.while_(C['PAT_TMP0'], vuelta)
+    _cp(b, okc, hay_raiz, SCRATCH)
     # comprobar estado del root
     def final():
         st = C['PAT_TMP2']

@@ -28,7 +28,7 @@ adaptado a la cinta:
   - El acceso indexado se hace con el pasillo dinámico de `inflate.py`, aislado
     en `idx_get` e `idx_set`.  Es Brainfuck puro y funciona en cintas pequeñas;
     para el framebuffer grande de 1000x1000 `bf2c` deberá reconocer ese idioma
-    y bajarlo a `tape[base + idx]` en C (ver README), porque el pasillo ocupa
+    y bajarlo a `tape[base + idx]` en C (ver readme.md), porque el pasillo ocupa
     celdas auxiliares a la derecha de `pasillo`.
 
 La precisión de cobertura es Q4.4: un píxel completo vale 512 en el acumulador
@@ -115,7 +115,7 @@ class Lienzo:
       - `con_fb`: reserva el framebuffer `fb` (3 celdas RGB por píxel).
       - `pasillo`: dirección del pasillo de acceso indexado.  Por defecto se
         sitúa a la derecha de todos los buffers.  El pasillo necesita
-        `max_idx + 4` celdas libres a su derecha (ver README).
+        `max_idx + 4` celdas libres a su derecha (ver readme.md).
       - `sesgo`, `pbias`: sesgos del acumulador y del prefix sum (deben superar
         con holgura la suma de deltas y la magnitud del prefijo).
     """
@@ -255,6 +255,8 @@ def _lt(b, L, a, c, out):
 
 def _eq(b, L, a, c, out):
     """out = 1 si a == c, si no 0; conserva a y c."""
+    if indice.igual(b, a, c, out, L.c('EQ_TMP'), L.c('EQ_T2')):
+        return
     _copia(b, L.c('EQ_TMP'), a, L.c('CP_TMP'))
     _resta(b, L.c('EQ_TMP'), c, L.c('STMP'))
     b.clear(L.c('EQ_T2'))

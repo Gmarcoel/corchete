@@ -1793,18 +1793,6 @@ class DocumentoPDF:
                     crudo = _flt.decodificar_filtro(crudo, 'LZWDecode', par)
                 except Exception:
                     return b''
-            elif filtro in ('CCITTFaxDecode', 'CCF'):
-                from imagen_stream import parametros_ccitt
-                import ccitt
-                if isinstance(par, dict):
-                    d = {k: self.resolver(v) for k, v in par.items()}
-                else:
-                    d = par
-                p = parametros_ccitt(d, width=width, height=height)
-                try:
-                    crudo = ccitt.decodificar(crudo, **p).datos
-                except ccitt.CCITTError:
-                    return b''
             else:
                 return b''
         return crudo

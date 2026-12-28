@@ -9,6 +9,9 @@ fondo y la matriz del patrón puede ser cualquiera.
     propio, detrás de las tablas del pintor.
   * `pinta_celda` pinta con esa lista el camino guardado.
 
+Un patrón dentro de otro se ejecuta (ver `rejilla`); en la lista, para cuando no
+se puede bajar más, queda como el color medio de su celda: ver `_abre_media`.
+
 No se barre baldosa a baldosa: cada trazo se acumula en TODAS las visibles y se
 barre una vez.  Una trama de miles de celdas cuesta sus aristas y un barrido, y
 dos baldosas que se tocan suman su cobertura en el píxel que comparten, sin
@@ -19,6 +22,7 @@ Coordenadas de la celda: el lado mayor del BBox mide 2**20 y su esquina está en
 (B, B), el sesgo del pintor.  Las de pantalla, antes de sumar la baldosa, van en
 1/65536 px con sesgo BQ.
 """
+import bajada
 import pintor
 from puro import ex, igual
 
@@ -26,12 +30,15 @@ UNO = 1 << 20           # lado mayor del BBox, y el 1 de los números leídos
 BQ = 1 << 40
 IB = 840 << 20          # sesgo de los índices de baldosa: múltiplo de 1..8
 MAX_CLASES = 8          # por eje
-MAX_PATRONES = 256
+MAX_PATRONES = bajada.MAX_PATRONES
 MAX_NIVEL = 6           # W anidados dentro de la celda
 MAX_EN_ORDEN = 1024     # baldosas pintadas de una en una: ver `_ordena`
 MAX_EJECUTADAS = 2500   # baldosas que se ejecutan una a una: ver `rejilla`
+LADO_DENTRO = 24        # píxeles de la baldosa que se ejecuta dentro de otra
 MAX_BALDOSAS = 1_000_000    # con más se amplía la celda: ver `_amplia`
 FICHA = 20              # celdas por patrón y de cabecera por trazo
+HIJO = 1 << 25          # color de un trazo: el medio del patrón color - HIJO
+LADO_MEDIA = 64         # píxeles por lado para sacar el color medio de una celda
 CELDAS_ALMACEN = 400_000
 PILA_Q = 16
 MAX_OPERANDOS = 40
@@ -59,6 +66,8 @@ CELDAS = [
     # llamar a cel_color.
     # 3: buscar el /ExtGState de nombre (JNH, JNL); dejar en JAF y JAT las
     # opacidades que traiga y JOK = 0 si pide algo que la lista no sabe.
+    # 4: buscar el patrón de nombre (JNH, JNL), dejarlo en CELH y llamar a
+    # cel_hijo.
     'JPIDE', 'JAF', 'JAT', 'JALF', 'JNH', 'JNL', 'JRES',
     *['JO%d%s' % (i, s) for i in range(4) for s in ('', 'S', 'I', 'C')],
     'CELDIR',                           # salida de mira_celda
@@ -84,11 +93,15 @@ CELDAS = [
     'LFIN', 'LP', 'LKX', 'LKY', 'LQX', 'LQY', 'LCI', 'LCJ', 'LDI', 'LDJ',
     'LMX', 'LMY', 'LTI', 'LNS', 'LDE', 'LFA', 'LLI', 'LNL', 'LMAS',
     'LX0', 'LY0', 'LX1', 'LY1', 'LFX0', 'LFY0', 'LFX1', 'LFY1',
-    'LI', 'LJ', 'LI0', 'LI1', 'LJ0', 'LJ1', 'LTX', 'LTY', 'LSU', 'LVISTO',
+    'LI', 'LJ', 'LI0', 'LI1', 'LJ0', 'LJ1', 'LTX', 'LTY', 'LSU', 'LVISTO', 'LHON',
     'LUA', 'LUB', 'LVA', 'LVB', 'LK', 'LPX', 'LPY',
     'LHEC',                             # la figura ya está: `mascara_trazo`
     'LOI', 'LOJ', 'LVAR',               # orden de las baldosas: ver `_ordena`
+    # colores medios: patrones que hay, hijo encontrado, si falta alguno, por
+    # cuál va y qué se está pintando; la caja y las sumas
+    'CELM', 'CELH', 'JHIJ', 'LME', 'LQUE', 'LMS', 'LMR', 'LMG', 'LMB', 'LMA',
 ]
+CELDAS += bajada.CELDAS
 CELDAS += ['LRELLENO'] * (len(CELDAS) % 2)
 
 
@@ -99,7 +112,9 @@ def _cod(op):
     return n
 
 
-class Pintor(pintor.Pintor):
+class Pintor(bajada.Bajada, pintor.Pintor):
+    FICHA, HIJO = FICHA, HIJO
+
     def __init__(self, *a, otras=(), celdas_almacen=CELDAS_ALMACEN, **k):
         super().__init__(*a, otras=list(otras) + CELDAS, **k)
         self.CEL = self.FIN                             # fichas y trazos
@@ -109,7 +124,9 @@ class Pintor(pintor.Pintor):
         self.CES = self.CEQ + PILA_Q * len(_ESTADO_Q)   # tramos por partir
         self.CEB = self.CES + 5 * 12                    # el BBox en pantalla
         self.CEV = self.CEB + 5 * 4                     # niveles de recorte
-        self.FIN = self.CEV + 5 * (MAX_NIVEL + 2)
+        self.CEM = self.CEV + 5 * (MAX_NIVEL + 2)       # ver `_abre_media`
+        self.BJA = self.CEM + 8
+        self.FIN = self.BJA + bajada.TOTAL
         # la segunda lista del pintor (guiones) está libre mientras se rellena:
         # delante va cada baldosa de un trazo y detrás el trazo en pantalla
         self.MITAD = self.max_seg // 2
@@ -118,6 +135,8 @@ class Pintor(pintor.Pintor):
     def inicia_pagina(self):
         super().inicia_pagina()
         self.e.pon('CELP', self.CEL + MAX_PATRONES * FICHA)
+        self.e.pon('CELM', 0)
+        self.e.pon('JHIJ', 0)
 
     # --- aritmética con signo: suma en P - N y luego se reparte ---
     def _c(self, n):
@@ -173,6 +192,14 @@ class Pintor(pintor.Pintor):
         e.mientras(e.JBIT, paso)
 
     # --- lectura de la celda ---
+    def cel_vacia(self):
+        """Ficha en blanco para el patrón CELN, que se va a leer"""
+        e = self.e
+        e.pon('CTAB', e.CELN * FICHA + self.CEL)
+        for k in range(15):
+            e.escribe(e.CTAB + k, 0)
+        self._max('CELM', e.CELM, e.CELN + 1)
+
     def cel_ini(self):
         """Empieza el patrón CELN; el camino de la página queda apartado."""
         e = self.e
@@ -194,6 +221,9 @@ class Pintor(pintor.Pintor):
         for k, v in enumerate((0, e.CELP, e.CELP, e.JX0, e.JY0, e.JD,
                                e.CSX * UNO // e.JD, e.CSY * UNO // e.JD,
                                e.JBX, e.JBY)):
+            e.escribe(e.CTAB + k, v)
+        self.baja_apunta()
+        for k, v in enumerate((e.CPT, e.CSX, e.CSY), 12):
             e.escribe(e.CTAB + k, v)
         self._aparta()
         for i, n in enumerate(_CTM):
@@ -404,8 +434,8 @@ class Pintor(pintor.Pintor):
             e.pon('JNC', e.JN)
             e.si(e.JRG, lambda: e.pon('JRES', e.JFE),
                  lambda: e.pon('JRES', e.JTE))
-            # un patrón dentro de otro no cabe en esta lista
-            e.si(e.JNOM, lambda: e.pon('JOK', 0))
+            # un patrón dentro de otro no cabe en esta lista: solo su media
+            e.si(e.JNOM, lambda: (e.pon('JOK', 0), e.pon('JPIDE', 4)))
         e.si(e.JK, por_operandos)
         e.si(e.JNC, self._componentes)
         e.si((0 < e.JRES) * (0 < e.JNC), lambda: e.pon('JPIDE', 2),
@@ -432,6 +462,13 @@ class Pintor(pintor.Pintor):
         """El espacio de color de relleno (JRG) o trazo pasa a ser JRES."""
         e = self.e
         e.si(e.JRG, lambda: e.pon('JFE', e.JRES), lambda: e.pon('JTE', e.JRES))
+
+    def cel_hijo(self):
+        """El color de relleno (JRG) o trazo pasa a ser el medio de CELH."""
+        e = self.e
+        e.pon('JHIJ', 1)
+        e.pon('JCOL', e.CELH + HIJO)
+        e.si(e.JRG, lambda: e.pon('JFC', e.JCOL), lambda: e.pon('JTC', e.JCOL))
 
     def cel_color(self):
         """El color de relleno (JRG) o trazo pasa a ser R0 G0 B0."""
@@ -693,7 +730,15 @@ class Pintor(pintor.Pintor):
         e = self.e
         e.pon('CELDIR', e.lee(e.CELN * FICHA + self.CEL))
 
+    def _ficha(self, i):
+        return ex(i) * FICHA + self.CEL
+
     def cel_matriz(self):
+        self.baja_mira()
+        self._cel_matriz()
+        self.baja()
+
+    def _cel_matriz(self):
         """CF = /Matrix · CTM inicial · página a píxeles (la Y hacia abajo)"""
         e = self.e
         # /Matrix con 24 bits de fracción
@@ -725,14 +770,30 @@ class Pintor(pintor.Pintor):
 
     def figura_celda(self):
         """El camino guardado, como máscara en un nivel libre: ver `pinta_celda`"""
+        self.vuelca()
         self._apunta_caja()
         self._figura()
         self.e.pon('LHEC', 1)
+
+    def figura_imagen(self):
+        """Lo mismo con la máscara que dejó `Imagen.pinta`"""
+        e = self.e
+        self._apunta_caja()
+        for n in ('CX0', 'CY0', 'CX1', 'CY1'):
+            e.pon(n, getattr(e, 'IMZ' + n))
+        e.pon('LNIV', e.IMZN)
+        e.pon('LMAS', e.NPL - e.USO)
+        e.pon('CLN', e.IMZN)
+        e.pon('NIVEL', e.IMZN)
+        e.pon('LHEC', 1)
 
     def rejilla(self):
         """LI0..LI1, LJ0..LJ1 = baldosas del patrón CELN que se ven en la caja
         de recorte; LCO = cuántas son, 0 si ninguna o demasiadas."""
         e, B = self.e, self.B
+        # las medias, ya: dentro de las celdas ejecutadas puede no haber niveles
+        # libres para sacarlas
+        e.si(e.JHIJ * e.LNIV, lambda: self._prepara(solo_medias=True))
         e.pon('CTAB', e.CELN * FICHA + self.CEL)
         self._matriz_celda()
         e.pon('LCO', 0)
@@ -752,7 +813,10 @@ class Pintor(pintor.Pintor):
                  lambda: e.pon('LCO', (e.LI1 - e.LI0) * (e.LJ1 - e.LJ0)))
             e.pon('LI1', e.LI1 - 1)
             e.pon('LJ1', e.LJ1 - 1)
-            e.si(ex(MAX_EJECUTADAS) < e.LCO, lambda: e.pon('LCO', 0))
+            # dentro de otra ejecutada, solo si se distingue algo
+            e.si((ex(MAX_EJECUTADAS) < e.LCO)
+                 + (0 < e.LHON) * (e.LDET < LADO_DENTRO ** 2 * 65536),
+                 lambda: e.pon('LCO', 0))
         e.si(e.LDET * (e.CX0 < e.CX1) * (e.CY0 < e.CY1) * (0 < e.LNIV), cuenta)
 
     def pinta_celda(self):
@@ -764,6 +828,7 @@ class Pintor(pintor.Pintor):
         color.
         """
         e = self.e
+        self.vuelca()
         e.pon('RELLENA', 0)
         e.pon('CTAB', e.CELN * FICHA + self.CEL)
         e.pon('LHEC', 0)
@@ -782,6 +847,7 @@ class Pintor(pintor.Pintor):
         sombreado.  Sin nivel libre la caja queda vacía.
         """
         e = self.e
+        self.vuelca()
         self._cierre_implicito()
         self._min('CX1', e.CX1, e.W)
         self._min('CY1', e.CY1, e.H)
@@ -862,22 +928,107 @@ class Pintor(pintor.Pintor):
         self._barre(lambda: None)
         self.camino_vacio()
 
-    def _prepara(self):
-        """Retícula y clases; y a pintar"""
+    def _prepara(self, solo_medias=False):
+        """Retícula y clases; y a pintar.  Antes, los colores medios que falten,
+        del último patrón al primero: los hijos se leen detrás de su padre.
+        LQUE: 0 nada, 1 una media, 2 lo pedido, 3 acabar."""
         e = self.e
-        self._matriz_celda()
+        e.pon('LME', 0)
+        e.si(e.JHIJ, lambda: e.pon('LME', e.CELM))
+        e.pon('JHIJ', 0)
+        e.pon('LQUE', 0)
 
-        def pinta_todo():
-            self._amplia()
-            self._clases()
-        e.si(e.LDET, pinta_todo)
+        def media():
+            e.pon('LME', e.LME - 1)
+            e.pon('LQUE', 0)
+            e.pon('CTAB', e.LME * FICHA + self.CEL)
+            e.si(igual(e.lee(e.CTAB + 11), 0), self._abre_media)
 
-    def _matriz_celda(self):
-        """Matriz de la celda normalizada, de la ficha CTAB, y su retícula"""
+        def pedido():
+            e.pon('LQUE', 2)
+            e.pon('CTAB', e.CELN * FICHA + self.CEL)
+            self._matriz_celda()
+            e.si(e.LDET, self._amplia)
+
+        def vuelta():
+            e.si(e.LME, media,
+                 (lambda: e.pon('LQUE', 3)) if solo_medias else pedido)
+            e.si((0 < e.LQUE) * (e.LQUE < 3) * (0 < e.LDET), self._clases)
+            e.si(igual(e.LQUE, 1), self._cierra_media)
+        e.mientras(e.LQUE < 2, vuelta)
+
+    def _abre_media(self):
+        """Prepara una capa con una sola baldosa del patrón CTAB, de lado LMS"""
+        e = self.e
+        e.escribe(e.CTAB + 11, 1)
+        for k, n in enumerate(_COPIA + ('NIVEL', 'LMAS', 'LOPA')):
+            e.escribe(self.CEM + k, self._c(n))
+        self._min('LMS', e.W, e.H)
+        self._min('LMS', e.LMS, LADO_MEDIA)
+        for n, v in (('CX0', 0), ('CY0', 0), ('CX1', e.LMS), ('CY1', e.LMS),
+                     ('CLN', e.CLN + 1), ('NIVEL', e.CLN + 1), ('LOPA', 255),
+                     ('CAPA_I', 1), ('CAPA_K', 0)):
+            e.pon(n, v)
+        self.abre_capa()
+
+        def hay():
+            e.pon('LQUE', 1)
+            e.pon('LMAS', e.NPL - e.USO)
+            e.pon('BCLN', (e.CLN - 1) * e.NPX + self.CL)
+            self._en_caja(lambda: e.escribe(e.BCLN + e.I, 255))
+            self._lee_ficha()
+            for k in range(4):
+                e.pon('LA%dS' % k, 0)
+                e.pon('LA%dM' % k, 0)
+            for k, s in ((0, 'LSX'), (3, 'LSY')):
+                e.si(self._c(s), lambda k=k, s=s: e.pon(
+                    'LA%dM' % k, e.LMS * (UNO << 16) // self._c(s)))
+            e.pon('LOX', BQ)
+            e.pon('LOY', BQ)
+            self._reticula()
+        e.si(e.VIS, hay, self._sale_media)
+
+    def _cierra_media(self):
+        """Apunta el color medio (10) y la opacidad de lo que hay en la capa"""
+        e = self.e
+        self._saca_capa()
+        e.pon('USO', e.USO - 1)
+        for n in ('LMR', 'LMG', 'LMB', 'LMA'):
+            e.pon(n, 0)
+
+        def pixel():
+            e.pon('PIX', e.lee(e.I + self.LZ))
+            e.escribe(e.I + self.LZ, e.lee(e.PLA + e.I))
+            self._desglosa('PIX', 'CR', 'CG', 'CB', 'A')
+            for d, c in (('LMR', 'CR'), ('LMG', 'CG'), ('LMB', 'CB')):
+                e.pon(d, self._c(d) + self._c(c) * e.A)
+            e.pon('LMA', e.LMA + e.A)
+        self._en_caja(pixel)
+        e.pon('CTAB', e.LME * FICHA + self.CEL)
+
+        def algo():
+            r, g, b_ = [(self._c(n) + e.LMA // 2) // e.LMA
+                        for n in ('LMR', 'LMG', 'LMB')]
+            e.escribe(e.CTAB + 10, (b_ * 256 + g) * 256 + r)
+        e.si(e.LMA, algo)
+        e.escribe(e.CTAB + 11,
+                  (e.LMA + e.LMS * e.LMS // 2) // (e.LMS * e.LMS) + 1)
+        self._sale_media()
+
+    def _sale_media(self):
+        for k, n in enumerate(_COPIA + ('NIVEL', 'LMAS', 'LOPA')):
+            self.e.pon(n, self.e.lee(self.CEM + k))
+
+    def _lee_ficha(self):
         e = self.e
         for k, n in enumerate(('LP', 'LFIN', 'JX0', 'JY0', 'JD', 'LSX', 'LSY',
                                'JBX', 'JBY'), 1):
             e.pon(n, e.lee(e.CTAB + k))
+
+    def _matriz_celda(self):
+        """Matriz de la celda normalizada, de la ficha CTAB, y su retícula"""
+        e = self.e
+        self._lee_ficha()
         # esquina del BBox en píxeles
         for d, s in (('JU0', 'JX0'), ('JV0', 'JY0')):
             e.pon(d + 'S', self._c(s) < BQ)
@@ -1068,12 +1219,19 @@ class Pintor(pintor.Pintor):
         # regla par-impar, solo de rellenos y recortes
         e.pon('LVE', igual(e.REGLA, 2) * (1 - igual(e.LTI, 2)))
 
+        e.pon('ALFA', (e.LOPA * e.JALF + 127) // 255)
+
+        def hijo():
+            e.pon('T', (e.JCOL - HIJO) * FICHA + self.CEL)
+            e.pon('JCOL', e.lee(e.T + 10))
+            e.pon('ALFA', (e.ALFA * (e.lee(e.T + 11) - 1) + 127) // 255)
+        e.si(ex(HIJO - 1) < e.JCOL, hijo)
+
         def propio():
             for n, k in (('CR', 1), ('CG', 256), ('CB', 65536)):
                 e.pon(n, e.JCOL // k % 256)
         e.si(e.JCOL < (1 << 24), propio, lambda: (
             e.pon('CR', e.RR), e.pon('CG', e.RG), e.pon('CB', e.RB)))
-        e.pon('ALFA', (e.LOPA * e.JALF + 127) // 255)
 
         # clases de un trazo que se sale, si el BBox no pedía ya otras
         e.pon('LQX', 1)

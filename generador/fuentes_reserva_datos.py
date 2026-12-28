@@ -1,5 +1,5 @@
 """Contornos de las fuentes de reserva.  Lo escribe fuentes_reserva_extrae.py; no se
-retoca a mano.  Licencia y procedencia, en LICENCIA-fuentes-reserva.txt.
+retoca a mano.  Licencia y procedencia, en licencia-fuentes.txt.
 
 Cada cara: anchos (2 octetos por glifo), loca corta y glyf, en zlib y base 85.
 """

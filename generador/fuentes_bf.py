@@ -162,8 +162,9 @@ def _nombres_escalares():
     # programas de fuente en la región propia y su caché
     # (fuentes_contornos_runtime)
     nombres += ['FB_BASE', 'FB_LEN', 'FU_LISTA', 'FU_RES', 'FU_HAYENC', 'FU_SIMB',
+                'FU_NOSIMB',
                 'FF_SRC', 'FF_BY', 'FF_OBJ', 'FF_PASO', 'FF_I', 'FF_IND',
-                'FF_T1', 'FF_T2', 'FF_BAS', 'FF_LON', 'FF_LIM', 'FF_OTRA',
+                'FF_T1', 'FF_T2', 'FF_BAS', 'FF_LON', 'FF_LIM', 'FF_TOPE', 'FF_OTRA',
                 'FF_MAPA', 'FF_FUENTE', 'FF_N', 'FF_LIBRE', 'FF_ACT', 'AV_FINO',
                 'MP_BASE', 'MP_LEN', 'SUB_U', 'SUB_S', 'SUB_M', 'SUB_RG']
     for i in range(24):
@@ -326,11 +327,13 @@ class _Ops:
     def add_cell(self, dst, src):
         """dst += src conservando src."""
         if self.b._usar_intrinsecos():
-            a = self.L['S6']
             t = self.L['S7']
             self.clear(t)
-            indice.resta_rapida(self.b, a, t, t, src, a, a, a)
-            indice.resta_rapida(self.b, a, dst, dst, t, a, a, a)
+            if dst != src:
+                self.b.copy(src, dst, t)
+            else:
+                self.b.move(src, t)
+                self.b.while_(t, lambda: (self.b.add(dst, 2), self.b.sub(t, 1)))
             self.clear(t)
             return
         if dst == src:
@@ -2466,18 +2469,27 @@ def _t2_operadores(e):
         e.add_cell(L['CS_POS'], L['CS_ARG'])
         _t2_reset_stack(e)
 
+    def ultimos(n):
+        """CS_K = primero de los n últimos operandos: hay fuentes que repiten
+        la anchura delante de cada moveto"""
+        _t2_arg_count(e, L['CS_K'])
+        e.set(L['CV_F'], n)
+        e.lt(L['CS_K'], L['CV_F'], L['CV_R'])
+        e.if_nonzero(L['CV_R'], lambda: e.set(L['CS_K'], n))
+        e.sub(L['CS_K'], n)
+
     def rmoveto():
         _t2_width_consume(e, 0)
-        e.clear(L['CS_K'])
+        ultimos(2)
         _t2_leer_arg(e, L['CS_K'], L['CS_DX_M'], L['CS_DX_N'])
-        e.set(L['CS_K'], 1)
+        e.add(L['CS_K'], 1)
         _t2_leer_arg(e, L['CS_K'], L['CS_DY_M'], L['CS_DY_N'])
         _t2_mover(e, L['CS_DX_M'], L['CS_DX_N'], L['CS_DY_M'], L['CS_DY_N'])
         _t2_reset_stack(e)
 
     def hmoveto():
         _t2_width_consume(e, 1)
-        e.clear(L['CS_K'])
+        ultimos(1)
         _t2_leer_arg(e, L['CS_K'], L['CS_DX_M'], L['CS_DX_N'])
         scero(e, L['CS_DY_M'], L['CS_DY_N'])
         _t2_mover(e, L['CS_DX_M'], L['CS_DX_N'], L['CS_DY_M'], L['CS_DY_N'])
@@ -2485,7 +2497,7 @@ def _t2_operadores(e):
 
     def vmoveto():
         _t2_width_consume(e, 1)
-        e.clear(L['CS_K'])
+        ultimos(1)
         _t2_leer_arg(e, L['CS_K'], L['CS_DY_M'], L['CS_DY_N'])
         scero(e, L['CS_DX_M'], L['CS_DX_N'])
         _t2_mover(e, L['CS_DX_M'], L['CS_DX_N'], L['CS_DY_M'], L['CS_DY_N'])
@@ -3098,6 +3110,12 @@ def emitir_parsear_sfnt(e):
         e.add(W[15], 50)
         leer_s16(e, W[15], W[17], W[18])
         _pon(e, W[17], L['LOCA_FMT'])
+        # sin el número mágico (0x5F0F3CF5) en su sitio no es una tabla head
+        _pon(e, L['T_HEAD'], W[15])
+        e.add(W[15], 12)
+        leer_u16(e, W[15], W[17])
+        e.igual_const(W[17], 0x5F0F, W[16])
+        e.if_zero(W[16], lambda: e.clear(L['T_HEAD']))
     e.if_zero(W[14], head_ok)
     e.igual_const(L['T_MAXP'], 0, W[14])
     def maxp_ok():

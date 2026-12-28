@@ -390,6 +390,10 @@ class Tramos:
         def pixel():
             e.pon('B0', e.A)
             e.si(e.CLN * e.A, lambda: self._por(e.lee(e.BCL + e.I)))
+            # lo pendiente que deja de verse entero, ahora
+            e.si(e.VIG * (e.A < 255), lambda: e.si(
+                igual(e.lee(e.BCL + e.I), 255),
+                lambda: e.escribe(e.I + self.LZ, e.VCOL)))
             e.escribe(e.BCLN + e.I, e.A)
             e.si(e.A, lambda: self._apunta_tramo(e.X, e.X + 1,
                                                  igual(e.A, 255)))
@@ -411,10 +415,13 @@ class Tramos:
                 copia))
 
         def vacio():
+            e.si(e.VIG * igual(e.CLASE, 1),
+                 lambda: self._llena(self.LZ, e.VCOL))
             # lo que ya era cero no se vuelve a escribir
             e.si((e.CLASE < 3) + (1 - e.MISMO),
                  lambda: self._llena(e.BCLN, 0))
         self._tramos(lambda: e.si(
-            igual(e.CLASE, 2) + (0 < e.A) * (e.A < 255),
+            igual(e.CLASE, 2) + (0 < e.A) * (e.A < 255)
+            + e.VIG * igual(e.CLASE + e.A, 0),
             lambda: self._recorre(pixel),
             lambda: e.si(e.A, lleno, vacio)), True, antes, despues)

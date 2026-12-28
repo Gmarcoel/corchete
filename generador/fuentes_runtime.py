@@ -47,7 +47,7 @@ import texto_runtime
 
 SCRATCH = 0
 
-# Arena libre tras ANOT_WORK (lector.py comprueba limites y no solape).
+# Arena libre tras TXA_* (lector.py comprueba limites y no solape).
 FR_WTAB_LOG = 20_010_000
 FR_BUF_LOG = 20_010_512
 FR_BUF_CAP = 16_384
@@ -64,7 +64,8 @@ FF_BUF_CAP = 2_500_000
 FF_RANURAS = 24
 FF_CG_LOG = FF_BUF_LOG + FF_BUF_CAP             # código -> GID ya resuelto
 FF_CLAVE_LOG = FF_CG_LOG + 256 * FF_RANURAS     # código -> clave de su nombre
-FF_BASE_LOG = FF_CLAVE_LOG + 256                # lo mismo: Standard, WinAnsi, Mac
+FF_GNUM_LOG = FF_CLAVE_LOG + 256                # código -> N + 1 si es /gN
+FF_BASE_LOG = FF_GNUM_LOG + 256                 # las claves: Standard, WinAnsi, Mac
 FF_SID_LOG = FF_BASE_LOG + 3 * 256              # SID estándar de CFF -> clave
 FF_MAC_LOG = FF_SID_LOG + 391                   # código Mac 128..255 -> Unicode
 FF_XOR_LOG = FF_MAC_LOG + 128                   # a xor b de medios bytes
@@ -1191,6 +1192,9 @@ class FuentesRuntime:
                                       c['FR_ENC_TMP3'])
             inflate.escribir_dinamico(b, FF_CLAVE_LOG, c['FR_ENC_CODE'],
                                       c['FR_ENC_KEY'], c['FR_ENC_TMP3'])
+            b.clear(c['FR_ENC_KEY'])
+            inflate.escribir_dinamico(b, FF_GNUM_LOG, c['FR_ENC_CODE'],
+                                      c['FR_ENC_KEY'], c['FR_ENC_TMP3'])
             b.add(c['FR_ENC_CODE'], 1)
             b.sub(c['FR_ENC_LOOP'], 1)
         b.while_(c['FR_ENC_LOOP'], paso)
@@ -1199,7 +1203,26 @@ class FuentesRuntime:
 
     def _ff_clave_diferencia(self):
         """Clave del nombre de /Differences que empieza en FR_POS2."""
-        b = self.b; c = self.c
+        b = self.b; c = self.c; pars = self.pars
+        b.clear(c['FR_KEY'])
+        pars.leer_pdf('FR_POS2', 'FR_C')
+        pars.igual('FR_C', 103, 'FR_F1')
+
+        def numero():
+            # /gN
+            pars.copiar('FR_POS2', 'FR_LEN')
+            b.add(c['FR_LEN'], 1)
+            pars.leer_pdf('FR_LEN', 'FR_C')
+            pars.es_digito('FR_C', 'FR_F2')
+
+            def lee():
+                pars.leer_entero('FR_LEN', 'FR_KEY', 'FR_OK')
+                b.add(c['FR_KEY'], 1)
+            pars.si('FR_F2', lee)
+        pars.si('FR_F1', numero)
+        b.clear(c['FR_ENC_TMP3'])
+        inflate.escribir_dinamico(b, FF_GNUM_LOG, c['FR_ENC_CODE'],
+                                  c['FR_KEY'], c['FR_ENC_TMP3'])
         self._consumir_nombre_doble('FR_POS2', 'FR_LEN', 'FR_H1', 'FR_H2',
                                     'FR_OK')
         self._clave_desde_hash('FR_KEY', 'FR_H1', 'FR_H2', 'FR_LEN')
@@ -1665,7 +1688,7 @@ class FuentesRuntime:
                 pars._es_delim('FR_C', 'FR_F1')
                 pars.no('FR_F1', 'FR_F2')
                 def sigue():
-                    pars.menor(out_len, 'C32', 'FR_F3')
+                    pars.menor(out_len, 'C256', 'FR_F3')
                     def paso():
                         self._hash_paso(out_h1, 5, 'FR_C')
                         self._hash_paso(out_h2, 7, 'FR_C')
@@ -1678,7 +1701,7 @@ class FuentesRuntime:
         b.while_(c['FR_FLAG'], cuerpo)
         pars.es_cero(out_len, 'FR_F1')
         pars.no('FR_F1', 'FR_F2')
-        pars.menor(out_len, 'C32', 'FR_F3')
+        pars.menor(out_len, 'C256', 'FR_F3')
         pars.y('FR_F2', 'FR_F3', ok_nombre)
         for n in ('FR_C', 'FR_FLAG', 'FR_F1', 'FR_F2', 'FR_F3'):
             b.clear(c[n])
@@ -2202,6 +2225,10 @@ class FuentesRuntime:
                                                        'FR_GID')
                                     self._st_eq('FR_HASW', 0, 'FR_F1')
                                     def sin_widths():
+                                        # /.notdef avanza como el espacio
+                                        pars.es_cero('FR_GID', 'FR_F2')
+                                        pars.si('FR_F2', lambda: self._setc(
+                                            'FR_GID', _fe.GID['space']))
                                         self._ancho_afm_gid('FR_GID', 'FR_W')
                                         b.clear(c['FR_IDX'])
                                         b.copy(c['FR_ACC'], c['FR_IDX'],
@@ -2878,7 +2905,13 @@ class FuentesRuntime:
         pars = self.pars
         b = self.b
         c = self.c
+        # también para los anchos de una incrustada simple sin /Widths
         self._st_eq('FR_ACTIVA', 0, 'FR_F1')
+        self._st_eq('FR_HASW', 0, 'FR_F2')
+        for tipo in (TIPO_TYPE0, TIPO_TYPE3):
+            self._st_eq('FR_TIPO', tipo, 'FR_F3')
+            pars.si('FR_F3', lambda: b.clear(c['FR_F2']))
+        pars.o('FR_F1', 'FR_F2', 'FR_F1')
         def rama():
             self._procesar_fuente_estandar()
             self._leer_missing_width('FR_DESC')
@@ -2889,7 +2922,9 @@ class FuentesRuntime:
             self._aplicar_missing()
             if self.contornos_cb is not None:
                 import fuentes_contornos_runtime
-                fuentes_contornos_runtime.emitir_reserva(b, self)
+                self._st_eq('FR_ACTIVA', 0, 'FR_F1')
+                pars.si('FR_F1', lambda: fuentes_contornos_runtime
+                        .emitir_reserva(b, self))
             b.clear(c['FR_TMP'])
             b.clear(c['FR_TMP2'])
         pars.si('FR_F1', rama)
@@ -2977,6 +3012,7 @@ class FuentesRuntime:
                 self._st_set('FR_ACTIVA', 1)
             pars.si('FR_F1', type3)
             # ---- no Type3
+            self._st_eq('FR_TIPO', TIPO_TYPE3, 'FR_F1')
             pars.poner('FR_FLAG', 1)
             self._no('FR_F1', 'FR_FLAG')
             def no_type3():

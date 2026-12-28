@@ -11,14 +11,14 @@
  *
  * Protocolo de salida, una línea JSON por paso:
  *
- *   {"paso":"motor","nombre":"Corchete","version":"0.19"}
+ *   {"paso":"motor","nombre":"Corchete","version":"0.20"}
  *
  *   {"paso":"abrir","s":T,"paginas":N}
  *     T = tiempo real de una pasada de apertura del lector Brainfuck en un
  *         proceso hijo nuevo: arranque, lectura del PDF, tabla xref, trailer,
  *         /Root, /Pages y /Count. Usa el modo consulta del lector y no dibuja
  *         ni escribe PPM. Es el tiempo hasta saber cuántas páginas tiene el
- *         documento, como el `pdfinfo` de Xpdf.
+ *         documento.
  *     N = número de páginas que el lector devuelve en esa pasada
  *         ("BFPAG N\n"): el /Count del nodo raíz /Pages (o 1 si el nodo raíz
  *         es ya /Page). Si el PDF no tiene una xref clásica aprovechable o no
@@ -53,8 +53,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -109,7 +111,7 @@ static int leer_bandera(const char *nombre) {
 static struct opciones leer_opciones(void) {
     struct opciones op;
     op.timeout_ms = env_entero("CORCHETE_TIMEOUT_MS", 300000, 1, 3600000);
-    op.memoria_mb = env_entero("CORCHETE_MEMORIA_MB", 1024, 16, 262144);
+    op.memoria_mb = env_entero("CORCHETE_MEMORIA_MB", 1536, 16, 262144);
     long salida = env_entero("CORCHETE_MAX_SALIDA", 256L * 1024L * 1024L, 1024, 0);
     /* La vía clásica carga el PDF entero en una copia temporal. El lector BF
        tiene PDF_MAX = 3 730 000 bytes en su reparto de cinta: no se permite
@@ -877,7 +879,7 @@ static int sesion_paginas(const char *lector, int fd_entrada,
  *   "BFPTS wpt hpt wpx hpx\n" + PPM P6   respuesta a "PAGINA p"
  * El host envía, después de BFSES, "PAGINA 0\n" (abrir), luego una petición
  * "PAGINA p\n" por página esperando su PPM antes de mandar la siguiente
- * (latencia pura de página, sin solapamiento) y por último "FIN\n".
+ * (latencia pura de página, sin solapamiento; ver «franjas» para las lentas) y por último "FIN\n".
  * Si el lector no contesta BFSES, muere o rompe el protocolo, el host lo
  * mata y recurre al camino anterior (consulta + sesión en lote o proceso por
  * página) para las páginas pendientes.
@@ -990,6 +992,9 @@ static void sugerir_lectura(int fd_pdf, long long off, long long len) {
 #endif
 }
 
+/* octetos del PDF servidos al lector */
+static long long rango_servido;
+
 static void prefetch_rango(int fd_pdf, long long tam_pdf, long long off,
                            long long actual) {
     if (!prefetch_activo() || off < 0 || off >= tam_pdf) return;
@@ -1034,6 +1039,7 @@ static int servir_rango(int fd_in, int fd_pdf, long long tam_pdf,
         actual = len;
         if (actual > tam_pdf - off) actual = tam_pdf - off;
     }
+    rango_servido += actual;
     prefetch_rango(fd_pdf, tam_pdf, off, actual);
     char cab[16];
     snprintf(cab, sizeof cab, "%010lld", actual);
@@ -1171,79 +1177,300 @@ static int sesion_rango_contar(struct sesion_rango *s, int *paginas,
     return 1;
 }
 
+/* Una página dibujada: medidas en puntos y en píxeles, y sus píxeles. */
+struct pagina_ppm {
+    int pw, ph, wpx, hpx;
+    size_t nbytes;
+    unsigned char *datos;
+};
+
+/* Lee la respuesta a "PAGINA": la línea BFPTS y el PPM.  Devuelve NULL si está
+ * bien o el motivo del fallo.  `linea` es la primera, ya leída. */
+static const char *leer_pagina(struct sesion_rango *s, const char *linea,
+                               struct pagina_ppm *pag) {
+    memset(pag, 0, sizeof *pag);
+    if (!parsear_bfpts(linea, &pag->pw, &pag->ph, &pag->wpx, &pag->hpx))
+        return "el lector no devolvió metadatos";
+    static const char mal[] = "salida PPM del lector inválida";
+    char tok[4][64];
+    long ww = 0, hh = 0, maxv = 0;
+    for (int k = 0; k < 4; k++)
+        if (flujo_token(&s->f, tok[k], sizeof tok[k]) != 1) return mal;
+    if (strcmp(tok[0], "P6") != 0 || !es_ppm_entero(tok[1], &ww) ||
+        !es_ppm_entero(tok[2], &hh) || !es_ppm_entero(tok[3], &maxv)) return mal;
+    if (maxv != 255 || ww != pag->wpx || hh != pag->hpx || ww <= 0 || hh <= 0 ||
+        ww > INT_MAX || hh > INT_MAX) return mal;
+    size_t ancho = (size_t)ww, alto = (size_t)hh;
+    if (ancho > ((size_t)-1) / 3 / alto) return mal;
+    pag->nbytes = ancho * alto * 3;
+    pag->datos = malloc(pag->nbytes);
+    if (!pag->datos) return mal;
+    if (flujo_exacto(&s->f, pag->datos, pag->nbytes) != 0) {
+        free(pag->datos);
+        pag->datos = NULL;
+        return mal;
+    }
+    return NULL;
+}
+
+/* ----------------------------------------------------------------------
+ * Franjas: una página que tarda se reparte entre los núcleos.
+ *
+ * Pasado CORCHETE_FRANJAS_MS se lanzan más procesos del mismo lector, cada uno
+ * con la orden "PAGINA n k t": dibuja la misma página, pero solo hace falta la
+ * franja de filas k de t.  El primero sigue con la página entera, por si acaba
+ * antes.  CORCHETE_FRANJAS es cuántas (0 o 1: ninguna).
+ * ---------------------------------------------------------------------- */
+#define FRANJAS_MAX 64
+/* Cada ayudante repite lo que el primero lleva leído, así que solo compensa si
+ * ya no lee: tiene que llevar callado esta parte del tiempo de la página. */
+#define REPARTO_CALLADO 0.25
+/* Y si después de repartir lee más que esto, se deshace el reparto. */
+#define REPARTO_LEE_MAX (8LL * 262144)
+
+struct cruce {                  /* memoria común con los ayudantes */
+    int medidas[FRANJAS_MAX][4];
+    volatile int hecha[FRANJAS_MAX];
+    unsigned char datos[(LADO_MAXIMO + 64) * (LADO_MAXIMO + 64) * 3];
+};
+
+struct reparto {
+    int n;                      /* franjas; 0 = sin repartir */
+    int quedan;
+    pid_t pid[FRANJAS_MAX];
+    struct cruce *c;
+};
+
+static int franjas_pedidas(void) {
+    long cpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpu > 16) cpu = 16;
+    if (cpu < 1) cpu = 1;
+    return (int)env_entero("CORCHETE_FRANJAS", cpu, 0, FRANJAS_MAX);
+}
+
+/* Si al anfitrión lo matan, sus ayudantes no se quedan dibujando. */
+static volatile pid_t ayudante_padre, ayudante_lector;
+
+static void ayudante_late(int sig) {
+    (void)sig;
+    if (getppid() == ayudante_padre) return;
+    if (ayudante_lector > 0) (void)kill(ayudante_lector, SIGKILL);
+    _exit(1);
+}
+
+/* Lo que hace cada ayudante; no vuelve. */
+static void ayudante(const char *lector, const char *fichero, int lado,
+                     const struct opciones *op, int p, int k, int n,
+                     struct cruce *c) {
+    struct sesion_rango s;
+    struct stat st;
+    struct pagina_ppm pag;
+    char orden[96], linea[256];
+    int fd = open(fichero, O_RDONLY);
+    if (fd < 0 || fstat(fd, &st) != 0) _exit(1);
+    if (!sesion_rango_abrir(&s, lector, fd, (long long)st.st_size, lado, op)) _exit(1);
+    ayudante_lector = s.pid;
+    struct sigaction sa = {0};
+    sa.sa_handler = ayudante_late;
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGALRM, &sa, NULL);
+    struct itimerval cada = {{0, 250000}, {0, 250000}};
+    (void)setitimer(ITIMER_REAL, &cada, NULL);
+    int nc = snprintf(orden, sizeof orden, "PAGINA %d %d %d\n", p, k, n);
+    int mal = escribir_todo(s.fd_in, orden, (size_t)nc) != 0 ||
+              rango_siguiente_linea(&s, linea, sizeof linea) != 1 ||
+              leer_pagina(&s, linea, &pag) != NULL ||
+              pag.nbytes > sizeof c->datos;
+    if (!mal) {
+        size_t fila = (size_t)pag.wpx * 3;
+        size_t y0 = (size_t)pag.hpx * (size_t)k / (size_t)n;
+        size_t y1 = (size_t)pag.hpx * (size_t)(k + 1) / (size_t)n;
+        memcpy(c->datos + y0 * fila, pag.datos + y0 * fila, (y1 - y0) * fila);
+        c->medidas[k][0] = pag.pw;
+        c->medidas[k][1] = pag.ph;
+        c->medidas[k][2] = pag.wpx;
+        c->medidas[k][3] = pag.hpx;
+        __sync_synchronize();
+        c->hecha[k] = 1;
+    }
+    (void)kill(s.pid, SIGKILL);
+    _exit(mal);
+}
+
+/* Fuera lo que quede en marcha. */
+static void reparto_acaba(struct reparto *r) {
+    for (int k = 0; k < r->n; k++)
+        if (r->pid[k] > 0) {
+            (void)kill(-r->pid[k], SIGKILL);
+            while (waitpid(r->pid[k], NULL, 0) < 0 && errno == EINTR) {}
+            r->pid[k] = 0;
+        }
+    if (r->c) munmap(r->c, sizeof *r->c);
+    r->c = NULL;
+    r->n = 0;
+}
+
+static void reparto_empieza(struct reparto *r, const char *lector,
+                            const char *fichero, int lado,
+                            const struct opciones *op, int p, int n) {
+    r->c = mmap(NULL, sizeof *r->c, PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_ANON, -1, 0);
+    if (r->c == MAP_FAILED) { r->c = NULL; return; }
+    r->n = r->quedan = n;
+    for (int k = 0; k < n; k++) r->pid[k] = 0;
+    ayudante_padre = getpid();
+    for (int k = 0; k < n; k++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            (void)setpgid(0, 0);        /* con su lector: se paran juntos */
+            signal(SIGTERM, SIG_DFL);
+            /* sin estorbar al primero, que puede acabar antes */
+            (void)setpriority(PRIO_PROCESS, 0,
+                              (int)env_entero("CORCHETE_FRANJAS_NICE", 10, 0, 19));
+            ayudante(lector, fichero, lado, op, p, k, n, r->c);
+        }
+        if (pid < 0) { reparto_acaba(r); return; }
+        (void)setpgid(pid, pid);
+        r->pid[k] = pid;
+    }
+}
+
+/* 1 si ya están todas y valen; si alguna falla se deja solo al primero. */
+static int reparto_mira(struct reparto *r, struct pagina_ppm *pag) {
+    for (int k = 0; k < r->n; k++) {
+        int est = 0;
+        if (r->pid[k] <= 0 || waitpid(r->pid[k], &est, WNOHANG) != r->pid[k]) continue;
+        r->pid[k] = 0;
+        r->quedan--;
+        if (!r->c->hecha[k]) {
+            reparto_acaba(r);
+            return 0;
+        }
+    }
+    if (r->n == 0 || r->quedan > 0) return 0;
+    const int *m = r->c->medidas[0];
+    pag->pw = m[0]; pag->ph = m[1]; pag->wpx = m[2]; pag->hpx = m[3];
+    pag->nbytes = (size_t)m[2] * (size_t)m[3] * 3;
+    pag->datos = malloc(pag->nbytes);
+    int bien = pag->datos != NULL;
+    if (bien) memcpy(pag->datos, r->c->datos, pag->nbytes);
+    reparto_acaba(r);
+    return bien;
+}
+
+/* La sesión se para a mitad de una página si las franjas acaban antes; para la
+ * siguiente se abre otra. */
+struct lectura {
+    const char *lector, *fichero;
+    int lado;
+    const struct opciones *op;
+};
+
 /* Pide una página por el pipe y escribe su PPM. Devuelve 1 si bien, 2 si
  * error local de escritura (la sesión sigue viva) o 0 si la sesión murió o
  * devolvió algo inválido (el llamante debe matarla y seguir en fallback). */
 static int sesion_rango_pagina(struct sesion_rango *s, int p,
-                               const char *prefijo) {
+                               const char *prefijo, const struct lectura *l) {
     char cmd[64];
+    double t = ahora();
+    if (s->pid <= 0 && !sesion_rango_abrir(s, l->lector, s->fd_pdf, s->tam_pdf,
+                                           l->lado, l->op)) {
+        evento_error("pagina", p, "no se pudo abrir otra sesión");
+        return 0;
+    }
     int nc = snprintf(cmd, sizeof cmd, "PAGINA %d\n", p);
     if (nc <= 0 || (size_t)nc >= sizeof cmd) return 0;
-    double t = ahora();
     if (escribir_todo(s->fd_in, cmd, (size_t)nc) != 0) {
         evento_error("pagina", p, "no se pudo pedir la página a la sesión");
         return 0;
     }
+    struct pagina_ppm pag = {0};
+    struct reparto rep = {0};
+    int franjas = franjas_pedidas(), por_franjas = 0;
+    double espera = (double)env_entero("CORCHETE_FRANJAS_MS", 1000, 0, 3600000) / 1000;
+    double plazo = t + espera;
+    double leido = t;           /* la última vez que pidió un rango */
+    long long marca = 0;        /* lo servido al repartir */
+    const char *motivo = NULL;
     char linea[256];
-    int r = rango_siguiente_linea(s, linea, sizeof linea);
-    if (r != 1) {
-        evento_error("pagina", p, "el lector cerró la sesión antes de tiempo");
-        return 0;
-    }
-    int pw = 0, ph = 0, wpx = 0, hpx = 0;
-    if (!parsear_bfpts(linea, &pw, &ph, &wpx, &hpx)) {
-        evento_error("pagina", p, "el lector no devolvió metadatos");
-        return 0;
-    }
-    char tok[4][64];
-    long ww = 0, hh = 0, maxv = 0;
-    int ppm_ok = 1;
-    if (flujo_token(&s->f, tok[0], sizeof tok[0]) != 1 || strcmp(tok[0], "P6") != 0) ppm_ok = 0;
-    if (ppm_ok && flujo_token(&s->f, tok[1], sizeof tok[1]) != 1) ppm_ok = 0;
-    if (ppm_ok && flujo_token(&s->f, tok[2], sizeof tok[2]) != 1) ppm_ok = 0;
-    if (ppm_ok && flujo_token(&s->f, tok[3], sizeof tok[3]) != 1) ppm_ok = 0;
-    if (ppm_ok && (!es_ppm_entero(tok[1], &ww) || !es_ppm_entero(tok[2], &hh) ||
-                   !es_ppm_entero(tok[3], &maxv))) ppm_ok = 0;
-    if (ppm_ok && (maxv != 255 || ww != wpx || hh != hpx ||
-                   ww <= 0 || hh <= 0 || ww > INT_MAX || hh > INT_MAX)) ppm_ok = 0;
-    size_t nbytes = 0;
-    unsigned char *datos = NULL;
-    if (ppm_ok) {
-        size_t ancho = (size_t)ww, alto = (size_t)hh;
-        if (ancho > ((size_t)-1) / 3 / alto) ppm_ok = 0;
-        else {
-            nbytes = ancho * alto * 3;
-            datos = malloc(nbytes ? nbytes : 1);
-            if (!datos) ppm_ok = 0;
-            else if (flujo_exacto(&s->f, datos, nbytes) != 0) ppm_ok = 0;
+    for (;;) {
+        if (franjas > 1 && !rep.n && ahora() >= plazo) {
+            double callado = t + (leido - t) / (1 - REPARTO_CALLADO);
+            if (callado > plazo) plazo = callado;
         }
+        if (franjas > 1 && !rep.n && ahora() >= plazo) {
+            reparto_empieza(&rep, l->lector, l->fichero, l->lado, l->op, p, franjas);
+            marca = rango_servido;
+            if (!rep.n) franjas = 0;
+        }
+        if (rep.n && rango_servido - marca > REPARTO_LEE_MAX) {
+            reparto_acaba(&rep);
+            memset(&rep, 0, sizeof rep);
+            plazo = ahora() + espera;
+        }
+        if (rep.n) {
+            if (reparto_mira(&rep, &pag)) { por_franjas = 1; break; }
+            if (!rep.n) franjas = 0;    /* alguna falló: no se insiste */
+        }
+        if (franjas > 1 || rep.n) {
+            int ms = 2;
+            if (!rep.n) {
+                ms = (int)((plazo - ahora()) * 1000) + 1;
+                if (ms < 1) ms = 1;
+            }
+            if (!flujo_espera(&s->f, ms)) continue;
+        }
+        int r = flujo_linea(&s->f, linea, sizeof linea);
+        if (r == 1 && linea[0] == '\0') continue;
+        int sr = r == 1 ? servir_rango(s->fd_in, s->fd_pdf, s->tam_pdf, linea) : -1;
+        if (sr > 0) { leido = ahora(); continue; }
+        if (sr < 0) motivo = "el lector cerró la sesión antes de tiempo";
+        else motivo = leer_pagina(s, linea, &pag);
+        /* si el primero falla pueden valer las franjas */
+        if (motivo && rep.n) {
+            while (rep.n && !por_franjas) {
+                struct timespec ts = {0, 2000000L};
+                nanosleep(&ts, NULL);
+                por_franjas = reparto_mira(&rep, &pag);
+            }
+            if (por_franjas) motivo = NULL;
+        }
+        break;
     }
-    if (!ppm_ok) {
-        free(datos);
-        evento_error("pagina", p, "salida PPM del lector inválida");
+    reparto_acaba(&rep);
+    if (motivo) {
+        evento_error("pagina", p, motivo);
         return 0;
     }
     double s_pag = ahora() - t;
+    if (por_franjas) {
+        int fd = s->fd_pdf;
+        long long tam = s->tam_pdf;
+        (void)kill(s->pid, SIGKILL);
+        cerrar_sesion_rango(s, 0);
+        s->fd_pdf = fd;
+        s->tam_pdf = tam;
+    }
     char salida_ppm[4096];
     int ncp = snprintf(salida_ppm, sizeof salida_ppm, "%s_p%d.ppm", prefijo, p);
     int ok_archivo = 0;
     if (ncp > 0 && (size_t)ncp < sizeof salida_ppm) {
         FILE *outf = fopen(salida_ppm, "wb");
         if (outf) {
-            int okw = fprintf(outf, "P6\n%ld %ld\n255\n", ww, hh) > 0 &&
-                      fwrite(datos, 1, nbytes, outf) == nbytes;
+            int okw = fprintf(outf, "P6\n%d %d\n255\n", pag.wpx, pag.hpx) > 0 &&
+                      fwrite(pag.datos, 1, pag.nbytes, outf) == pag.nbytes;
             int e = errno;
             if (fclose(outf) != 0) { okw = 0; e = errno; }
             if (!okw) { unlink(salida_ppm); errno = e ? e : EIO; }
             else ok_archivo = 1;
         }
     }
-    free(datos);
+    free(pag.datos);
     if (!ok_archivo) {
         evento_error("pagina", p, strerror(errno));
         return 2;
     }
-    evento_pagina(p, s_pag, pw, ph, wpx, hpx);
+    evento_pagina(p, s_pag, pag.pw, pag.ph, pag.wpx, pag.hpx);
     return 1;
 }
 
@@ -1268,7 +1495,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     struct opciones op = leer_opciones();
 
-    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.19\"}\n");
+    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.20\"}\n");
     fflush(stdout);
 
     /* El lienzo del motor es de 1024 x 1024 (LADO_MAX en generador/pdfparse.py).
@@ -1343,9 +1570,10 @@ int main(int argc, char **argv) {
                     evento_abrir(s_abrir_r, paginas_r);
                     abrir_hecho = 1;
                     int viva = 1;
+                    struct lectura lec = {lector, fichero, lado, &op};
                     int idx = 0;
                     while (idx < nargs) {
-                        int r = sesion_rango_pagina(&sr, pags[idx], prefijo);
+                        int r = sesion_rango_pagina(&sr, pags[idx], prefijo, &lec);
                         if (r == 1) {
                             idx++;
                             desde = idx;

@@ -36,21 +36,25 @@ CELDAS = ['IMPEND']
 _DEC_UNO = 10 ** 8       # como imagen_bf.DEC_UNO: leer_num_fijo da 8 decimales
 GRIS, RGB, CMYK, PALETA, MASCARA = 1, 2, 3, 4, 5
 FICHERO, VIEJA, JBIG2, JPX = 1, 3, 4, 5
-_NOMBRES = {GRIS: (b'DeviceGray', b'G', b'CalGray'),
-            RGB: (b'DeviceRGB', b'RGB', b'CalRGB', b'Lab'),
+_NOMBRES = {GRIS: (b'DeviceGray', b'G'),
+            RGB: (b'DeviceRGB', b'RGB'),
             CMYK: (b'DeviceCMYK', b'CMYK'),
             PALETA: (b'Indexed', b'I'),
             6: (b'ICCBased',),
-            7: (b'Separation',)}
+            7: (b'Separation',),
+            8: (b'DeviceN',),
+            9: (b'Lab', b'CalRGB'),
+            10: (b'CalGray',)}
 
 
-def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
+def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun):
     """Decodifica lo apuntado en IMPEND y lo pinta.
 
     `pin(n)` es la celda de una variable del pintor, `pon(n, celda)` la copia
     y `corre(metodo)` ejecuta un método de `Imagen`.  `idx(log)` pasa una celda
     lógica de la arena a posición del pintor.  `ccitt()` y `dct()` son los
     decodificadores de imagen entera y `recursos` la celda con los activos.
+    `fun` lleva a `funcion_lee`, que da los colores que no son de los básicos.
     """
     c = pars.c
     si, si_cero, poner, igual = pars.si, pars.si_cero, pars.poner, pars.igual
@@ -273,6 +277,10 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
                 poner('I_CS', GRIS)
                 poner('I_SEP', 1)
             caso('I_VAL', 7, tintas)
+            caso('I_VAL', 9, lambda: poner('I_CS', RGB))
+            caso('I_VAL', 10, lambda: poner('I_CS', GRIS))
+            for k in (7, 8, 9, 10):
+                caso('I_VAL', k, lambda: poner('I_GEN', 1))
             caso('I_VAL', 6, lambda: (poner('I_ICC', 1), poner('I_LOOP', 1)))
             caso('I_VAL', PALETA, indexada)
             # en una imagen en línea puede ser un nombre de los recursos
@@ -292,6 +300,7 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
 
             def hay():
                 pars.emitir_pos_objeto_runtime('I_POS')
+                copiar('I_POS', 'I_CSPOS')
                 poner('I_LOOP', 1)
             si('RT_OK', hay)
 
@@ -452,7 +461,8 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
     def diccionario():
         for n in ('I_W', 'I_H', 'I_BPC', 'I_MASK', 'I_CS', 'I_HIVAL', 'I_LEN',
                   'I_SEP', 'I_INV0', 'I_DEN', 'I_NET',
-                  'I_COD', 'I_KI', 'I_PVIA', 'I_GLB', 'I_SMD'):
+                  'I_COD', 'I_KI', 'I_PVIA', 'I_GLB', 'I_SMD', 'I_GEN',
+                  'I_DECPOS'):
             poner(n, 0)
         for i in range(4):
             poner('I_DA%d' % i, 0)
@@ -462,11 +472,16 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
         corre('empieza')
         poner('I_RM', 1)
 
+        def busca(k):
+            pars.scan_key_dict('I_OFF', k, 'I_POS', 'I_FOUND')
+            sitio = {b'/ColorSpace': 'I_CSPOS', b'/Decode': 'I_DECPOS'}.get(k)
+            if sitio:
+                si('I_FOUND', lambda: copiar('I_POS', sitio))
+
         def clave():
             poner('I_FOUND', 0)
             for i, (k, _f) in enumerate(CLAVES):
-                caso('I_KI', i, lambda k=k: pars.scan_key_dict(
-                    'I_OFF', k, 'I_POS', 'I_FOUND'))
+                caso('I_KI', i, lambda k=k: busca(k))
             # la máscara no lleva otra máscara
             resuelve()
             for i, (_k, f) in enumerate(CLAVES):
@@ -504,6 +519,8 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
         caso('I_CS', RGB, lambda: poner('I_NCOMP', 3))
         caso('I_CS', CMYK, lambda: poner('I_NCOMP', 4))
 
+        color_general()
+
         for n in ('I_W', 'I_H', 'I_CS'):
             si_cero(n, lambda: poner('I_FVALID', 0))
 
@@ -520,6 +537,58 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
         pars.y('I_RM', 'I_FVALID', 'I_KI')
         si('I_KI', limites)
         si_cero('I_RM', en_linea)
+
+    def color_general():
+        """Separation, DeviceN, Lab, Cal* y los /Indexed sobre ellos: los colores los
+        calcula `funcion_lee`.  I_OCS, I_ONC: lo que se hará si no puede."""
+        si('I_MASK', lambda: poner('I_GEN', 0))
+        caso('I_VIA', JPX, lambda: poner('I_GEN', 0))
+        copiar('I_CS', 'I_OCS')
+        copiar('I_NCOMP', 'I_ONC')
+
+        def hay():
+            fun.pon('FNPOS', c['I_CSPOS'])
+            fun.corre('pide_color')
+            fun.atiende()
+            poner('I_VAL', 255)
+            for n in (1, 2, 4):
+                caso('I_BPC', n, lambda n=n: poner('I_VAL', (1 << n) - 1))
+            fun.pon('FNVAL', c['I_VAL'])
+            fun.corre('imagen_espacio')
+            fun.saca('FNNE', c['I_VAL'])
+
+            def decodifica():
+                fun.pon('FNPOS', c['I_DECPOS'])
+                fun.corre('pide_valores')
+                fun.atiende()
+                fun.corre('imagen_decode')
+
+            def vale():
+                poner('I_GEN', 1)
+                copiar('I_VAL', 'I_NCOMP')
+                poner('I_CS', RGB)
+                caso('I_VAL', 1, lambda: poner('I_CS', PALETA))
+                si('I_DECPOS', decodifica)
+            poner('I_GEN', 0)
+            si('I_VAL', vale)
+        copiar('I_GEN', 'I_F1')
+        si('I_F1', hay)
+
+    def da_color():
+        """El color que pide `Imagen`; si el espacio no sirve, sin él"""
+        fun.pon('FGK', pin('IMGK'))
+        fun.corre('imagen_color')
+        pin_de('IMGC', 'FGC')
+        fun.saca('FNOK', c['I_F2'])
+
+        def primero():
+            si_cero('I_F2', lambda: pk('IMERR', 1))
+        si('I_GPRI', primero)
+        poner('I_GPRI', 0)
+
+    def pin_de(nombre, de):
+        fun.saca(de, c['I_VAL'])
+        pc(nombre, 'I_VAL')
 
     def en_linea():
         """Antes de los datos, cuánto miden; después, dónde están"""
@@ -675,13 +744,18 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
         si('I_KI', fax)
         si_cero('I_ERR', lambda: pk('IMERR', 1))
 
-    def bombea(pide):
+    def bombea(pide, colores=False):
         """Hace avanzar a `Imagen`, con `pide` para cada ventana"""
         poner('I_LOOP', 1)
 
         def sigue():
             corre('corre')
-            saca('IMPIDE', 'I_F1')
+            if colores:
+                saca('IMPIDE', 'I_LPOS')
+                caso('I_LPOS', 2, lambda: (da_color(), poner('I_LOOP', 1)))
+                igual('I_LPOS', 1, 'I_F1')
+            else:
+                saca('IMPIDE', 'I_F1')
             si('I_F1', lambda: (pide(), corre('rellena'), poner('I_LOOP', 1)))
         mientras('I_LOOP', sigue)
 
@@ -797,17 +871,19 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
         for n, f in (('IMW', 'I_W'), ('IMH', 'I_H'), ('IMCS', 'I_CS'),
                      ('IMBPC', 'I_BPC'), ('IMNC', 'I_NCOMP'),
                      ('IMV0', 'I_INV0'), ('IMDEN', 'I_DEN'),
-                     ('IMDSE', 'I_SEP'),
+                     ('IMDSE', 'I_SEP'), ('IMGEN', 'I_GEN'),
                      *(('IMD%s%d' % (x, i), 'I_D%s%d' % (x, i))
                        for i in range(4) for x in 'AB'),
                      ('IMPASO', 'I_PASO'), ('IMFPOS', 'I_DPOS'),
                      ('IMFFIN', 'I_END')):
             pc(n, f)
+        si('I_GEN', lambda: b.clear(pin('IMDEN')))
+        poner('I_GPRI', 1)
         caso('I_VIA', VIEJA, entera)
         caso('I_VIA', JBIG2, jbig2)
         caso('I_VIA', JPX, jpx)
         corre('prepara')
-        bombea(fuente)
+        bombea(fuente, True)
         # el JPEG que no ha querido `Imagen` se intenta entero
         saca('IMERR', 'I_F1')
         igual('I_VIA', FICHERO, 'I_F2')
@@ -817,6 +893,16 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
         igual('I_NET', 1, 'I_F1')
         pars.y('I_F1', 'I_F4', 'I_FVALID')
         si('I_FVALID', lambda: poner('I_VIA', VIEJA))
+
+        def sin_general():
+            poner('I_GEN', 0)
+            copiar('I_OCS', 'I_CS')
+            copiar('I_ONC', 'I_NCOMP')
+            copiar('I_CS', 'I_FVALID')
+            poner('I_VIA', FICHERO)
+        saca('IMERR', 'I_F1')
+        pars.y('I_F1', 'I_GEN', 'I_F2')
+        si('I_F2', sin_general)
 
     # --- orden de todo ---
     saca('IMPEND', 'I_TIPO')
@@ -877,5 +963,6 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos):
     b.while_(c['I_QUE'], pasada)
     saca('IMHAY', 'I_F1')
     si('I_F1', lambda: corre('pinta'))
+    si_cero('I_F1', lambda: b.clear(pin('IMZ')))
     copiar('I_LENG', 'LEN')
     poner('I_CURSOR', 0)

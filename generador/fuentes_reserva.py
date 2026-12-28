@@ -8,11 +8,12 @@ falta, y se deja todo como si fuera un TrueType incrustado: desde ahí la dibuja
 el mismo lector de `glyf`.  Los avances siguen siendo los del PDF o los AFM.
 
 Los contornos salen de `fuentes_reserva_datos.py` (procedencia y licencia, en
-LICENCIA-fuentes-reserva.txt).  En el programa van de siete en siete octetos por
+licencia-fuentes.txt).  En el programa van de siete en siete octetos por
 celda y se reparten al cargar la cara: a octeto por celda serían siete veces más
-instrucciones.  ZapfDingbats no tiene cara; Symbol usa la de Times.
+instrucciones.  Symbol usa la de Times; la de ZapfDingbats se dibuja aquí.
 """
 import base64
+import math
 import struct
 import zlib
 
@@ -26,6 +27,7 @@ _ORDEN = [f + '-' + e for f in ('Mono', 'Sans', 'Serif')
           for e in ('Regular', 'Bold', 'Italic', 'BoldItalic')]
 CARA_DE = {i + 1: i for i in range(12)}
 CARA_DE[13] = _ORDEN.index('Serif-Regular')
+CARA_DE[14] = 13                # detrás de la tabla común
 PAGINAS = (0, 1, 2, 3, 4, 0x20, 0x21, 0x22, 0x25, 0xf0, 0xfb)
 
 
@@ -54,9 +56,141 @@ def _comun():
     return uni + struct.pack('>%dH' % len(mac), *mac), len(mac)
 
 
+def _marcas():
+    """Cara de ZapfDingbats en el mismo formato: las marcas de formulario y las
+    formas sencillas, con contornos propios; las demás, un asterisco.
+
+    Contornos en milésimas de em centradas en (0, 0), como listas de (x, y,
+    en la curva); el relleno es el de TrueType (distinto de cero)."""
+    def poli(*p):
+        return [(x, y, 1) for x, y in p]
+
+    def gira(cs, g, esc=1):
+        c, s = math.cos(math.radians(g)) * esc, math.sin(math.radians(g)) * esc
+        return [[(x * c - y * s, x * s + y * c, k) for x, y, k in p]
+                for p in cs]
+
+    def mueve(cs, dx, dy, ex=1, ey=1):
+        r = [[(x * ex + dx, y * ey + dy, k) for x, y, k in p] for p in cs]
+        return r if ex * ey > 0 else [p[::-1] for p in r]
+
+    def disco(r):
+        n, f = 8, 1 / math.cos(math.pi / 8)
+        return [[(r * (f if i % 2 else 1) * math.cos(-math.pi * i / n),
+                  r * (f if i % 2 else 1) * math.sin(-math.pi * i / n),
+                  1 - i % 2) for i in range(2 * n)]]
+
+    def hueco(cs):
+        return [p[::-1] for p in cs]
+
+    def caja(a, b, c, d):
+        return [poli((a, b), (a, d), (c, d), (c, b))]
+
+    def estrella(n, r, q):
+        return [poli(*((math.sin(math.pi * i / n) * (q if i % 2 else r),
+                        math.cos(math.pi * i / n) * (q if i % 2 else r))
+                       for i in range(2 * n)))]
+
+    def aspas(n, r, dentro, fuera):
+        # brazos que se ensanchan hacia la punta
+        return sum((gira([poli((-dentro, 0), (-fuera, r), (fuera, r),
+                               (dentro, 0))], 360 * k / n)
+                    for k in range(n)), [])
+
+    def visto(g):
+        # trazo corto que baja y largo que sube
+        return [[(-330, 30, 1), (-250, 75 + g, 1), (-150, -70, 0),
+                 (-105, -170 + g, 1), (60, 170, 0), (350 - g, 350, 1),
+                 (355, 325 - g, 1), (80, 60 - g / 2, 0), (-85, -345, 1),
+                 (-130 - g / 3, -345, 1), (-190 - g / 3, -110, 0)]]
+
+    def corazon():
+        return [[(0, -340, 1), (-60, -210, 0), (-200, -60, 1),
+                 (-310, 60, 0), (-310, 175, 1), (-310, 330, 0),
+                 (-165, 330, 1), (-40, 330, 0), (0, 190, 1), (40, 330, 0),
+                 (165, 330, 1), (310, 330, 0), (310, 175, 1), (310, 60, 0),
+                 (200, -60, 1), (60, -210, 0)]]
+    cuadro = caja(-345, -345, 345, 345)
+    rombo = [poli((0, -360), (-360, 0), (0, 360), (360, 0))]
+    pie = [poli((-20, 0), (20, 0), (120, -340), (-120, -340))]
+    anillo = disco(355) + hueco(disco(310))
+    flecha = [poli((-430, -60), (-430, 60), (130, 60), (60, 270), (430, 0),
+                   (60, -270), (130, -60))]
+    doble = [poli((-470, 0), (-170, 240), (-220, 60), (220, 60), (170, 240),
+                  (470, 0), (170, -240), (220, -60), (-220, -60),
+                  (-170, -240))]
+    cruz = caja(-350, -90, 350, 90) + caja(-90, -350, 90, 350)
+
+    def sombra(dx, dy):
+        a = caja(-345, -345, 270, 270)
+        return mueve(a + hueco(caja(-300, -300, 225, 225))
+                     + caja(-270, -345, 345, -300)
+                     + caja(270, -345, 345, 200), 0, 0, dx, dy)
+    formas = {
+        'a19': visto(0), 'a20': visto(110),
+        'a21': gira(aspas(4, 400, 40, 40), 45),
+        'a22': gira(aspas(4, 400, 85, 85), 45),
+        'a23': gira(aspas(4, 400, 25, 50), 38),
+        'a24': gira(aspas(4, 400, 55, 95), 38),
+        'a25': cruz, 'a26': cruz, 'a27': cruz, 'a28': cruz,
+        'a35': estrella(5, 400, 153),
+        'a71': disco(360), 'a72': anillo, 'a73': cuadro,
+        'a74': sombra(1, 1), 'a203': sombra(1, -1),
+        'a75': sombra(1, 1), 'a204': sombra(1, -1),
+        'a76': [poli((-410, -345), (0, 345), (410, -345))],
+        'a77': [poli((-410, 345), (410, 345), (0, -345))],
+        'a78': rombo,
+        'a79': sum((mueve(gira(rombo, 0, .46), dx, dy) for dx, dy in
+                    ((0, 190), (190, 0), (0, -190), (-190, 0))), []),
+        'a81': [[(-180, -360, 1), (-180, 360, 1), (180, 360, 0),
+                 (180, 0, 1), (180, -360, 0)]],
+        'a82': caja(-33, -350, 33, 350), 'a83': caja(-104, -350, 104, 350),
+        'a84': caja(-172, -350, 172, 350),
+        'a109': mueve(corazon(), 0, 20, 1, -1) + pie,
+        'a110': corazon(), 'a111': mueve(rombo, 0, 0, .75, 1),
+        'a112': mueve(disco(165), 0, 180) + mueve(disco(165), -185, -60)
+        + mueve(disco(165), 185, -60) + pie,
+        'a163': doble, 'a164': gira(doble, 90, .8),
+    }
+    for g in list(range(6, 9)):
+        formas['a%d' % g] = (caja(-60, -350, 60, 350)
+                             + caja(-220, 70, 220, 190))
+    for g in range(120, 160):
+        formas['a%d' % g] = disco(355) if g // 10 % 2 else anillo
+    de_aqui = _fe.ENCODINGS['ZapfDingbatsEncoding']
+    nombre = {n: g for g, n in _fe.GID.items()}
+    for g in de_aqui[212:]:
+        if g:
+            formas.setdefault(nombre[g], flecha)
+    otra = aspas(8, 360, 12, 45)
+    ancho, loca, glyf = [0] * _datos.GLIFOS, [0], b''
+    em = UPM / 1000
+    for gid in range(_datos.GLIFOS):
+        w = _fe._D.ANCHOS['ZapfDingbats'].get(gid, 0)
+        if gid in de_aqui and w:
+            ancho[gid] = round(w * em)
+        if ancho[gid] and nombre[gid] != 'space':
+            # centrada en su avance y a media altura de las mayúsculas
+            cs = [[(round((x + w / 2) * em), round((y + 346) * em), k)
+                   for x, y, k in p] for p in formas.get(nombre[gid], otra)]
+            ps = sum(cs, [])
+            xs, ys = [p[0] for p in ps], [p[1] for p in ps]
+            fin = [sum(map(len, cs[:i + 1])) - 1 for i in range(len(cs))]
+            dx = [q - p for p, q in zip([0] + xs, xs)]
+            dy = [q - p for p, q in zip([0] + ys, ys)]
+            glyf += struct.pack('>5h', len(cs), min(xs), min(ys), max(xs),
+                                max(ys))
+            glyf += struct.pack('>%dH' % len(fin), *fin) + bytes(2)
+            glyf += bytes(p[2] for p in ps)
+            glyf += struct.pack('>%dh' % (2 * len(ps)), *dx + dy)
+            glyf += bytes(len(glyf) % 2)
+        loca.append(len(glyf) // 2)
+    return struct.pack('>%dH' % (len(ancho) + len(loca)), *ancho + loca) + glyf
+
+
 COMUN, N_MAC = _comun()
 BLOQUES = [zlib.decompress(base64.b85decode(_datos.CARAS[n])) for n in _ORDEN] \
-    + [COMUN]
+    + [COMUN, _marcas()]
 # marcas de bloque ya puesto, los bloques y el sitio de los empaquetados
 SITIO, _p = [], 16
 for _x in BLOQUES:
@@ -136,7 +270,7 @@ def emitir_elegir(e, fr, res, buf):
     """Deja lista la cara de FR_STD (FU_LISTA y FU_RES), si la hay."""
     L = e.L
     es = L['W8']
-    for k in range(12):
+    for k in sorted(set(CARA_DE.values())):
         def pon(k=k):
             _poner(e, res, k)
             e.set(L['FB_BASE'], res + SITIO[k] - buf)

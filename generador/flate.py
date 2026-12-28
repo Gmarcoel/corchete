@@ -55,6 +55,7 @@ ventana en el BF compilado no limpian la cola de marcas del corredor (celdas
 de scratch del dialecto indexado, nunca datos).
 """
 
+import arit_puro
 from bfasm import BF
 import indice
 import inflate
@@ -84,8 +85,7 @@ CLASE[2] = 2
 
 NOMBRES_ESCALARES = [
     'S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6',
-    'BR_POS', 'BR_END', 'BR_AVAIL', 'BR_BOFF', 'BR_LIM', 'BR_CONT',
-    'BR_FLAG', 'BR_FLAG2', 'PUSH_N', 'BYTE_IN', 'TMPB',
+    'BR_ACUM', 'BR_AVAIL', 'BR_FLAG', 'PUSH_N', 'BYTE_IN', 'TMPB',
     'FL_ESTADO', 'FL_TOTAL', 'ACTIVO', 'FASE', 'FASE_SIG', 'FDISP',
     'BFINAL', 'BTYPE', 'MODO_ZLIB', 'MODO_EMIT', 'EMIT_CONT',
     'LEN', 'DIST', 'SRC', 'BYTE', 'W', 'W2',
@@ -130,13 +130,9 @@ def disposicion(cap=4096, base_fis=0):
         orden.append(nombre)
 
     arr('PUSH', 8)
-    arr('PESOS', 16)
+    arr('PESOS', 48)
     arr('ORDEN', 19)
-    arr('MOD8', 32)
     arr('CLASE', 32)
-    arr('LT', 272)
-    arr('BIT8', 2048)
-    arr('BR_BITS', 256)
     arr('LOP', 288)
     arr('LVAL', 288)
     arr('DOP', 32)
@@ -308,6 +304,8 @@ def _si_no_cero(b, cond, body):
 def _igual(b, a, val, out):
     """out = (a == val). Conserva a. Usa S0 y S3."""
     S0, S3 = C_global['S0'], C_global['S3']
+    if indice.igual_k(b, a, val, out, S0, S3):
+        return
     b.clear(S0)
     b.clear(S3)
     b.copy(a, S0, S3)
@@ -331,6 +329,8 @@ def _si_no_igual(b, a, val, body):
 def _igual_celda(b, a, c, out):
     """out = (a == c). Conserva a y c."""
     S0, S2, S3 = C_global['S0'], C_global['S2'], C_global['S3']
+    if indice.igual(b, a, c, out, S0, S2, S3):
+        return
     b.clear(S0)
     b.clear(S2)
     b.clear(S3)
@@ -405,8 +405,7 @@ def _init_secuencial(b, pares):
                 partes.append('>[-<+>]<')
                 if d:
                     partes.append('+' * d)
-    b.at(direccion)
-    b.raw(''.join(partes))
+    b.fila(direccion, ''.join(partes))
 
 
 C_global = {}
@@ -429,15 +428,9 @@ def _inicializar_estaticas(b, C):
         for i, v in enumerate(vals):
             pares.append((B[nombre] - i, v))
 
-    add_arr('PESOS', [1 << i for i in range(16)])
+    add_arr('PESOS', [1 << i for i in range(48)])
     add_arr('ORDEN', ORDEN_CL)
-    add_arr('MOD8', [i % 8 for i in range(32)])
     add_arr('CLASE', CLASE)
-    lt = [0] * 272
-    for a in range(16):
-        for n in range(16):
-            lt[a * 16 + n] = 1 if a < n else 0
-    add_arr('LT', lt)
     lop = [0] * 288
     lval = [0] * 288
     for s in range(256):
@@ -456,19 +449,13 @@ def _inicializar_estaticas(b, C):
         dval[s] = DBASE[s]
     add_arr('DOP', dop)
     add_arr('DVAL', dval)
-    bit8 = [0] * 2048
-    for by in range(256):
-        for k in range(8):
-            bit8[by * 8 + k] = (by >> k) & 1
-    add_arr('BIT8', bit8)
     pares.sort()
     _init_secuencial(b, pares)
 
 
 def _limpiar_contiguo(b, low, tam):
     """Pone a cero tam celdas contiguas con BF directo."""
-    b.at(low)
-    b.raw('[-]' + '>[-]' * (tam - 1))
+    b.fila(low, '[-]' + '>[-]' * (tam - 1))
 
 
 
@@ -519,196 +506,110 @@ def _entrada_byte(b, C, out):
     _si_cero(b, C['PUSH_F1'], stdin)
 
 
+def _arit(b, texto, *celdas):
+    """Plantilla de `arit_puro` con sus operandos en esas celdas."""
+    if b.solo:
+        for x in celdas:
+            b.at(x)
+        return
+    assert b.marco_arit is not None, 'flate necesita el marco de la aritmética'
+    indice._emitir_plantilla(b, texto, *celdas)
+
+
+# Los bits leídos y aún sin gastar son un número, BR_ACUM: el siguiente es el de
+# menos peso y hay BR_AVAIL.  Mirar n bits es quedarse con el resto de dividir
+# por 2**n; gastarlos, con el cociente.
+
 def _cargar_byte_bits(b, C):
-    """Carga un byte de entrada en la cola BR_BITS y actualiza contadores."""
+    """Añade un byte de la entrada por encima de los bits pendientes."""
     _entrada_byte(b, C, C['BYTE_IN'])
-    _mul_const(b, C['IDX'], C['BYTE_IN'], 8)
-    _poner(b, C['LOOPK'], 8, C['S6'])
-    def cuerpo():
-        _lerr(b, C, 'BIT8', C['IDX'], C['BITV'])
-        _eerr(b, C, 'BR_BITS', C['BR_END'], C['BITV'])
-        b.add(C['IDX'], 1)
-        b.add(C['BR_END'], 1)
-        b.sub(C['LOOPK'], 1)
-    b.while_(C['LOOPK'], cuerpo)
+    b.clear(C['IDX'])
+    _sumar(b, C['IDX'], C['BR_AVAIL'])
+    b.add(C['IDX'], 16)             # MUL_Q16 divide por 2**16
+    _lerr(b, C, 'PESOS', C['IDX'], C['WEIGHT'])
+    _arit(b, arit_puro.MUL_Q16, C['BYTE_IN'], C['WEIGHT'], C['BITV'])
+    _sumar(b, C['BR_ACUM'], C['BITV'])
     b.add(C['BR_AVAIL'], 8)
-    b.sub(C['BR_LIM'], 8)
-
-
-def _compactar_bits(b, C):
-    """Mueve los BR_AVAIL bits válidos al principio de BR_BITS."""
-    b.clear(C['LOOPK'])
-    _copia(b, C['BR_AVAIL'], C['LOOPK'], C['S3'])
-    def cuerpo():
-
-        b.clear(C['IDX'])
-        _sumar(b, C['IDX'], C['BR_POS'])
-        _sumar(b, C['IDX'], C['LOOPK'])
-        _lerr(b, C, 'BR_BITS', C['IDX'], C['BITV'])
-        _eerr(b, C, 'BR_BITS', C['LOOPK'], C['BITV'])
-        b.sub(C['LOOPK'], 1)
-
-    b.clear(C['LOOPC'])
-    _copia(b, C['BR_AVAIL'], C['LOOPC'], C['S3'])
-
-    b.clear(C['LOOPK'])
-    def cuerpo2():
-        b.clear(C['IDX'])
-        _sumar(b, C['IDX'], C['BR_POS'])
-        _sumar(b, C['IDX'], C['LOOPK'])
-        _lerr(b, C, 'BR_BITS', C['IDX'], C['BITV'])
-        _eerr(b, C, 'BR_BITS', C['LOOPK'], C['BITV'])
-        b.add(C['LOOPK'], 1)
-        b.sub(C['LOOPC'], 1)
-    b.while_(C['LOOPC'], cuerpo2)
-    b.clear(C['BR_END'])
-    _sumar(b, C['BR_END'], C['BR_AVAIL'])
-    b.clear(C['BR_POS'])
-
-    _poner(b, C['BR_LIM'], 256, C['S6'])
-    _restar(b, C['BR_LIM'], C['BR_END'])
-
-
-def _br_asegurar_const(b, C, n):
-    """Garantiza al menos n bits en la cola (n constante 1..13)."""
-    _poner(b, C['BR_CONT'], 1, C['S6'])
-    def vuelta():
-
-        _mul_const(b, C['IDX'], C['BR_AVAIL'], 16)
-        b.add(C['IDX'], n)
-        _lerr(b, C, 'LT', C['IDX'], C['BR_FLAG'])
-        _es_cero(b, C['BR_FLAG'], C['BR_FLAG2'])
-        def carga():
-
-            _poner(b, C['BCONST'], 8, C['S6'])
-            _lt(b, C['BR_LIM'], C['BCONST'], C['CMPFLAG'])
-            _si_no_cero(b, C['CMPFLAG'], lambda: _compactar_bits(b, C))
-            _cargar_byte_bits(b, C)
-        _si_no_cero(b, C['BR_FLAG'], carga)
-        _si_no_cero(b, C['BR_FLAG2'], lambda: b.clear(C['BR_CONT']))
-    b.while_(C['BR_CONT'], vuelta)
 
 
 def _br_asegurar_var(b, C, ncell):
-    """Garantiza al menos ncell bits en la cola."""
-    _poner(b, C['BR_CONT'], 1, C['S6'])
-    def vuelta():
+    """Garantiza al menos ncell bits pendientes; no lee ni un byte de más."""
+    def carga():
+        _cargar_byte_bits(b, C)
         _lt(b, C['BR_AVAIL'], ncell, C['BR_FLAG'])
-        _es_cero(b, C['BR_FLAG'], C['BR_FLAG2'])
-        def carga():
-            _poner(b, C['BCONST'], 8, C['S6'])
-            _lt(b, C['BR_LIM'], C['BCONST'], C['CMPFLAG'])
-            _si_no_cero(b, C['CMPFLAG'], lambda: _compactar_bits(b, C))
-            _cargar_byte_bits(b, C)
-        _si_no_cero(b, C['BR_FLAG'], carga)
-        _si_no_cero(b, C['BR_FLAG2'], lambda: b.clear(C['BR_CONT']))
-    b.while_(C['BR_CONT'], vuelta)
+    _lt(b, C['BR_AVAIL'], ncell, C['BR_FLAG'])
+    b.while_(C['BR_FLAG'], carga)
+
+
+def _br_asegurar_const(b, C, n):
+    """Garantiza al menos n bits pendientes (n constante)."""
+    _poner(b, C['BCONST'], n, C['S6'])
+    _br_asegurar_var(b, C, C['BCONST'])
 
 
 def _br_peek_const(b, C, n, out):
     """out = siguientes n bits (sin consumir); n constante."""
     _br_asegurar_const(b, C, n)
-    b.clear(out)
-    b.clear(C['WEIGHT'])
-    b.add(C['WEIGHT'], 1)
-    _poner(b, C['COUNT'], n, C['S6'])
-    b.clear(C['LOOPK'])
-    def vuelta():
-        b.clear(C['IDX'])
-        _sumar(b, C['IDX'], C['BR_POS'])
-        _sumar(b, C['IDX'], C['LOOPK'])
-        _lerr(b, C, 'BR_BITS', C['IDX'], C['BITV'])
-        _si_no_cero(b, C['BITV'], lambda: _sumar(b, out, C['WEIGHT']))
-        _doble(b, C['WEIGHT'])
-        b.add(C['LOOPK'], 1)
-        b.sub(C['COUNT'], 1)
-    b.while_(C['COUNT'], vuelta)
-
-
-def _sumar_const(b, dst, w):
-    """dst += w (constante <= 256)."""
-    b.add(dst, w)
+    _arit(b, arit_puro.baja(n), C['BR_ACUM'], C['Q'], out)
 
 
 def _br_peek_var(b, C, ncell, out):
     """out = siguientes ncell bits (sin consumir)."""
     _br_asegurar_var(b, C, ncell)
+    _lerr(b, C, 'PESOS', ncell, C['WEIGHT'])
+    _arit(b, arit_puro.DIVIDE, C['BR_ACUM'], C['WEIGHT'], C['Q'])
+    b.clear(C['IDX'])
+    _sumar(b, C['IDX'], ncell)
+    b.add(C['IDX'], 16)
+    _lerr(b, C, 'PESOS', C['IDX'], C['WEIGHT'])
+    _arit(b, arit_puro.MUL_Q16, C['Q'], C['WEIGHT'], C['BITV'])
     b.clear(out)
-    b.clear(C['LOOPK'])
-    b.clear(C['WEIGHT'])
-    b.add(C['WEIGHT'], 1)
-    b.clear(C['COUNT'])
-    _copia(b, ncell, C['COUNT'], C['S3'])
-    def vuelta():
-        b.clear(C['IDX'])
-        _sumar(b, C['IDX'], C['BR_POS'])
-        _sumar(b, C['IDX'], C['LOOPK'])
-        _lerr(b, C, 'BR_BITS', C['IDX'], C['BITV'])
-        _si_no_cero(b, C['BITV'], lambda: _sumar(b, out, C['WEIGHT']))
-        _doble(b, C['WEIGHT'])
-        b.add(C['LOOPK'], 1)
-        b.sub(C['COUNT'], 1)
-    b.while_(C['COUNT'], vuelta)
+    _sumar(b, out, C['BR_ACUM'])
+    _restar(b, out, C['BITV'])
 
 
 def _br_consumir_const(b, C, n):
-    b.add(C['BR_POS'], n)
+    _arit(b, arit_puro.baja(n), C['BR_ACUM'], C['Q'], C['BITV'])
+    b.clear(C['BR_ACUM'])
+    b.move(C['Q'], C['BR_ACUM'])
     b.sub(C['BR_AVAIL'], n)
-    b.clear(C['IDX'])
-    _sumar(b, C['IDX'], C['BR_BOFF'])
-    if n:
-        b.add(C['IDX'], n)
-    _lerr(b, C, 'MOD8', C['IDX'], C['BR_BOFF'])
 
 
 def _br_consumir_var(b, C, ncell):
-    _sumar(b, C['BR_POS'], ncell)
+    _lerr(b, C, 'PESOS', ncell, C['WEIGHT'])
+    _arit(b, arit_puro.DIVIDE, C['BR_ACUM'], C['WEIGHT'], C['Q'])
+    b.clear(C['BR_ACUM'])
+    b.move(C['Q'], C['BR_ACUM'])
     _restar(b, C['BR_AVAIL'], ncell)
-    b.clear(C['IDX'])
-    _sumar(b, C['IDX'], C['BR_BOFF'])
-    _sumar(b, C['IDX'], ncell)
-    _lerr(b, C, 'MOD8', C['IDX'], C['BR_BOFF'])
 
 
 def _br_get_const(b, C, n, out):
-    _br_peek_const(b, C, n, out)
-    _br_consumir_const(b, C, n)
+    _br_asegurar_const(b, C, n)
+    _arit(b, arit_puro.baja(n), C['BR_ACUM'], C['Q'], out)
+    b.clear(C['BR_ACUM'])
+    b.move(C['Q'], C['BR_ACUM'])
+    b.sub(C['BR_AVAIL'], n)
 
 
 def _br_get_var(b, C, ncell, out):
     _br_peek_var(b, C, ncell, out)
-    _br_consumir_var(b, C, ncell)
+    b.clear(C['BR_ACUM'])
+    b.move(C['Q'], C['BR_ACUM'])
+    _restar(b, C['BR_AVAIL'], ncell)
 
 
 def _br_alinear(b, C):
-    """Descarta los bits que faltan del byte actual."""
-    def cuerpo():
-        b.clear(C['TMPN'])
-        _poner(b, C['TMPN'], 8, C['S6'])
-        _restar(b, C['TMPN'], C['BR_BOFF'])
-        _br_consumir_var(b, C, C['TMPN'])
-    _si_no_cero(b, C['BR_BOFF'], cuerpo)
+    """Descarta los bits que faltan del byte actual: se leen bytes enteros."""
+    _arit(b, arit_puro.baja(3), C['BR_AVAIL'], C['Q'], C['TMPN'])
+    _br_consumir_var(b, C, C['TMPN'])
 
 
 def _drenar_byte_cola(b, C, out):
     """Extrae 8 bits de la cola (debe haber al menos 8) y los consume."""
-    b.clear(out)
-    b.clear(C['WEIGHT'])
-    b.add(C['WEIGHT'], 1)
-    _poner(b, C['COUNT'], 8, C['S6'])
-    b.clear(C['LOOPK'])
-    def bit8():
-        b.clear(C['IDX'])
-        _sumar(b, C['IDX'], C['BR_POS'])
-        _sumar(b, C['IDX'], C['LOOPK'])
-        _lerr(b, C, 'BR_BITS', C['IDX'], C['BITV'])
-        _si_no_cero(b, C['BITV'], lambda: _sumar(b, out, C['WEIGHT']))
-        _doble(b, C['WEIGHT'])
-        b.add(C['LOOPK'], 1)
-        b.sub(C['COUNT'], 1)
-    b.while_(C['COUNT'], bit8)
-    _poner(b, C['BCONST'], 8, C['S6'])
-    _br_consumir_const(b, C, 8)
+    _arit(b, arit_puro.baja(8), C['BR_ACUM'], C['Q'], out)
+    b.clear(C['BR_ACUM'])
+    b.move(C['Q'], C['BR_ACUM'])
+    b.sub(C['BR_AVAIL'], 8)
 
 
 def _raw_byte(b, C, out):
@@ -1261,7 +1162,7 @@ def emitir_flate(b, *, consumir=None, buffer=True, cap=4096,
     def inicio():
         _inicializar_estaticas(b, C)
         for _n in ('FL_ESTADO', 'FL_TOTAL', 'PUSH_N', 'BR_AVAIL',
-                   'BR_POS', 'BR_END', 'BR_BOFF'):
+                   'BR_ACUM'):
             b.clear(C[_n])
 
         _poner(b, C['FL_LEIDOS'], 0, C['S6'])
@@ -1275,7 +1176,6 @@ def emitir_flate(b, *, consumir=None, buffer=True, cap=4096,
             _poner(b, C['FL_MAXIN'],
                    tarjetas.LIMITE_FLATE_ENTRADA if max_entrada is None
                    else int(max_entrada), C['S6'])
-        _poner(b, C['BR_LIM'], 256, C['S6'])
         _poner(b, C['W'], 0, C['S6'])
         _poner(b, C['W2'], 32768, C['S6'])
         if buffer:

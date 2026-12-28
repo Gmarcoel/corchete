@@ -6,7 +6,8 @@ funciones de transferencia y los colores de `sc` y `scn`.
 `funcion_lee.py` copia a la arena los números de cada diccionario del PDF y pasa
 los bytes de cada stream por `octeto`; el resto es de aquí.
 
-Los valores son Q32.32 en complemento a dos, uno por celda.
+Los valores son Q32.32 en complemento a dos, uno por celda.  En un tipo 4, los
+que no caben llevan además un exponente (ver `_ancha`).
   nodo     (sitio, cuántos) por cada clave de CLAVES, y los datos
   lista    cuántas funciones y sus nodos: una, o una por componente
   espacio  hasta ETAPAS pasos (clase, nodo, n, tope, tabla): los Indexed y las
@@ -14,6 +15,8 @@ Los valores son Q32.32 en complemento a dos, uno por celda.
 """
 from fractions import Fraction
 
+from bucles_bf import NOMBRES as NOMBRES_BUCLES, Bucles
+from lotes_bf import NOMBRES as NOMBRES_LOTES, Lotes
 from puro import ex, igual
 
 F = 32
@@ -36,6 +39,8 @@ ETAPA = 5
 MAX_COMP = 32
 MAX_PILA = 100          # la norma pide 100
 MAX_DIR = 64
+SESGO = 4096            # del exponente de un número ancho
+MAX_EXP = 1100
 
 # posiciones desde la base
 VE = 0                          # entradas
@@ -48,13 +53,18 @@ CE = AB + 64                    # bloques cerrados: abre, cierra
 NI = CE + 256                   # tipo 3 por los que se ha pasado
 DI = NI + 32                    # lo ya cargado: posición y sitio
 PO = DI + 2 * MAX_DIR           # potencias de 256
-CABEZA = PO + 8
+TB = PO + 8                     # tablas de bucles_bf
+SE = TB + Bucles.TAM             # senos de 0 a 90 grados
+PASOS = 4096
+CABEZA = SE + PASOS + 1
 
 OPS = ('abs add and atan bitshift ceiling copy cos cvi cvr div dup eq exch exp '
        'false floor ge gt idiv index le ln log lt mod mul ne neg not or pop '
        'roll round sin sqrt sub true truncate xor').split()
 NOP, LIT, JF, JMP = range(4)
 COD = {n: i + 4 for i, n in enumerate(OPS)}
+BUC = len(OPS) + 4
+CODIGOS = dict(COD, NOP=NOP, LIT=LIT, JF=JF, JMP=JMP, BUC=BUC)
 _ARG = dict(copy=1, dup=1, pop=1, index=1, false=0, true=0, abs=1, ceiling=1,
             cos=1, cvi=1, cvr=1, floor=1, ln=1, log=1, neg=1, round=1, sin=1,
             sqrt=1, truncate=1)
@@ -81,23 +91,29 @@ NOMBRES = (
                         'LIS', 'ESP', 'ET', 'NE', 'NS', 'PA', 'BAD')]
     # compilador
     + ['FC' + s for s in ('ES', 'EN', 'FR', 'DD', 'NG', 'HA', 'OP', 'PC', 'AB',
-                          'CE', 'T')]
+                          'CE', 'T', 'DE')]
     # evaluador
     + ['FE' + s for s in ('NO', 'I', 'J', 'K', 'M', 'L', 'NI', 'NT', 'LC', 'PC',
                           'PF', 'OP', 'AR', 'SP', 'A', 'AT', 'B', 'BT', 'R',
                           'RT', 'QU', 'PO', 'X', 'Y', 'Z', 'S', 'S2', 'U', 'V',
                           'W', 'T', 'G', 'H', 'D0', 'D1', 'P0', 'P1', 'IX',
-                          'KA', 'BP', 'BI', 'MX', 'C', 'N')]
+                          'KA', 'BP', 'BI', 'MX', 'C', 'N', 'SN')]
+    # números anchos: exponentes de A, B y el resultado, signo, qué falta por
+    # hacer, redondeo y si ha salido alguno
+    + ['FW' + s for s in 'ABKSFRH']
+    + NOMBRES_BUCLES
+    + NOMBRES_LOTES
     + ['FKX', 'FKY', 'FKZ', 'FKR', 'FKG', 'FKB', 'FKU', 'FKV', 'FKW', 'FKA',
        'FKC', 'FKD'])
 if len(NOMBRES) % 2:
     NOMBRES.append('FNPAR')
 
 
-class Funciones:
+class Funciones(Bucles, Lotes):
     """`e` es el emisor; `base` y `total`, su trozo de la arena."""
 
     cabeza = CABEZA
+    TB, PILA = TB, PI
 
     def __init__(self, e, base, total):
         self.e, self.B, self.fin = e, base, base + total
@@ -191,6 +207,7 @@ class Funciones:
         e.si(e.FCT, lambda: e.pon('FCES', 1), lambda: e.pon('FCES', 0))
         for n in ('FCAB', 'FCCE', 'FNBAD', 'FCHA'):
             e.pon(n, 0)
+        self.abre_tramos()
 
     def octeto(self):
         """Las muestras, de ocho en ocho por celda"""
@@ -234,6 +251,7 @@ class Funciones:
             e.pon('FCFR', 0)
             e.pon('FCDD', 0)
             e.pon('FCHA', 0)
+            e.pon('FCDE', 0)
             e.pon('FCNG', igual(c, 45))
             e.si((ex(42) < c) * (c < 58), lambda: e.pon('FCES', 2),
                  lambda: e.pon('FCES', 3))
@@ -250,9 +268,14 @@ class Funciones:
                             e.pon('FCHA', e.FCHA * 10 + (c - 48))
                             e.pon('FCDD', e.FCDD + 1)
                         e.si(e.FCDD < 9, cabe)
-                    e.si(e.FCFR, decimal,
-                         lambda: e.si(e.FCEN < (1 << 27), lambda: e.pon(
-                             'FCEN', e.FCEN * 10 + (c - 48))))
+
+                    def entera():
+                        # las cifras que no caben se cuentan
+                        e.pon('FCT', e.FCEN * 10 + (c - 48))
+                        e.si(igual(e.FCDE, 0) * (e.FCT < (1 << 31)),
+                             lambda: e.pon('FCEN', e.FCT),
+                             lambda: e.pon('FCDE', e.FCDE + 1))
+                    e.si(e.FCFR, decimal, entera)
                 e.si((ex(47) < c) * (c < 58), suma)
             e.si(igual(e.FCES, 2), cifra, lambda: e.pon(
                 'FCHA', (e.FCHA * 31 + c) % 1048573))
@@ -280,10 +303,14 @@ class Funciones:
         e.si(e.FCNG * (0 < e.FCEN),
              lambda: e.pon('FCEN', ex(TODO) - e.FCEN + 1))
         self._instruccion(LIT, e.FCEN)
+        e.mientras(e.FCDE, lambda: (self._instruccion(LIT, 10 * UNO),
+                                    self._instruccion(COD['mul'], 0),
+                                    e.pon('FCDE', e.FCDE - 1)))
 
     def _cierra_palabra(self):
         e = self.e
         e.pon('FCOP', 0)
+        e.pon('FBF', 0)
         for n in OPS:
             e.si(igual(e.FCHA, resumen(n)), lambda n=n: e.pon('FCOP', COD[n]))
 
@@ -295,6 +322,7 @@ class Funciones:
             e.escribe(bloque(1, 0), JF)
             e.escribe(bloque(1, 0) + 1, bloque(1, 1))
             e.pon('FCCE', e.FCCE - 1)
+            e.pon('FBF', 1)
 
         def con_ifelse():
             # {A} {B} ifelse: si es falso, a B; tras A, al final de B
@@ -303,12 +331,17 @@ class Funciones:
             e.escribe(bloque(2, 1), JMP)
             e.escribe(bloque(2, 1) + 1, bloque(1, 1))
             e.pon('FCCE', e.FCCE - 2)
+            e.pon('FBF', 1)
         mal = lambda: e.pon('FNBAD', 1)
+        e.si(igual(e.FCOP, COD['sin']) + igual(e.FCOP, COD['cos']), self._senos)
         e.si(e.FCOP, lambda: self._instruccion(e.FCOP, 0),
              lambda: e.si(igual(e.FCHA, resumen('if')),
                           lambda: e.si(e.FCCE, con_if, mal),
                           lambda: e.si(igual(e.FCHA, resumen('ifelse'))
                                        * (1 < e.FCCE), con_ifelse, mal)))
+        # fuera de todo `if`: un tramo, que puede ser otra vuelta del anterior
+        e.si(e.FBF * igual(e.FCAB, 1) * (1 - e.FNBAD),
+             lambda: self.cierra_tramo(CODIGOS))
 
     def _abre(self):
         e = self.e
@@ -390,6 +423,11 @@ class Funciones:
         e = self.e
         self._abs('FEX', 'FES')
         self._abs('FEY', 'FES2')
+        self._mul_abs()
+
+    def _mul_abs(self):
+        """Lo mismo con los signos ya en FES y FES2"""
+        e = self.e
         e.pon('FEU', e.FEX // UNO)
         e.pon('FEV', e.FEX % UNO)
         e.pon('FEW', e.FEY % UNO)
@@ -403,9 +441,15 @@ class Funciones:
         e = self.e
         self._abs('FEX', 'FES')
         self._abs('FEY', 'FES2')
+        self._div_abs()
+
+    def _div_abs(self, entero=True):
+        """Con los signos ya en FES y FES2 y, si no `entero`, FEU = FEX // FEY"""
+        e = self.e
 
         def haz():
-            e.pon('FEU', e.FEX // e.FEY)
+            if entero:
+                e.pon('FEU', e.FEX // e.FEY)
             e.pon('FEV', e.FEX % e.FEY)
 
             def corto():
@@ -474,9 +518,10 @@ class Funciones:
              lambda: e.mientras(ex(63) < e.FEU, lambda: (
                  e.pon('FEX', e.FEX * 2), e.pon('FEU', e.FEU - 1))))
 
-    def _potencia(self):
+    def _potencia(self, exp2=None):
         """FEX = FEX ^ FEY; de base negativa, solo con exponente entero"""
         e = self.e
+        exp2 = exp2 or (lambda: (self._mul(), self._exp2()))
 
         def cero():
             e.pon('FEX', igual(e.FEY, 0) * UNO)
@@ -493,8 +538,7 @@ class Funciones:
                 e.pon('FEH', e.FEY)
                 self._log2()
                 e.pon('FEY', e.FEH)
-                self._mul()
-                self._exp2()
+                exp2()
             e.si(igual(e.FEY, UNO), lambda: None, general)
             e.si(e.FEG, lambda: self._neg('FEX'))
         e.si(e.FEX, otro, cero)
@@ -529,8 +573,53 @@ class Funciones:
         import math
         return round(math.degrees(math.atan(2.0 ** -k)) * UNO)
 
+    def _senos(self):
+        """La tabla de senos, si no está hecha"""
+        e = self.e
+
+        def uno():
+            e.pon('FEX', e.FESN * (90 * UNO) // PASOS)
+            self._gira()
+            e.escribe(self._dir(SE, e.FESN), e.FEX)
+            e.pon('FESN', e.FESN + 1)
+        e.mientras(e.FESN < PASOS + 1, uno)
+
     def _seno(self):
-        """FEY = coseno y FEX = seno de FEX grados"""
+        """FEX = seno de FEX grados: el de la tabla más el desarrollo hasta el
+        segundo orden, que en un paso de tabla deja 2^-36"""
+        import math
+        e = self.e
+        self._abs('FEX', 'FES')
+        e.pon('FEX', e.FEX % (360 * UNO))
+        e.si(ex(180 * UNO) <= e.FEX, lambda: (
+            e.pon('FEX', e.FEX - 180 * UNO), e.pon('FES', 1 - e.FES)))
+        e.si(ex(90 * UNO) < e.FEX, lambda: e.pon(
+            'FEX', ex(180 * UNO) - e.FEX))
+        e.pon('FEX', e.FEX * PASOS // 90)
+        e.pon('FEU', e.FEX // UNO)
+        # lo que falta, en radianes de 40 bits
+        H = 1 << 40
+        e.pon('FEV', e.FEX % UNO * round(math.pi / 2 / PASOS * H) // UNO)
+        e.pon('FEX', e.lee(self._dir(SE, e.FEU)))
+
+        def resto():
+            e.pon('FEW', e.lee(self._dir(SE, ex(PASOS) - e.FEU)))
+            e.pon('FEU', e.FEV * e.FEV // (2 * H))
+            e.pon('FEU', e.FEX * e.FEU // H)
+            e.pon('FEX', e.FEX + e.FEW * e.FEV // H)
+            e.pon('FEX', e.FEX - e.FEU)
+        e.si(e.FEV, resto)
+        e.si(e.FES * (0 < e.FEX), lambda: self._neg('FEX'))
+
+    def _coseno(self):
+        """FEX = coseno de FEX grados"""
+        e = self.e
+        self._abs('FEX', 'FES')
+        e.pon('FEX', e.FEX % (360 * UNO) + 90 * UNO)
+        self._seno()
+
+    def _gira(self):
+        """FEY = coseno y FEX = seno de FEX grados, paso a paso"""
         e = self.e
         self._abs('FEX', 'FES')
         e.pon('FEX', e.FEX % (360 * UNO))
@@ -927,11 +1016,34 @@ class Funciones:
         e.pon('FEZ', e.FEZ % e.FEMX)
 
     # --- tipo 4 ---
+    amplio = False      # con exponentes: ver `_ancha`
+
     def _tipo4(self):
+        """Si algo no cabe en Q32.32, otra vez entera con exponentes"""
+        e = self.e
+        e.pon('FWH', 0)
+        self._programa()
+
+        def otra_vez():
+            e.pon('FNOK', 1)
+            self.amplio = True
+            self._programa()
+            self.amplio = False
+        # juntando una tira, se deja para el camino de siempre
+        e.si(igual(e.FQFA, 1) * e.FWH, lambda: (
+            e.pon('FWH', 0), e.pon('FQMAL', 1)))
+        e.si(e.FWH, otra_vez)
+
+    def _desborda(self):
+        self.e.pon('FWH', 1)
+        self.e.pon('FNOK', 0)
+
+    def _programa(self):
         e = self.e
         e.pon('FENT', self._num('Range') // 2)
         e.si(ex(MAX_COMP) < e.FENT, lambda: e.pon('FENT', MAX_COMP))
         e.pon('FESP', 0)
+        e.pon('FBRO', 0)
         e.mientras((e.FESP < self._num('Domain') // 2) * (e.FESP < MAX_COMP),
                    lambda: (e.escribe(self._dir(PI, e.FESP * 2),
                                       e.lee(self._dir(VE, e.FESP))),
@@ -940,15 +1052,27 @@ class Funciones:
         e.pon('FEPC', e.lee(self._k('datos')))
         e.pon('FEPF', e.FEPC + e.lee(self._k('datos', 1)))
         e.si(igual(e.FEPC, e.FEPF), lambda: e.pon('FNOK', 0))
+        if not self.amplio:
+            # la tira de píxeles se para en el tramo largo, o sigue tras él
+            e.si(igual(e.FQFA, 1), lambda: e.pon('FEPF', e.FQDE))
+            e.si(igual(e.FQFA, 3), self.pon_pila)
         e.mientras((e.FEPC < e.FEPF) * e.FNOK, self._instr)
+        if not self.amplio:
+            e.si(igual(e.FQFA, 1), self.guarda_pila)
         e.si(e.FESP < e.FENT, lambda: e.pon('FNOK', 0))
 
         def salida():
             e.pon('FEI', 0)
-            e.mientras(e.FEI < e.FENT, lambda: (
-                e.escribe(self._dir(VT, e.FEI), e.lee(self._dir(
-                    PI, (e.FESP - e.FENT + e.FEI) * 2))),
-                e.pon('FEI', e.FEI + 1)))
+            sitio = (e.FESP - e.FENT + e.FEI) * 2
+
+            def una():
+                e.pon('FEA', e.lee(self._dir(PI, sitio)))
+                if self.amplio:
+                    e.pon('FEAT', e.lee(self._dir(PI + 1, sitio)))
+                    self._satura('FEA', 'FEAT')
+                e.escribe(self._dir(VT, e.FEI), e.FEA)
+                e.pon('FEI', e.FEI + 1)
+            e.mientras(e.FEI < e.FENT, una)
         e.si(e.FNOK, salida)
 
     def _instr(self):
@@ -969,12 +1093,20 @@ class Funciones:
         e.si(1 < e.FESP, lambda: (
             e.pon('FEB', e.lee(self._dir(PI, (e.FESP - 2) * 2))),
             e.pon('FEBT', e.lee(self._dir(PI + 1, (e.FESP - 2) * 2)))))
+        if self.amplio:
+            for n, t in (('FWA', 'FEAT'), ('FWB', 'FEBT')):
+                e.pon(n, 0)
+                e.si(1 < getattr(e, t),
+                     lambda n=n, t=t: e.pon(n, getattr(e, t) - 1))
+            e.pon('FWF', 0)
+            e.pon('FWR', 0)
         ramas = [(NOP, lambda: None),
                  (LIT, lambda: (e.pon('FER', e.FEAR), e.pon('FEPO', 1))),
                  (JF, self._salta_si_no),
                  (JMP, lambda: e.pon('FEPC', e.FEAR))]
         for n in OPS:
             ramas.append((COD[n], lambda n=n: self._operador(n)))
+        ramas.append((BUC, self._bucle))
 
         def reparte(rs):
             if len(rs) == 1:
@@ -984,6 +1116,8 @@ class Funciones:
             e.si(e.FEOP < rs[m][0], lambda: reparte(rs[:m]),
                  lambda: reparte(rs[m:]))
         reparte(ramas)
+        if self.amplio:
+            e.si(e.FWF, self._ancha)
         e.si(e.FESP < e.FEQU, lambda: e.pon('FNOK', 0),
              lambda: e.pon('FESP', e.FESP - e.FEQU))
 
@@ -1002,8 +1136,16 @@ class Funciones:
     def _operador(self, n):
         e = self.e
         e.pon('FEQU', _ARG.get(n, 2))
-        e.si(1 - (e.FESP < _ARG.get(n, 2)),
-             lambda: getattr(self, '_op_' + n)())
+
+        def haz():
+            if self.amplio and n in ('and', 'or', 'xor', 'not', 'bitshift',
+                                     'index', 'copy', 'roll'):
+                self._satura('FEA', 'FEAT')
+                if _ARG.get(n, 2) == 2:
+                    self._satura('FEB', 'FEBT')
+            amplio = getattr(self, '_an_' + n, None) if self.amplio else None
+            (amplio or getattr(self, '_op_' + n))()
+        e.si(1 - (e.FESP < _ARG.get(n, 2)), haz)
 
     def _da(self, v, logico=0):
         e = self.e
@@ -1011,34 +1153,265 @@ class Funciones:
         e.pon('FERT', logico)
         e.pon('FEPO', 1)
 
-    def _binaria(self, metodo):
-        """FER = B metodo A"""
+    # --- números anchos ---
+    # Uno que no cabe en Q32.32 es celda * 2^k, con |celda| de 2^62 a 2^63, y
+    # lleva k + 1 donde los demás dicen si son lógicos.
+    def _satura(self, n, t):
+        """El número n, de clase t, sin exponente"""
+        e = self.e
+        e.si(1 < getattr(e, t), lambda: (
+            e.si(self._es_neg(getattr(e, n)), lambda: e.pon(n, MIT + 1),
+                 lambda: e.pon(n, MIT - 1)),
+            e.pon(t, 0)))
+
+    def _clase(self):
+        """La de A si es ancho; si no, número"""
+        return (1 < self.e.FEAT) * self.e.FEAT if self.amplio else 0
+
+    def _magnitudes(self):
+        """FEX, FES = |B| y su signo; FEY, FES2 = los de A"""
         e = self.e
         e.pon('FEX', e.FEB)
         e.pon('FEY', e.FEA)
-        metodo()
+        self._abs('FEX', 'FES')
+        self._abs('FEY', 'FES2')
+
+    def _pide_fija(self):
+        """A, ancho, a las celdas de `_fija`"""
+        e = self.e
+        e.pon('FEX', e.FEA)
+        self._abs('FEX', 'FWS')
+        e.pon('FWK', e.FWA + SESGO)
+        e.pon('FWF', 1)
+
+    def _ancha(self):
+        """FER, FERT = lo que falte según FWF: 1 nada, 2 producto, 3 suma o
+        4 cociente de FEX * 2^FWB y FEY * 2^FWA, de signos FES y FES2"""
+        e = self.e
+
+        def mitad(n, k, de=1):
+            e.pon(n, getattr(e, n) // 2)
+            e.pon(k, getattr(e, k) + de)
+
+        def doble(n, k, de=1):
+            e.pon(n, getattr(e, n) * 2)
+            e.pon(k, getattr(e, k) - de)
+        signo = lambda: e.pon('FWS', igual(e.FES + e.FES2, 1))
+
+        def producto():
+            signo()
+            e.pon('FWK', e.FWA + e.FWB + (SESGO + F))
+
+            def haz():
+                for n in ('FEX', 'FEY'):
+                    e.mientras(getattr(e, n) < (1 << 62),
+                               lambda: doble(n, 'FWK'))
+                # los 64 bits altos
+                e.pon('FEU', e.FEX % UNO)
+                e.pon('FEV', e.FEY % UNO)
+                e.pon('FEX', e.FEX // UNO)
+                e.pon('FEY', e.FEY // UNO)
+                e.pon('FEX', e.FEX * e.FEY + (e.FEX * e.FEV // UNO
+                                              + e.FEY * e.FEU // UNO))
+            e.si((0 < e.FEX) * (0 < e.FEY), haz, lambda: e.pon('FEX', 0))
+
+        def suma():
+            e.mientras(e.FWA < e.FWB, lambda: mitad('FEY', 'FWA'))
+            e.mientras(e.FWB < e.FWA, lambda: mitad('FEX', 'FWB'))
+            e.pon('FWK', e.FWA + SESGO)
+            e.pon('FWS', e.FES)
+            e.si(igual(e.FES, e.FES2), lambda: e.pon('FEX', e.FEX + e.FEY),
+                 lambda: e.si(e.FEX < e.FEY, lambda: (
+                     e.pon('FWS', e.FES2), e.pon('FEX', e.FEY - e.FEX)),
+                     lambda: e.pon('FEX', e.FEX - e.FEY)))
+
+        def cociente():
+            signo()
+            e.pon('FWK', e.FWB + (SESGO + F) - e.FWA)
+
+            def haz():
+                e.mientras(e.FEX < (1 << 62), lambda: doble('FEX', 'FWK'))
+                e.mientras(UNO - 1 < e.FEY, lambda: mitad('FEY', 'FWK', -1))
+                e.mientras(e.FEY < (1 << 31), lambda: doble('FEY', 'FWK', -1))
+                e.pon('FEX', e.FEX // e.FEY)
+            e.si(e.FEX * igual(e.FEY, 0), lambda: e.pon('FEX', 0))
+            e.si(e.FEX, haz)
+        for k, f in ((2, producto), (3, suma), (4, cociente)):
+            e.si(igual(e.FWF, k), f)
+        self._fija()
+
+    def _fija(self):
+        """FER, FERT = FEX * 2^(FWK - SESGO), redondeado según FWR (1 hacia
+        cero, 2 abajo, 3 arriba, 4 al más cercano) y con el signo FWS"""
+        e = self.e
+        mitad = lambda: (e.pon('FEX', e.FEX // 2), e.pon('FWK', e.FWK + 1))
+        cabe = lambda: e.mientras(MIT - 1 < e.FEX, mitad)
+
+        def redondea():
+            # FEY = uno, a la escala de FEX
+            e.pon('FEY', UNO)
+            e.pon('FEU', e.FWK - SESGO)
+            e.mientras(e.FEU, lambda: (e.pon('FEY', e.FEY // 2),
+                                       e.pon('FEU', e.FEU - 1)))
+            e.pon('FEV', e.FEX % e.FEY)
+            e.pon('FEX', e.FEX - e.FEV)
+            e.pon('FEU', 0)
+            e.si(e.FEV, lambda: (
+                e.si(igual(e.FWR, 2), lambda: e.pon('FEU', e.FWS)),
+                e.si(igual(e.FWR, 3), lambda: e.pon('FEU', 1 - e.FWS)),
+                e.si(igual(e.FWR, 4), lambda: e.pon(
+                    'FEU', e.FEY < e.FEV * 2 + 1 - e.FWS))))
+            e.si(e.FEU, lambda: e.pon('FEX', e.FEX + e.FEY))
+            cabe()
+
+        def haz():
+            cabe()
+            e.mientras((e.FWK < SESGO) * (0 < e.FEX), mitad)
+            e.mientras((SESGO < e.FWK) * (e.FEX < (1 << 62)), lambda: (
+                e.pon('FEX', e.FEX * 2), e.pon('FWK', e.FWK - 1)))
+            e.si(e.FWR * (e.FWK < SESGO + F), redondea)
+            e.si(SESGO + MAX_EXP < e.FWK, lambda: e.pon('FWK', SESGO + MAX_EXP))
+            e.pon('FER', e.FEX)
+            e.si(e.FWS * (0 < e.FER), lambda: self._neg('FER'))
+            e.si(SESGO < e.FWK, lambda: e.pon('FERT', e.FWK - (SESGO - 1)))
+        e.pon('FER', 0)
+        e.pon('FERT', 0)
+        e.pon('FEPO', 1)
+        e.si(e.FEX, haz)
+
+    def _suma(self, v):
+        lejos = lambda v: MIT - 1 < v + (1 << 62)
+        self.e.si(lejos(self.e.FEA) + lejos(self.e.FEB), self._desborda,
+                  lambda: self._da(v))
+
+    def _op_add(self): self._suma(self.e.FEA + self.e.FEB)
+    def _op_sub(self): self._suma(self.e.FEB - self.e.FEA)
+
+    def _op_mul(self):
+        e = self.e
+        self._magnitudes()
+        e.pon('FEU', e.FEX // UNO)
+        e.pon('FEG', e.FEY // UNO)
+
+        def cabe():
+            e.pon('FEX', e.FEB)
+            e.pon('FEY', e.FEA)
+            self._da(self._producto())
+        e.si((1 << 31) - 1 < (e.FEU + 1) * (e.FEG + 1), self._desborda, cabe)
+
+    def _op_div(self):
+        e = self.e
+        self._magnitudes()
+        e.pon('FEU', 0)
+        e.si(e.FEY, lambda: e.pon('FEU', e.FEX // e.FEY))
+        e.si((1 << 31) - 1 < e.FEU, self._desborda,
+             lambda: (self._div_abs(False), self._da(e.FEX)))
+
+    def _an_mul(self):
+        self._magnitudes()
+        self.e.pon('FWF', 2)
+
+    def _an_add(self):
+        self._magnitudes()
+        self.e.pon('FWF', 3)
+
+    def _an_sub(self):
+        self._magnitudes()
+        self.e.pon('FES2', 1 - self.e.FES2)
+        self.e.pon('FWF', 3)
+
+    def _an_div(self):
+        self._magnitudes()
+        self.e.pon('FWF', 4)
+
+    def _an_idiv(self):
+        self._an_div()
+        self.e.pon('FWR', 1)
+
+    def _op_exp(self):
+        """La base de más de 2^31 no llega aquí; el resultado sí"""
+        e = self.e
+        e.pon('FEX', e.FEB)
+        e.pon('FEY', e.FEA)
+
+        def exp2():
+            self._abs('FEX', 'FES')
+            self._abs('FEY', 'FES2')
+            # el logaritmo no pasa de 32, pero el exponente es cualquiera
+            e.si((1 << 31) - 1 < (e.FEX // UNO + 1) * (e.FEY // UNO + 1),
+                 lambda: (e.pon('FEX', 40 * UNO),
+                          e.si(igual(e.FES + e.FES2, 1),
+                               lambda: self._neg('FEX'))),
+                 self._mul_abs)
+            e.si(self._menor(31 * UNO - 1, e.FEX), lambda: e.pon('FWH', 1))
+            self._exp2()
+        self._potencia(exp2)
+        e.si(e.FWH, self._desborda, lambda: self._da(e.FEX))
+
+    def _an_exp(self):
+        """Por logaritmos: el del resultado dice si cabe"""
+        e = self.e
+        self._satura('FEA', 'FEAT')
+        e.pon('FEX', e.FEB)
+        e.pon('FEY', e.FEA)
+        e.pon('FWK', e.FWB + SESGO)
+
+        def exp2():
+            e.pon('FEX', e.FEX + e.FWB * UNO)
+            e.pon('FWK', SESGO)
+            self._abs('FEX', 'FES')
+            self._abs('FEY', 'FES2')
+            tope = 2 * MAX_EXP * UNO
+            e.si((1 << 31) - 1 < (e.FEX // UNO + 1) * (e.FEY // UNO + 1),
+                 lambda: (e.pon('FEX', tope),
+                          e.si(igual(e.FES + e.FES2, 1),
+                               lambda: self._neg('FEX'))),
+                 self._mul_abs)
+            e.si(self._menor(tope, e.FEX), lambda: e.pon('FEX', tope))
+
+            def largo():
+                e.pon('FWK', e.FEX // UNO + (SESGO - 30))
+                e.pon('FEX', e.FEX % UNO + 30 * UNO)
+            e.si(self._menor(31 * UNO - 1, e.FEX), largo)
+            self._exp2()
+        self._potencia(exp2)
+        e.si(igual(e.FWK, SESGO), lambda: self._da(e.FEX), lambda: (
+            self._abs('FEX', 'FWS'), e.pon('FWF', 1)))
+
+    def _op_atan(self):
+        e = self.e
+        e.pon('FEX', e.FEB)
+        e.pon('FEY', e.FEA)
+        self._atan()
         self._da(e.FEX)
 
-    def _op_add(self): self._da(self.e.FEA + self.e.FEB)
-    def _op_sub(self): self._da(self.e.FEB - self.e.FEA)
-    def _op_mul(self): self._binaria(self._mul)
-    def _op_div(self): self._binaria(self._div)
-    def _op_exp(self): self._binaria(self._potencia)
-    def _op_atan(self): self._binaria(self._atan)
+    def _an_atan(self):
+        """Solo cuenta la proporción"""
+        e = self.e
+        self._magnitudes()
+        e.mientras(e.FWA < e.FWB, lambda: (e.pon('FEY', e.FEY // 2),
+                                           e.pon('FWA', e.FWA + 1)))
+        e.mientras(e.FWB < e.FWA, lambda: (e.pon('FEX', e.FEX // 2),
+                                           e.pon('FWB', e.FWB + 1)))
+        e.si(e.FES * (0 < e.FEX), lambda: self._neg('FEX'))
+        e.si(e.FES2 * (0 < e.FEY), lambda: self._neg('FEY'))
+        self._atan()
+        self._da(e.FEX)
+
     def _op_dup(self):
         self._da(self.e.FEA, self.e.FEAT)
         self.e.pon('FEQU', 0)
     def _op_pop(self): pass
     def _op_true(self): self._da(UNO, 1)
     def _op_false(self): self._da(0, 1)
-    def _op_cvr(self): self._da(self.e.FEA)
+    def _op_cvr(self): self._da(self.e.FEA, self._clase())
 
     def _op_neg(self):
-        self._da(self.e.FEA)
+        self._da(self.e.FEA, self._clase())
         self._neg('FER')
 
     def _op_abs(self):
-        self._da(self.e.FEA)
+        self._da(self.e.FEA, self._clase())
         self._abs('FER', 'FES')
 
     def _op_exch(self):
@@ -1051,6 +1424,10 @@ class Funciones:
     def _entero(self, modo):
         """cvi y truncate, hacia cero; floor, ceiling y round"""
         e = self.e
+        if self.amplio:
+            self._pide_fija()
+            e.pon('FWR', ('cero', 'suelo', 'techo', 'medio').index(modo) + 1)
+            return
         e.pon('FEX', e.FEA)
         if modo == 'cero':
             self._abs('FEX', 'FES')
@@ -1069,25 +1446,36 @@ class Funciones:
 
     def _op_idiv(self):
         e = self.e
-        e.pon('FEX', e.FEB)
-        e.pon('FEY', e.FEA)
-        self._abs('FEX', 'FES')
-        self._abs('FEY', 'FES2')
+        self._magnitudes()
         e.si(e.FEY, lambda: e.pon('FEX', e.FEX // e.FEY * UNO),
              lambda: e.pon('FEX', 0))
         e.si(igual(e.FES + e.FES2, 1), lambda: self._neg('FEX'))
         self._da(e.FEX)
 
     def _op_mod(self):
+        """El resto lleva el signo de B"""
         e = self.e
-        e.pon('FEX', e.FEB)
-        e.pon('FEY', e.FEA)
-        self._abs('FEX', 'FES')
-        self._abs('FEY', 'FES2')
+        self._magnitudes()
         e.si(e.FEY, lambda: e.pon('FEX', e.FEX % e.FEY),
              lambda: e.pon('FEX', 0))
         e.si(e.FES, lambda: self._neg('FEX'))
         self._da(e.FEX)
+
+    def _an_mod(self):
+        e = self.e
+        self._magnitudes()
+
+        def resto():
+            e.pon('FEX', e.FEX % e.FEY)
+            e.pon('FWK', e.FWA + SESGO)
+            e.mientras(e.FWA < e.FWB, lambda: (
+                e.pon('FEX', e.FEX * 2 % e.FEY), e.pon('FWB', e.FWB - 1)))
+        # con menos exponente que A, B ya es el resto
+        e.pon('FWK', e.FWB + SESGO)
+        e.si(e.FEY, lambda: e.si(1 - (e.FWB < e.FWA), resto),
+             lambda: e.pon('FEX', 0))
+        e.pon('FWS', e.FES)
+        e.pon('FWF', 1)
 
     def _unaria(self, metodo):
         e = self.e
@@ -1096,17 +1484,47 @@ class Funciones:
         self._da(e.FEX)
 
     def _op_sqrt(self): self._unaria(self._raiz)
-    def _op_sin(self): self._unaria(self._seno)
+
+    def _an_sqrt(self):
+        e = self.e
+        e.pon('FEX', e.FEA)
+        e.si(self._es_neg(e.FEX), lambda: e.pon('FEX', 0))
+        e.si(e.FWA % 2, lambda: (e.pon('FWA', e.FWA + 1),
+                                 e.pon('FEX', e.FEX // 2)))
+        self._raiz()
+        e.pon('FWK', e.FWA // 2 + SESGO)
+        e.pon('FWS', 0)
+        e.pon('FWF', 1)
+
+    def _grados(self):
+        """FEA, si es ancho, sin las vueltas enteras"""
+        e = self.e
+
+        def haz():
+            self._abs('FEA', 'FES')
+            e.pon('FEA', e.FEA % (360 * UNO))
+            e.mientras(e.FWA, lambda: (
+                e.pon('FEA', e.FEA * 2 % (360 * UNO)),
+                e.pon('FWA', e.FWA - 1)))
+            e.si(e.FES * (0 < e.FEA), lambda: self._neg('FEA'))
+        if self.amplio:
+            e.si(e.FWA, haz)
+
+    def _op_sin(self):
+        self._grados()
+        self._unaria(self._seno)
 
     def _op_cos(self):
-        self._unaria(self._seno)
-        self.e.pon('FER', self.e.FEY)
+        self._grados()
+        self._unaria(self._coseno)
 
     def _logaritmo(self, factor):
         e = self.e
 
         def haz():
             self._log2()
+            if self.amplio:
+                e.pon('FEX', e.FEX + e.FWA * UNO)
             e.pon('FEY', q(factor))
             self._mul()
         e.pon('FEX', e.FEA)
@@ -1117,14 +1535,31 @@ class Funciones:
     def _op_ln(self): self._logaritmo(0.6931471805599453)
     def _op_log(self): self._logaritmo(0.3010299956639812)
 
-    def _op_eq(self): self._da(igual(self.e.FEA, self.e.FEB) * UNO, 1)
-    def _op_ne(self): self._da((1 - igual(self.e.FEA, self.e.FEB)) * UNO, 1)
-    def _op_lt(self): self._da(self._menor(self.e.FEB, self.e.FEA) * UNO, 1)
-    def _op_gt(self): self._da(self._menor(self.e.FEA, self.e.FEB) * UNO, 1)
-    def _op_ge(self):
-        self._da((1 - self._menor(self.e.FEB, self.e.FEA)) * UNO, 1)
-    def _op_le(self):
-        self._da((1 - self._menor(self.e.FEA, self.e.FEB)) * UNO, 1)
+    def _iguales(self):
+        e = self.e
+        v = igual(e.FEA, e.FEB)
+        return v * igual(e.FWA, e.FWB) if self.amplio else v
+
+    def _op_eq(self): self._da(self._iguales() * UNO, 1)
+    def _op_ne(self): self._da((1 - self._iguales()) * UNO, 1)
+
+    def _ordena(self, a, b, no):
+        """a < b, o lo contrario; entre anchos manda el de más exponente"""
+        e = self.e
+        va, vb, ka, kb = (getattr(e, p + n) for p in ('FE', 'FW')
+                          for n in (a, b))
+        menor = self._menor(va, vb)
+        if self.amplio:
+            e.pon('FEX', menor)
+            e.si(ka < kb, lambda: e.pon('FEX', 1 - self._es_neg(vb)))
+            e.si(kb < ka, lambda: e.pon('FEX', self._es_neg(va)))
+            menor = e.FEX
+        self._da((1 - menor if no else menor) * UNO, 1)
+
+    def _op_lt(self): self._ordena('B', 'A', False)
+    def _op_gt(self): self._ordena('A', 'B', False)
+    def _op_ge(self): self._ordena('B', 'A', True)
+    def _op_le(self): self._ordena('A', 'B', True)
 
     def _op_not(self):
         e = self.e

@@ -157,7 +157,7 @@ vértice/parche.  Los buffers de fila de tipo 5 guardan `VerticesPerRow`
 vértices de la fila anterior y actual (cada uno ~8 celdas de cinta, p. ej.
 unos miles de vértices por fila), y se procesan en streaming sin cargar la
 malla entera.  Cada quad (ant[i], ant[i+1], act[i+1], act[i]) se parte en dos
-triángulos con la misma diagonal que MuPDF/PDFium; si los cuatro vértices
+triángulos, siempre por la misma diagonal; si los cuatro vértices
 caen en el mismo píxel se escribe una sola vez su color medio (coalescencia
 subpíxel), lo que evita el coste de setup en mallas densas.
 

@@ -31,10 +31,6 @@ API pública
   - `consumidor_flate(L)`: callback `(b, C)` para
     `flate.emitir_flate(b, consumir=..., buffer=False)`: cada byte
     descomprimido se escribe en `src` y avanza `CARG_IDX`.
-  - `datos_ccitt(img, datos, params=None)`: atajo de referencia Python para
-    `/Filter /CCITTFaxDecode` con `/DecodeParms` (delega en `ccitt.py`,
-    completa `/Columns`/`/Rows` con `img.W`/`img.H` y devuelve `img.nbytes`
-    bytes empaquetados 1 bpc MSB-first); ver también `imagen_stream.py`.
   - `emitir_pintado(b, L, img)`: decodifica, remuestrea (`nearest` o
     `box` separable con pesos Q8 normalizados a 256) y pinta con recorte a
     página y volteo X/Y.
@@ -70,7 +66,7 @@ Límites del prototipo
     caben en 4 M celdas junto a las tablas (300 KB de fuente y ~200 KB de
     LUT/tablas). Las imágenes enormes (varios GB descomprimidos) no caben:
     su diseño de streaming requiere un consumidor push que no almacene la
-    imagen (ver README de la entrega). Las tablas de geometría `h_x/h_w` y
+    imagen (ver readme.md de la entrega). Las tablas de geometría `h_x/h_w` y
     `wy_a/wy_b/vfin` tienen O(W+OW) y O(H) celdas; generarlas como código
     estático sirve para pruebas y tamaños moderados, pero para decenas de
     miles de filas/columnas el lector debería rellenarlas en tiempo de
@@ -795,28 +791,6 @@ def consumidor_flate(L):
         _escribir_idx(b, L, 'src', idx, C['BYTE'])
         b.add(idx, 1)
     return consumir
-
-
-def datos_ccitt(img, datos, params=None):
-    """Decodifica un stream CCITTFaxDecode listo para la matriz `src`.
-
-    `params` es el `/DecodeParms` de la imagen (dict con claves con o sin
-    `/`; si faltan `/Columns` o `/Rows` se usan `img.W` e `img.H`).  El
-    resultado tiene `img.nbytes` bytes empaquetados MSB-first (1 bpc) y el
-    sentido `/BlackIs1` que indique `/DecodeParms`; lanza ValueError si el
-    número de filas/bytes no coincide con la imagen.
-    """
-    import ccitt
-    p = ccitt.normalizar_parametros(params)
-    p.setdefault('columns', img.W)
-    p.setdefault('rows', img.H)
-    res = ccitt.decodificar(datos, **p)
-    if res.filas != img.H or len(res.datos) != img.nbytes:
-        raise ValueError('CCITT: %d filas/%d bytes no coinciden con la '
-                         'imagen %dx%d (%d bytes)'
-                         % (res.filas, len(res.datos), img.W, img.H,
-                            img.nbytes))
-    return res.datos
 
 
 def emitir_fondo(b, L, img, color=(255, 255, 255)):

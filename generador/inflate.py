@@ -42,6 +42,8 @@ nada y el acceso no se calcula, porque el cuerpo lento ya no se emite. El antigu
 sin arena equivale al mapa físico 2*x.
 """
 
+import arit_puro
+import indice
 from bfasm import BF
 import tarjetas
 
@@ -194,10 +196,6 @@ def _desplaza(s):
     return '[' + '-' + der + '[' + '-' + izq + '+' + der + ']' + izq * 2 + ']' + der
 
 
-_MARCA_ABRE = '><' * 10
-_MARCA_FIN = '<>' * 10
-
-
 def _mover(b, destino):
     """Mueve el puntero de b.pos a destino (coordenadas físicas)."""
     d = destino - b.pos
@@ -331,20 +329,12 @@ def _escribir_rel(m):
     return r.txt()
 
 
-def _marca(datos):
-    bits = []
-    for v in datos:
-        x = (v << 1) ^ (v >> 63)
-        x &= (1 << 64) - 1
-        bits.append(format(x, '032b'))
-    cuerpo = []
-    for b in ''.join(bits):
-        cuerpo.append('+-' if b == '0' else '-+')
-    return _MARCA_ABRE + ''.join(cuerpo)
-
-
-def _deltas(tmpp, idxp, otrop, basep):
-    return (idxp - tmpp, otrop - tmpp, basep - tmpp)
+def _acceso(b, escribir, base, idx, otro, sent=1):
+    """otro = tabla[idx], o tabla[idx] = otro; sent -1: hacia direcciones bajas."""
+    s, pos = arit_puro.acceso(escribir, b.pos, b._fis(base), b._fis(idx),
+                              b._fis(otro), b._salto, sent)
+    b.emit(s)
+    b.pos = pos
 
 
 def leer_dinamico(b, base, idx, out, tmp):
@@ -357,7 +347,7 @@ def leer_dinamico(b, base, idx, out, tmp):
     tmpp = b._fis(tmp)
     basep = b._fis(base)
     CA = idxp - 1
-    if b.arena is None:
+    if b.arena is None and b.mapa is None:
         _goto_fisico(b, outp)
         b.emit('[-]')
         _copia_fisica(b, idxp, CA, tmpp)
@@ -379,11 +369,8 @@ def leer_dinamico(b, base, idx, out, tmp):
         b.emit('[-]')
         b.pos = CA
         return
-    # bf2c reconoce el marcador DYN y emite un acceso O(1); el cuerpo lento
-    # no se emite: en un interprete BF corriente este acceso no se calcula.
-    b.emit(_marca((0,) + _deltas(tmpp, idxp, outp, basep)))
-    b.emit(_MARCA_FIN)
-    b.pos = tmpp
+    # Brainfuck estándar; bf2c baja la secuencia entera a un acceso O(1)
+    _acceso(b, False, base, idx, out)
 
 
 def escribir_dinamico(b, base, idx, val, tmp):
@@ -396,7 +383,7 @@ def escribir_dinamico(b, base, idx, val, tmp):
     tmpp = b._fis(tmp)
     basep = b._fis(base)
     CA = idxp - 1
-    if b.arena is None:
+    if b.arena is None and b.mapa is None:
         _copia_fisica(b, idxp, CA, tmpp)
         _goto_fisico(b, CA)
         b.emit('+')
@@ -422,14 +409,12 @@ def escribir_dinamico(b, base, idx, val, tmp):
         b.emit('<<[-<<]')
         b.pos = CA - 2
         return
-    b.emit(_marca((1,) + _deltas(tmpp, idxp, valp, basep)))
-    b.emit(_MARCA_FIN)
-    b.pos = tmpp
+    _acceso(b, True, base, idx, val)
 
 
 def _leer_dinamico(b, C, base, idx, out):
     """out = base[idx]. Conserva base e idx. Deja el pasillo a cero."""
-    if b.arena is not None or b.hueco:
+    if b.solo or b.mapa is not None or b.arena is not None or b.hueco:
         leer_dinamico(b, base, idx, out, C['TMP'])
         return
     A = C['CORREDOR']
@@ -457,7 +442,7 @@ def _leer_dinamico(b, C, base, idx, out):
 
 def _escribir_dinamico(b, C, base, idx, val):
     """base[idx] = val. Conserva idx y val. Deja el pasillo a cero."""
-    if b.arena is not None or b.hueco:
+    if b.solo or b.mapa is not None or b.arena is not None or b.hueco:
         escribir_dinamico(b, base, idx, val, C['TMP'])
         return
     A = C['CORREDOR']
@@ -491,6 +476,8 @@ def _escribir_dinamico(b, C, base, idx, val):
 
 def _igual(b, C, a, val, out):
     """out = 1 si a == val, si no 0. Conserva a; deja temporales a cero."""
+    if indice.igual_k(b, a, val, out, C['TMP'], C['TMP2'], C['TMP3']):
+        return
     b.clear(C['TMP'])
     b.clear(C['TMP2'])
     b.copy(a, C['TMP'], C['TMP2'])
@@ -539,6 +526,8 @@ def _cuenta_lens(b, C, lens, cnt):
 
 def _igual_celda(b, C, a, otra, out):
     """out = 1 si a == otra, si no 0. Conserva a y otra."""
+    if indice.igual(b, a, otra, out, C['TMP'], C['TMP2'], C['TMP3']):
+        return
     b.clear(C['TMP'])
     b.clear(C['TMP2'])
     b.copy(a, C['TMP'], C['TMP2'])
@@ -696,6 +685,7 @@ def _paso_almacenado(b, C, src, dst):
 
 
 def _byte_almacenado(b, C, src, dst):
+    _hace_sitio(b, C)
     _tomar_entrada(b, C, C['EI_OK'])
     _leer = C.get('SRC_LEER')
     def lee():
@@ -968,7 +958,23 @@ def _bloque_comprimido(b, C):
     b.while_(C['CONT2'], lambda: _paso_simbolo(b, C))
 
 
+def _hace_sitio(b, C):
+    """Si no cabe ya la copia más larga, `vacia`"""
+    if C['VACIA'] is None:
+        return
+    poner(b, C['CONST'], 258)
+    menor(b, C['RESTA_OUT'], C['CONST'], C['LESS'],
+          C['L0'], C['L1'], C['L2'], C['L3'])
+
+    def sin_sitio():
+        _copiar(b, C['DSTPOS'], C['RESTA_OUT'], C['TMP'])
+        C['VACIA'](C['DSTPOS'])
+        restar_celda(b, C['RESTA_OUT'], C['DSTPOS'], C['TMP'], C['TMP2'])
+    si(b, C['LESS'], sin_sitio)
+
+
 def _paso_simbolo(b, C):
+    _hace_sitio(b, C)
     es_cero(b, C['ABORTA'], C['FLAG'], C['TMP'], C['TMP2'])
     def cuerpo():
         _decodificar(b, C, C['CNT_LL'], C['SIM_LL'], 15, C['SYM'])
@@ -1173,7 +1179,8 @@ def _escribir_salida(b, C, val_cell):
 
 def emitir_inflate(b, src, src_len, dst, out_len, work, src_off=None, dst_off=None,
                    src_resta=False, limite_entrada=None, limite_salida=None,
-                   max_entrada=None, max_salida=None, src_leer=None):
+                   max_entrada=None, max_salida=None, src_leer=None,
+                   vacia=None):
     """Emite en b el descompresor. Ver el docstring del módulo.
 
     Con `src_off` (celda con desplazamiento) el flujo empieza en
@@ -1183,6 +1190,10 @@ def emitir_inflate(b, src, src_len, dst, out_len, work, src_off=None, dst_off=No
     Con `src_leer` (callback `(b, C, idx_cell, out_cell)`) la lectura del
     flujo comprimido se delega al llamante: permite streaming por ventanas
     (BFRANG) de streams mayores que la ventana sin cargar todo el PDF.
+
+    Con `vacia` (callback `(celda)`), cuando el cupo de salida se acaba se
+    llama con la posición de salida: ha de llevarse lo que haya, dejar al
+    principio del destino los 32768 últimos octetos y poner en la celda 32768.
 
     `limite_entrada`/`limite_salida` son celdas con el máximo de bytes que se
     pueden leer del origen y escribir en el destino (relativo a src_off /
@@ -1194,6 +1205,7 @@ def emitir_inflate(b, src, src_len, dst, out_len, work, src_off=None, dst_off=No
     C = _preparar_estado(b, src, dst, work)
     C['SRC_RESTA'] = src_resta
     C['SRC_LEER'] = src_leer
+    C['VACIA'] = vacia
     for i in range(TAMANO_ESTADO):
         b.clear(work + i)
     b.clear(work + DESPLAZAMIENTO_CORREDOR - 1)

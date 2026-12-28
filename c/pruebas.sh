@@ -42,6 +42,12 @@ printf '' | "$TMP/io_m" > "$TMP/eof_m.out"
 cmp "$TMP/eof_n.out" "$TMP/uno.esp" || fallo "EOF normal"
 cmp "$TMP/eof_m.out" "$TMP/uno.esp" || fallo "EOF --mas-uno"
 
+# mover un cero no se lleva por delante lo que se puso antes
+printf '%s' '>+++<>>>>[-]+[<<<<>>>[-]+++<<<[->+>>+<<<]>>>[-<<<+>>>]<<<+>>>>-]<<<<.>.>.>.>.' > "$TMP/cero_m.bf"
+"$BF2C" "$TMP/cero_m.bf" > "$TMP/cero_m.c"
+cc -O2 -o "$TMP/cero_m" "$TMP/cero_m.c"
+[ "$("$TMP/cero_m" | od -An -tx1 | tr -d ' \n')" = "0403000000" ] || fallo "mover un cero"
+
 # Bucle desequilibrado (puntero p) y bucle lineal/clear
 printf '+>+[>]+.<.' > "$TMP/p.bf"
 "$BF2C" --mas-uno "$TMP/p.bf" > "$TMP/p.c"
@@ -69,20 +75,29 @@ probar_bf() {
         fallo "intrincado $nombre"
     }
 }
-probar_bf idx_lectura_I A
-probar_bf idx_escritura_I A
-probar_bf idx_lectura_D B
-probar_bf idx_escritura_D B
-probar_bf dyn_lectura A
-probar_bf dyn_escritura C
-probar_bf arit_div 31
-probar_bf arit_shift A
-probar_bf arit_resta A
-probar_bf arit_menor 1
+probar_bf idx_lectura_i A
+probar_bf idx_escritura_i A
+probar_bf idx_lectura_d B
+probar_bf idx_escritura_d B
+sin_bucles() {
+    if grep -q 'while (tape\[\|while (p\[' "$TMP/$1.c"; then fallo "$1 no reconocido"; fi
+}
+probar_bf dyn_lectura A; sin_bucles dyn_lectura
+probar_bf dyn_escritura C; sin_bucles dyn_escritura
+probar_bf dyn_lectura_izq A; sin_bucles dyn_lectura_izq
+probar_bf dyn_escritura_izq C; sin_bucles dyn_escritura_izq
+# saltos largos de generador/salto.py
+probar_bf salto BC; sin_bucles salto
+# aritmética de generador/arit_puro.py: Brainfuck estándar, reconocido entero
+for caso in "arit_div =" "arit_menor 1" "arit_resta A" "arit_baja @3" "arit_sube A" "arit_mul_q16 A" \
+        "arit_igual 10" "arit_igual_k 10"; do
+    probar_bf ${caso% *} "${caso#* }"
+    sin_bucles ${caso% *}
+done
 
 # Lectura indexada de cobertura.idx_get y carga de la entrada: mismo resultado
 # que un intérprete estándar, y reconocidas (sin bucles de puntero).
-"$BF2C" "$RAIZ/c/pruebas/idx_lectura_D_fin.bf" > "$TMP/fin.c"
+"$BF2C" "$RAIZ/c/pruebas/idx_lectura_d_fin.bf" > "$TMP/fin.c"
 grep -q '(void)tape;' "$TMP/fin.c" || fallo "idx_get no reconocido"
 cc -O2 -o "$TMP/fin" "$TMP/fin.c"
 [ "$("$TMP/fin" | od -An -tx1 | tr -d ' \n')" = "4400000000" ] || fallo "idx_get"
@@ -97,7 +112,7 @@ bloque_p='+++++[>+++++++++++++<-]>.+[>]+.'
 : > "$TMP/abs.bf"
 : > "$TMP/p_big.bf"
 i=0
-while [ "$i" -lt 140 ]; do
+while [ "$i" -lt 220 ]; do
     printf '%s' "$bloque_abs" >> "$TMP/abs.bf"
     printf '%s' "$bloque_p" >> "$TMP/p_big.bf"
     i=$((i + 1))

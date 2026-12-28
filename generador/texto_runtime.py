@@ -1298,7 +1298,7 @@ class TextoRuntime:
         self._igual('T9', 'CODE_LEN', 'F2')
         self._or('F1', 'F2', out)
         self._cp('T4', 'CODE_LEN')
-        self._add('T4', -n)   # inicio = len - n
+        self._si(out, lambda: self._add('T4', -n))   # inicio = len - n
         for i, ch in enumerate(texto):
             def mira(i=i, ch=ch):
                 self._cp('IDX', 'T4')
@@ -1427,7 +1427,7 @@ class TextoRuntime:
         self._igual_val('T2', 43, 'F3')
         self._or('F2', 'F3', 'F4')
         # si es digit o signo
-        self._menor_val(47, 'T2', 'F2')   # 48 <= T2
+        self._menor_val(48, 'T2', 'F2')   # 48 <= T2
         self._menor('T2', 58, 'F3')       # T2 <= 57
         self._and('F2', 'F3', 'F4')
         self._igual_val('T2', 45, 'F3')
@@ -1466,7 +1466,7 @@ class TextoRuntime:
         def ent():
             self._clear('FLAG2')
             self._leer_pdf(pos_name, 'T2')
-            self._menor_val(47, 'T2', 'F1')
+            self._menor_val(48, 'T2', 'F1')
             self._menor('T2', 58, 'F2')
             self._and('F1', 'F2', 'F3')
             def dig():
@@ -1496,7 +1496,7 @@ class TextoRuntime:
                     self._menor('J', 3, 'F2')
                     def lee(peso=peso):
                         self._leer_pdf(pos_name, 'T2')
-                        self._menor_val(47, 'T2', 'F1')
+                        self._menor_val(48, 'T2', 'F1')
                         self._menor('T2', 58, 'F3')
                         self._and('F1', 'F3', 'F4')
                         def dig():
@@ -1513,7 +1513,7 @@ class TextoRuntime:
             def resto():
                 self._clear('FLAG2')
                 self._leer_pdf(pos_name, 'T2')
-                self._menor_val(47, 'T2', 'F1')
+                self._menor_val(48, 'T2', 'F1')
                 self._menor('T2', 58, 'F3')
                 self._and('F1', 'F3', 'F4')
                 def dig():

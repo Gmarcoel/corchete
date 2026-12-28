@@ -25,7 +25,7 @@ import fuentes_bf as fbf
 from fuentes_bf import _pon, leer_byte, leer_u16, leer_u32
 from bfasm import SCRATCH
 from fuentes_runtime import (FF_BUF_LOG, FF_BUF_CAP, FF_RANURAS, FF_CG_LOG,
-                             FF_CLAVE_LOG, FF_BASE_LOG, FF_SID_LOG,
+                             FF_CLAVE_LOG, FF_GNUM_LOG, FF_BASE_LOG, FF_SID_LOG,
                              FF_MAC_LOG, FF_XOR_LOG, FF_ANCHO_LOG,
                              FF_POST_LOG, FF_RES_LOG)
 import fuentes_reserva
@@ -427,7 +427,7 @@ def _de_ascii(e, pars, fr):
 def _trae(e, pars, fr):
     """Descomprime el stream del objeto FF_OBJ en una ranura nueva."""
     b, L, c = e.b, e.L, fr.c
-    for n in ('FF_SRC', 'FF_BY', 'FF_OBJ'):
+    for n in ('FF_SRC', 'FF_BY', 'FF_OBJ', 'FF_LIBRE', 'FF_TOPE'):
         c[n] = L[n]
     fr._abrir_fontfile('FF_OBJ', inflar=False)
     _filtros(e, pars, fr)
@@ -455,9 +455,22 @@ def _trae(e, pars, fr):
         e.lt(L['FF_LIBRE'], L['FF_LIM'], L['FF_T2'])
         e.if_zero(L['FF_T2'], lambda: e.set(L['FF_T1'], 1))
         e.if_nonzero(L['FF_T1'], lambda: _vacia(e))
+        _pon(e, L['FF_LIM'], L['FF_TOPE'])
         e.sub_celda(L['FF_LIM'], L['FF_LIBRE'])
 
         def flate():
+            if pars.infla2 is not None:
+                e.if_zero(L['FL_ASC'], del_pdf)
+                e.if_nonzero(L['FL_ASC'], octeto_a_octeto)
+            else:
+                octeto_a_octeto()
+
+        def del_pdf():
+            pars.descomprime('FR_ST_DATA', 'FR_ST_LEN', 'letras',
+                             'FF_LIBRE', 'FF_TOPE')
+            _pon(e, c['IA_SA'], L['FF_IND'])
+
+        def octeto_a_octeto():
             inflate.emitir_inflate(
                 b, FF_BUF_LOG, c['FR_ST_LEN'], FF_BUF_LOG, L['FF_IND'],
                 fr._a_inflate_work(), src_off=c['FR_ST_DATA'],
@@ -639,9 +652,12 @@ def _prepara(e, pars, fr):
     e.if_zero(L['ES_CFF'], tt)
     e.if_nonzero(L['ES_CFF'], lambda: e.if_nonzero(
         L['CFF_CS_N'], lambda: e.set(L['FU_LISTA'], 1)))
+    # la que no se puede dibujar cuenta como no incrustada
+    e.if_zero(L['FU_LISTA'], lambda: fr._st_set('FR_ACTIVA', 0))
     # ¿simbólica? ¿con /Encoding?
     fr._leer_flags('FR_B')
     fbf.bit_de(e, c['FR_B'], 2, L['FU_SIMB'])
+    e.igual_const(L['FU_SIMB'], 0, L['FU_NOSIMB'])
     pars.scan_key_dict('FR_OBJ', b'/Encoding', 'FR_POS', 'FR_FOUND')
     _pon(e, c['FR_FOUND'], L['FU_HAYENC'])
     e.if_nonzero(L['FU_HAYENC'], lambda: e.clear(L['FU_SIMB']))
@@ -838,11 +854,16 @@ def _busca_cmap(e, sub, cp, out):
 
 def _gid_truetype(e, cod, uni, out):
     """Simple con cmap: prueba el Unicode, el código, 0xF000 + código y la Mac;
-    en las simbólicas sin /Encoding, el Unicode va el último."""
+    en las simbólicas sin /Encoding, el Unicode va el último.  Si no es
+    simbólica, un nombre /gN que no esté en post es el glifo N."""
     b, L = e.b, e.L
     k, modo, sub, cp, f = (L['H%d' % i] for i in range(40, 45))
     e.clear(k)
     e.set(L['H45'], 1)
+    num = L['H50']
+    _lee_ff(e, FF_GNUM_LOG, cod, num)
+    e.if_zero(L['FU_NOSIMB'], lambda: e.clear(num))
+    e.if_nonzero(num, lambda: e.clear(L['H45']))
 
     def intento():
         e.clear(L['H45'])
@@ -909,6 +930,13 @@ def _gid_truetype(e, cod, uni, out):
         e.add_cell(f, L['SUB_M'])
         e.if_zero(f, lambda: _pon(e, cod, out))
     e.if_zero(out, lambda: _busca_post(e, cod, out))
+
+    def por_numero():
+        e.sub(num, 1)
+        e.lt(num, L['NUM_GID'], f)
+        e.if_nonzero(f, lambda: _pon(e, num, out))
+        e.clear(num)
+    e.if_zero(out, lambda: e.if_nonzero(num, por_numero))
     e.if_zero(out, sin_cmap)
 
 
@@ -1182,6 +1210,9 @@ def _gid_cff_simple(e, cod, out):
     def tipo2():
         e.if_zero(clave, interna)
         e.if_nonzero(clave, lambda: _busca_charset(e, clave, True, out))
+        # sin nombre es .notdef, que puede estar repetido en el charset
+        e.if_zero(clave, lambda: e.if_zero(
+            out, lambda: _busca_charset(e, clave, False, out)))
     e.if_zero(L['ES_T1'], tipo2)
 
 

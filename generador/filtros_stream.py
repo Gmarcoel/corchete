@@ -264,6 +264,8 @@ def _no_bool(b, C, x, out):
 
 
 def _igual_celda(b, C, x, y, out):
+    if indice.igual(b, x, y, out, C['A9']):
+        return
     _resta(b, C, C['A9'], x, y)
     _es_cero(b, C, C['A9'], out)
 

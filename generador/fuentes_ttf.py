@@ -144,7 +144,7 @@ Conexión con `texto.py`:
 
 Límites deliberados (documentados también en el docstring de cada clase):
   - Sin hinting TrueType (`fpgm/prep/cvt`) ni CFF: se ignoran las
-    instrucciones; MuPDF en antialias tampoco aplica hinting.
+    instrucciones.
   - TrueType compuesto: se soportan traslación XY y transformaciones
     F2Dot14 (escala, escala XY, matriz 2×2); los compuestos con
     *point matching* (`ARGS_ARE_XY_VALUES` a 0) no se alinean (se toman

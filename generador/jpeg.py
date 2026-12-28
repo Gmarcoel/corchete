@@ -2386,6 +2386,8 @@ class _EmisorJ:
     def igual_const(self, a, val, out):
         b = self.b
         C = self.C
+        if indice.igual_k(self.b, a, val, out, C['S3'], C['S2']):
+            return
         self.copiar(C['S3'], a)
         self.restar_const(C['S3'], val)
         self.es_cero(C['S3'], out)
@@ -2394,6 +2396,8 @@ class _EmisorJ:
     def igual_celda(self, a, c, out):
         b = self.b
         C = self.C
+        if indice.igual(self.b, a, c, out, C['S3'], C['S4'], C['S2']):
+            return
         self.copiar(C['S3'], a)
         self.copiar(C['S4'], c)
         self.restar(C['S3'], C['S4'])

@@ -1,7 +1,7 @@
 """fuentes_reserva_extrae.py CARPETA : escribe fuentes_reserva_datos.py
 
 CARPETA es la de los doce TrueType de las fuentes de partida (ver
-LICENCIA-fuentes-reserva.txt).  Solo hace falta para rehacer los datos: el
+licencia-fuentes.txt).  Solo hace falta para rehacer los datos: el
 lector se genera con lo que hay guardado.
 
 De cada cara se quedan los contornos, tal cual, de los caracteres de
@@ -174,7 +174,7 @@ def main(carpeta):
                            'fuentes_reserva_datos.py'), 'w') as f:
         f.write('"""Contornos de las fuentes de reserva.  Lo escribe '
                 'fuentes_reserva_extrae.py; no se\nretoca a mano.  Licencia y '
-                'procedencia, en LICENCIA-fuentes-reserva.txt.\n\n'
+                'procedencia, en licencia-fuentes.txt.\n\n'
                 'Cada cara: anchos (2 octetos por glifo), loca corta y glyf, '
                 'en zlib y base 85.\n"""\n')
         f.write('GLIFOS = %d\n# Unicode de los glifos que siguen a los de '
