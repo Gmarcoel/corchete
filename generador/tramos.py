@@ -291,7 +291,7 @@ class Tramos:
         e = self.e
         e.pon('X', e.SGA)
         e.pon('I', e.BU + e.X)
-        e.pon('FILA', (e.I + e.Y) * 2 + self.ACC)
+        e.pon('FILA', ((e.Y - e.REJY) * e.REJA + e.REJC + e.X) * 2 + self.ACC)
 
         def col():
             def integra():
@@ -324,15 +324,16 @@ class Tramos:
     # --- máscaras ---
     # Fila de una máscara: cuántos tramos y, por cada uno, (desde * 2^20 +
     # hasta) * 2 + llena.  Lo que no está en la lista vale cero.
-    def _sin_lista(self):
-        """La máscara NIVEL, escrita por otro medio: que siempre se lea."""
+    def _sin_lista(self, llena=0):
+        """La máscara NIVEL, escrita por otro medio: que siempre se lea, o que
+        está llena."""
         e = self.e
 
         def marca():
             e.pon('Y', e.CY0)
             e.mientras(e.Y < e.CY1, lambda: (
                 e.pon('NQ', self._dir_lista(e.NIVEL)),
-                e.escribe(e.NQ, 1), e.escribe(e.NQ + 1, e.W * 2),
+                e.escribe(e.NQ, 1), e.escribe(e.NQ + 1, e.W * 2 + llena),
                 e.pon('Y', e.Y + 1)))
         e.si(self._con_lista(e.NIVEL), marca)
 

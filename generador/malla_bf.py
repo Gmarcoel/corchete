@@ -9,6 +9,7 @@ Las coordenadas van en 1/256 de píxel sumando B, como en el pintor.  Todo es si
 signo: lo que resta se acumula aparte (MLMAS/MLMEN) y lo interpolado se calcula
 como media ponderada, que nunca baja de cero.
 """
+import tintas
 from puro import ex, igual
 
 B = 1 << 24             # sesgo: 65536 píxeles a cada lado
@@ -38,6 +39,7 @@ VERTICES = ['ML%s%s' % (v, k) for v in ('N', 'A', 'I', 'U', 'L', 'P', 'Q', 'S')
 INTERNAS = [
     'MLPOS', 'MLBYTE', 'MLQUE', 'MLEOF', 'MLVAL', 'MLCNT', 'MLFLAG', 'MLSIG',
     'MLU', 'MLV', 'MLMAS', 'MLMEN', 'MLC0', 'MLC1', 'MLC2', 'MLC3', 'MLMAX',
+    *('MLTP%d' % i for i in range(6)),
     'MLNV', 'MLJ', 'MLFILA', 'MLT', 'MLK', 'MLI',
     'MLY', 'MLYF', 'MLYC', 'MLX', 'MLXF', 'MLXC', 'MLIDX', 'MLNUM', 'MLDEN',
     'MLEX', 'MLER', 'MLEG', 'MLEB', 'MLFX', 'MLFR', 'MLFG', 'MLFB',
@@ -170,10 +172,13 @@ class Malla:
         e.pon('MLNR', e.MLC0)
 
         def cmyk():
-            for i, k in enumerate('RGB'):
-                e.pon('MLT', getattr(e, 'MLC%d' % i) + e.MLC3)
-                e.si(e.MLT < 65280, lambda k=k: e.pon('MLN' + k, 65280 - e.MLT),
-                     lambda k=k: e.pon('MLN' + k, 0))
+            for i in range(4):
+                e.pon('MLC%d' % i, getattr(e, 'MLC%d' % i) // 256)
+            tintas.color(e, ['MLC%d' % i for i in range(4)],
+                         ('MLNR', 'MLNG', 'MLNB'),
+                         ['MLTP%d' % i for i in range(6)])
+            for k in 'RGB':
+                e.pon('MLN' + k, getattr(e, 'MLN' + k) * 256)
         # con dos componentes son números sueltos: el color se calcula luego
         e.si(e.MLNC < 2,
              lambda: (e.pon('MLNG', e.MLC0), e.pon('MLNB', e.MLC0)),

@@ -55,7 +55,7 @@ Base 0.11:
     proporción que la página.
   - Matriz de transformación actual (CTM) en coma fija 8.8 con signo y
     magnitud: `a b c d e f cm` la concatena por la izquierda. `q` y `Q`
-    guardan y restauran CTM, colores y grosor en una pila de 32 niveles.
+    guardan y restauran CTM, colores y grosor en una pila de 512 niveles.
   - Toda la geometría pasa por la CTM antes de rasterizarse. El rectángulo
     `re` conserva el atajo de caja envolvente de la versión 0.9; los caminos
     generales transforman sus vértices con la CTM y los redondean a píxel.
@@ -235,12 +235,21 @@ import salto as _salto
 import curvas_bf
 import patron_bf as _patron_bf
 import tarjetas
+import tintas as _tintas
 import ocg as _ocg
 import cache_persistente as _cp_cache
+import cmaps as _cmaps
+import fotos as _fotos
+import dibujos as _dibujos
+import texto_runtime as _texto_rt
 import anotaciones as _anotaciones
 import fuentes_runtime as _fuentes_rt
 import texto_runtime
+import bodega as _bodega
+import memo as _memo
+import interprete as _interprete
 import cifra_rt as _cifra_rt
+import destexto as _destexto
 import imagen_bf as _imagen_bf
 import imagen_do as _imgdo
 import enlinea_bf as _enlinea
@@ -356,10 +365,9 @@ RLT0, RLT1, RLT2, RLT3, RLT4, RLT5 = 150, 151, 152, 153, 154, 155
 HVAL, HWHICH, HD = 160, 161, 162
 LADO, PAGINA = 163, 164
 HF1, HF2, HF3, HF4, HF5 = 165, 166, 167, 168, 169
-# Sesión BF persistente (v0.15/v0.16): cabecera con cola de páginas
-#   "0 LADO NPAG P1 P2 ... PN\n"  (lote; el 0 inicial es centinela)
-#   "0 LADO 0 TAMANO_PDF\n"       (rango interactivo v3: NPAG = 0)
-# o la cabecera clásica fija "LADO PAGINA LEN\n".  La cola vive en la región
+# Dos cabeceras:
+#   "0 LADO 0 TAMANO_PDF\n"   el PDF se va pidiendo: ver host.c
+#   "LADO PAGINA LEN\n"       el PDF viene detrás y sale la imagen, sin host  La cola vive en la región
 # lineal libre (112 000..112 064), entre el layout de formularios/OCG y la
 # matriz de contenido.
 ACTIVO = 156
@@ -393,6 +401,13 @@ CMD_NL = 8838
 CMD_FLAG2 = 8839
 # Franja de filas pedida, FJ_K de FJ_T (0 = la página entera)
 FJ_K, FJ_T, FJ_A, FJ_HAY, FJ_SP = range(8950, 8955)
+# Si FJ_T es 0 y FJ_K no, se pide una baldosa: ver `baldosa`.  Píxeles y puntos
+# de la página entera (BAW = 0: no hay baldosas)
+BALDOSA = 1024
+BAW, BAH, BAPW, BAPH = range(8955, 8959)
+# Al repetir la página en fino (fino.py): cuál es y la baldosa que toca
+FN_PAG, FN_K = 8940, 8941
+FINO_LEE = 1 << 27      # con más contenido que esto no se repite
 
 MEDSTATE = 170
 IN_MEDIA = 171
@@ -768,13 +783,6 @@ FUENTES_FLAT_SIZE = _FU_L['FIN'] - FUENTES_FLAT_LOG
 FUENTES_FLAT_FIS = 0  # lo coloca preparar_layout_estandar como bloque compacto
 assert 0 < FUENTES_FLAT_SIZE <= (1 << 24), (
     FUENTES_FLAT_FIS, FUENTES_FLAT_SIZE)
-# Tablas de codificacion runtime (hash+Unicode, 2x256 celdas logicas) en
-# region de paso 2 propia al final de la cola fisica libre.
-_FU_ENC_LOG = _fuentes_rt.FR_ENC_KEY_LOG
-_FU_ENC_SIZE = 512
-_FU_ENC_FIS = 0  # bloque compacto colocado por el layout
-assert _FU_ENC_LOG == _fuentes_rt.FR_ENC_UC_LOG - 256
-assert 2 * _FU_ENC_SIZE <= (1 << 24), _FU_ENC_FIS
 Lcam = _cobertura.Lienzo(
     LADO_MAX, LADO_MAX, base=CAM_STATE_LOG, origen_x=0, origen_y=0,
     max_aristas=1, con_cov=False, con_fb=False,
@@ -795,6 +803,7 @@ CLIP_MASK_LOG = CAM_ACC_FIN + 16
 PINTOR_LOG = 60_000_000
 _PIN_PDF_FIS = ARENA_FIS + 2 * (PDF_BASE - ARENA_LOG)
 MALLA_ARENA_FIS = 22_608_000
+DCT_COEF_FIS = ARENA_FIS + 2 * (_pp.STREAM_LAST_LOG - ARENA_LOG) + 128
 _PIN_TABLAS_FIS = (MALLA_ARENA_FIS + 16
                    + 2 * (_malla_rt.MALLA_ARENA_HI - _malla_rt.MALLA_ARENA_BASE))
 GX_PILA_MAX = 32
@@ -804,7 +813,9 @@ _PIN_OTRAS = (_malla_bf.CELDAS + _imagen_bf.CELDAS + _imgdo.CELDAS
               + _enlinea.CELDAS
               + _jbig2_rt.CELDAS + _cifra_rt.CELDAS
               + _jpx_rt.CELDAS + _camino_bf.CELDAS + _infla.CELDAS
-              + ccitt.CELDAS + _hojas.CELDAS)
+              + ccitt.CELDAS + _hojas.CELDAS + _fotos.CELDAS
+              + _dibujos.CELDAS + _destexto.CELDAS + _memo.CELDAS
+              + _interprete.CELDAS + _cmaps.CELDAS)
 _PIN_OTRAS += ['RSAV', 'RSAF']
 _PIN_OTRAS += ['GRELLENO'] * (len(_PIN_OTRAS) % 2)
 _PIN_ARENA = _mosaico.Pintor(FB_MAX_PX, LADO_MAX, otras=_PIN_OTRAS).e.arena
@@ -830,12 +841,14 @@ assert (MALLA.FIN - MALLA.DATOS
         <= _malla_rt.MALLA_ARENA_HI - _malla_rt.MALLA_ARENA_BASE)
 PIN_REGIONES = [(PINTOR_LOG, PINTOR_FIS, 1, PINTOR_LOG + _PIN_ARENA),
                 (FB_LOG, LIENZO_FIS, 2, FB_LOG + FB_MAX_PX)]
-# Programas de las fuentes incrustadas, en lo que queda de cinta.
-FF_FIS = (PINTOR_FIS + _PIN_ARENA + 2 * PIN.FIN + 65) // 2 * 2
+# Programas de las fuentes incrustadas, detrás de todo lo demás.
+FF_FIS = 252_000_000
 PIN_REGIONES.append((_fuentes_rt.FF_BUF_LOG, FF_FIS, 2,
                      _fuentes_rt.FF_FIN + 1))
-assert FF_FIS + 2 * (_fuentes_rt.FF_FIN + 1 - _fuentes_rt.FF_BUF_LOG) + 64 \
-    < TAPE_CELDAS, 'las fuentes incrustadas no caben en la cinta'
+# Y las tablas de los CMap predefinidos.
+CMAPS_LOG = 240_000_000
+CMAPS_FIS = FF_FIS + 2 * (_fuentes_rt.FF_FIN + 1 - _fuentes_rt.FF_BUF_LOG) + 64
+assert _fuentes_rt.FF_FIN < CMAPS_LOG
 
 
 # Operandos, CTM y puntos con ocho decimales (geometria.py).
@@ -851,13 +864,17 @@ def geo(nombre):
 # Funciones y espacios de color (funcion_lee.py).
 # Con sus tiras de píxeles ocupan mucho: al final de la cinta.
 FUN_LOG = 80_000_000
-assert _fuentes_rt.FF_FIN < FUN_LOG
 FUN = _funcion_lee.Lectura(_puro.Emisor(_funcion_lee.NOMBRES), 1)
 FUN_FIS = ((_pp.RECORTE_FIS + 2 * (PIN.celdas_recorte + 64))
            // _salto.S * _salto.S + _puro.FASE)
 assert FUN_FIS + FUN.celdas + 64 < TAPE_CELDAS, (
     'las funciones no caben en la cinta', FUN_FIS, FUN.celdas)
 PIN_REGIONES.append((FUN_LOG, FUN_FIS, 1, FUN_LOG + FUN.celdas))
+
+
+# Lo que hay que sumar a una posición de su arena para que la entienda el pintor.
+FUN_EN_PINTOR = (FUN_FIS + FUN.e.arena - PINTOR_FIS - _PIN_ARENA) // 2
+assert (FUN_FIS + FUN.e.arena - PINTOR_FIS - _PIN_ARENA) % 2 == 0
 
 
 def fun(nombre):
@@ -868,14 +885,15 @@ def fun(nombre):
 def _pin_indice(log=None, fis=None):
     """Posición, para el pintor, de una celda de la arena de paso 2."""
     if fis is None:
+        assert not DCT_COEF_LOG <= log < DCT_COEF_LOG + DCT_COEF_CELDAS
         fis = ARENA_FIS + 2 * (log - ARENA_LOG)
     d = fis - PINTOR_FIS - _PIN_ARENA - 1
     assert d >= 0 and d % 2 == 0
     return d // 2
 
 
-# Inflate del contenido de la página: sus tablas, tras las fuentes.
-INFLA_FIS = FF_FIS + 2 * (_fuentes_rt.FF_FIN + 1 - _fuentes_rt.FF_BUF_LOG) + 64
+# Inflate del contenido de la página: sus tablas, tras el pintor.
+INFLA_FIS = (PINTOR_FIS + _PIN_ARENA + 2 * PIN.FIN + 65) // 2 * 2
 INFLA = _infla.Infla(PIN.e, _pin_indice(fis=INFLA_FIS), _pin_indice(PDF_BASE),
                      _pin_indice(_pp.CONT_STREAM_LOG))
 # Y otro para todo lo demás, que se descomprime de una vez y donde se le diga.
@@ -883,7 +901,8 @@ INFLA2 = _infla.Infla(PIN.e, INFLA.FIN, _pin_indice(PDF_BASE), 0)
 
 # JBIG2: los datos y las tablas, en la arena de las imágenes (acaba antes de que
 # empiecen ellas); los mapas de bits, entre las fuentes y los Forms.
-JBIG2_FIS = INFLA_FIS + 4 * _infla.Infla.TAM + 64
+SALTA = _enlinea.Salta(PIN.e, INFLA2.FIN, 0, 0)
+JBIG2_FIS = INFLA_FIS + 4 * _infla.Infla.TAM + 2 * _enlinea.Salta.TAM + 64
 JBIG2_CELDAS = (FORM_FIS - 64 - JBIG2_FIS) // 2
 JBIG2 = _jbig2_rt.Jbig2(
     PIN.e, MALLA.DATOS, MALLA.PIX - MALLA.DATOS,
@@ -893,9 +912,55 @@ JPX = _jpx_rt.Jpx(
     PIN.e, MALLA.DATOS, MALLA.PIX - MALLA.DATOS,
     _pin_indice(fis=JBIG2_FIS), JBIG2_CELDAS)
 # Los faxes, también.
-assert ccitt.Fax.TAM < JBIG2_CELDAS
-FAX = ccitt.Fax(PIN.e, _pin_indice(fis=JBIG2_FIS), _pin_indice(PDF_BASE),
-                _pin_indice(_imgdo.CCITT_LOG))
+# Detrás de los datos, sus tablas; y detrás, lo que sale.
+_FAX_BASE = JBIG2.MON + JBIG2.MAX_INP + 64
+FAX = ccitt.Fax(PIN.e, _FAX_BASE, _pin_indice(PDF_BASE),
+                _FAX_BASE + ccitt.Fax.TAM)
+FAX_MAX = _pin_indice(fis=JBIG2_FIS) + JBIG2_CELDAS - FAX.salida - 64
+assert FAX_MAX > 8_000_000, 'poca arena'
+
+
+# Las fuentes ya leídas, al final del todo.
+def _ff_indice(log):
+    return _pin_indice(fis=FF_FIS + 2 * (log - _fuentes_rt.FF_BUF_LOG))
+
+
+TABLAS_FIS = (FUN_FIS + FUN.celdas + 65) // 2 * 2
+TABLAS_FIN = _texto_rt.ARENA_TXTC_FIN
+PIN_REGIONES.append((_texto_rt.TABLAS_LOG, TABLAS_FIS, 2, TABLAS_FIN))
+FOTOS_FIS = TABLAS_FIS + 2 * (TABLAS_FIN - _texto_rt.TABLAS_LOG) + 64
+
+
+def _ft_indice(log):
+    return _pin_indice(fis=TABLAS_FIS + 2 * (log - _texto_rt.TABLAS_LOG))
+
+
+FOTOS = _fotos.Fotos(
+    PIN.e, _pin_indice(fis=FOTOS_FIS),
+    [(_ft_indice(x), 256) for x in (
+        _fuentes_rt.FR_WTAB_LOG, _fuentes_rt.FR_ENC_KEY_LOG,
+        _fuentes_rt.FR_ENC_UC_LOG, _fuentes_rt.FR_CODE_GID, _fuentes_rt.FR_TOUNI)]
+    + [(_ff_indice(x), 256) for x in (_fuentes_rt.FF_CLAVE_LOG,
+                                      _fuentes_rt.FF_GNUM_LOG)],
+    [(_ft_indice(x), k, n) for x, k, n in (
+        (_texto_rt.CS_DIF, 2, _texto_rt.MAX_DIF),
+        (_texto_rt.CS_RANGOS, 10, _texto_rt.MAX_RANGOS),
+        (_texto_rt.CS_CIDR, 5, _texto_rt.MAX_CIDR),
+        (_texto_rt.CS_CIDC, 4, _texto_rt.MAX_CIDC),
+        (_texto_rt.CS_NOTDEF, 5, _texto_rt.MAX_NOTDEF),
+        (_texto_rt.CS_W2, 8, _texto_rt.MAX_W2),
+        (_texto_rt.CS_UNI, 4, _texto_rt.MAX_UNI))])
+ANCHOS_FIS = _pin_indice(fis=FOTOS_FIS)
+ANCHOS_FIS = FOTOS_FIS + 2 * (FOTOS.FIN - ANCHOS_FIS) + 64
+PIN_REGIONES.append((_fuentes_rt.FF_ANCHO_LOG, ANCHOS_FIS, 2,
+                     _fuentes_rt.FF_ANCHO_FIN))
+# Y los dibujos de las letras Type3.
+DIBUJOS_FIS = ANCHOS_FIS + 2 * (_fuentes_rt.FF_ANCHO_FIN
+                                - _fuentes_rt.FF_ANCHO_LOG) + 64
+DIBUJOS = _dibujos.Dibujos(PIN.e, _pin_indice(fis=DIBUJOS_FIS),
+                           _pin_indice(_pp.FORM_CONTENT_BASE))
+assert (DIBUJOS_FIS + 2 * (DIBUJOS.FIN - _pin_indice(fis=DIBUJOS_FIS)) + 64
+        < TAPE_CELDAS), 'no caben en la cinta'
 
 
 # Imágenes.  El trabajo comparte la arena de mallas, salvo su tabla de píxeles
@@ -910,25 +975,51 @@ IMAGEN = _imagen_bf.Imagen(
     _pin_indice(fis=JBIG2_FIS), JBIG2_CELDAS,
     xref=dict(tramos=(_pin_indice(_pp.XRIDX_BASE), _pp.XRIDX_MAX),
               valor=_pin_indice(_pp.OT_VAL), tipo=_pin_indice(_pp.OT_TIPO),
-              max=_pp.OT_MAX))
+              max=_pp.OT_MAX),
+    vuelta=FUN_EN_PINTOR + FUN.B + _funcion_lee.fb.GA)
 RAPIDO = _camino_bf.Rapido(PIN)
 ABIERTOS = _camino_bf.Abiertos(PIN, _pin_indice(_pp.ABIERTOS_LOG),
                                _pp.FORM_MAX_DEPTH + 1)
-ENLINEA = _enlinea.EnLinea(PIN.e, _pin_indice(_imgdo.LINEA_LOG))
 
 
 # Descifrado: tablas en lo que queda de cinta tras las fuentes.  Solo se usan
 # al abrir el documento y se devuelven a cero, así que el sitio se comparte.
 CIFRA_FIS = JBIG2_FIS
 assert CIFRA_FIS + 2 * _cifra_rt.Cifra.TAM + 64 < TAPE_CELDAS
-CIFRA = _cifra_rt.Cifra(PIN.e, _pin_indice(fis=CIFRA_FIS),
-                        _pin_indice(PDF_BASE))
+CIFRA = _cifra_rt.Cifra(PIN.e, _pin_indice(fis=CIFRA_FIS))
+COLA_FIS = DIBUJOS_FIS + 2 * (DIBUJOS.FIN - _pin_indice(fis=DIBUJOS_FIS)) + 64
+assert COLA_FIS + 2 * _destexto.COLA + 64 < TAPE_CELDAS, 'no caben en la cinta'
+DESTEXTO = _destexto.Destexto(PIN.e, _pin_indice(PDF_BASE),
+                              _pin_indice(fis=COLA_FIS))
+# Y lo último, los cifrados que no caben donde los demás.
+MEMO_FIS = COLA_FIS + 2 * _destexto.COLA + 64
+MEMO = _memo.Memo(PIN.e, _pin_indice(fis=MEMO_FIS),
+                  _pin_indice(_pp.CONT_STREAM_LOG))
+BODEGA_FIS = MEMO_FIS + 2 * (MEMO.FIN - MEMO.tabla) + 64
+# Detrás, la máquina de los programas TrueType.
+LETRISTA_FIS = BODEGA_FIS + 2 * _bodega.MAX + 64
+LETRISTA = _interprete.Interprete(PIN.e, _pin_indice(fis=LETRISTA_FIS),
+                                  _ff_indice(_fuentes_rt.FF_BUF_LOG))
+assert LETRISTA_FIS + 2 * (LETRISTA.FIN - LETRISTA.F) + 64 < FF_FIS, (
+    'no caben en la cinta')
+CMAPS = _cmaps.Cmaps(PIN.e, _pin_indice(fis=CMAPS_FIS))
+PIN_REGIONES.append((CMAPS_LOG, CMAPS_FIS, 2,
+                     CMAPS_LOG + CMAPS.FIN - CMAPS.base + 1))
+assert CMAPS_FIS + 2 * (CMAPS.FIN - CMAPS.base) + 64 < TAPE_CELDAS, (
+    'no caben en la cinta')
+CIFRA_EN = _pin_indice(PDF_BASE), _pin_indice(fis=BODEGA_FIS)
+BODEGA_LOG = ARENA_LOG + (BODEGA_FIS - ARENA_FIS) // 2
+assert _pin_indice(BODEGA_LOG) == CIFRA_EN[1]
+assert not any(l < BODEGA_LOG + _bodega.MAX and BODEGA_LOG < fin
+               for l, _, _, fin in PIN_REGIONES), 'la bodega pisa otra región'
+ENLINEA = _enlinea.EnLinea(PIN.e, _pin_indice(_imgdo.LINEA_LOG), CIFRA_EN[1],
+                           SALTA)
 # Y el índice de los árboles de páginas muy hondos, igual.
 HOJAS = _hojas.Hojas(
     PIN.e, _pin_indice(fis=JBIG2_FIS), JBIG2_CELDAS, _pp.OT_MAX,
     _pin_indice(_pp.OT_TIPO), _pin_indice(_pp.OT_VAL), _pp.OT_NUEVO,
     _pin_indice(_pp.OSBUF_BASE), _pin_indice(_pp.OBJ_NUMS_BASE),
-    _pin_indice(_pp.OBJ_OFFS_BASE))
+    _pin_indice(_pp.OBJ_OFFS_BASE), PIN.HER)
 
 
 def pin(nombre):
@@ -1052,6 +1143,12 @@ PAGE_GRUPO_S, PAGE_GRUPO_I, PAGE_GRUPO_K, PAGE_GRUPO_CS = (
 SWAIT = _COLOR_BASE + 27
 GWAIT = _COLOR_BASE + 28   # 'g' diferido para distinguir g de gs
 PATRON_ID = _COLOR_BASE + 29  # codigo 1..N del patron activo (0 = solido)
+# espacios del dispositivo y dónde está el que los sustituye (/DefaultGray...)
+_DEVICE = (('DeviceGray', 'DEF_GRIS'), ('DeviceRGB', 'DEF_RGB'),
+           ('DeviceCMYK', 'DEF_CMYK'))
+DEFECTO = [n for _, n in _DEVICE] + ['DEF_' + n for n in (
+    'RES', 'AHORA', 'VISTO', 'BUSCA', 'HAY', 'I', 'SI', 'NO', 'K', 'D',
+    'TRAZO', 'INI', 'NUM', 'C0', 'C1', 'C2')]
 RUNTIME_CS_ID = 200           # CS_FILL_ID/CS_STROKE_ID reservado a cs runtime
 
 # Pila de estado extendido (ademas de GSTATE_BASE/STRIDE): 32 niveles x 24.
@@ -1210,6 +1307,7 @@ CAPA_TIPO_BASE = 3300
 CAPA_DATOS_BASE = GRP_TABLA_BASE - GRP_TABLA_N + 8
 CAPA_BASE = 3350        # planos que había al entrar en este q
 CAPA_PEND = 3351        # capa pedida: se abre al empezar la vuelta siguiente
+HONDOS_MAX = 4096       # formularios que pueden pasar del tope en una página
 DO_PEND = 3352          # 1 `Do` aplazado a la vuelta siguiente, 2 el /G de un gs
 CAPA_NPL = 3353         # planos que caben
 SOMBRA, SOMBRA_TRAZA, SOMBRA_REC = 3354, 3355, 3356     # ver pintar_pendiente
@@ -1315,6 +1413,7 @@ F_SLOT_MAX = FORM_MAX_DEPTH
 FS_POS, FS_REM, FS_RES, FS_OFF, FS_OBJ = 0, 1, 2, 3, 4
 FS_CAP_ACT, FS_CAP_OK, FS_CAP_LEN = 5, 6, 7
 FS_PISO = 14
+FS_TROZO = 15
 FS_GRUPO_S, FS_GRUPO_I, FS_GRUPO_K, FS_GRUPO_CS = 10, 11, 12, 13
 F_KEY_STACK = 2900
 F_AUX = [3056 + i for i in range(16)]
@@ -1803,7 +1902,10 @@ def _fuente_en_linea(b, pars, ic, del_fichero):
     def suyos():
         b.clear(ic('I_CCKVAL'))
         b.set(ic('I_CCKVAL'), _imgdo.LINEA_LOG - PDF_BASE)
-        pars.copiar('I_LEN', 'I_CCLEN')
+        # de una vez solo se ve lo que cabe ahí
+        pars.poner('I_CCLEN', _imgdo.LINEA_MAX)
+        pars.menor('I_LEN', 'I_CCLEN', 'I_F1')
+        pars.si('I_F1', lambda: pars.copiar('I_LEN', 'I_CCLEN'))
     pars.igual('I_TIPO', 1, 'I_RM')
     pars.igual('I_TIPO', 2, 'I_RUN')
     pars.si('I_RM', del_fichero)
@@ -1812,11 +1914,11 @@ def _fuente_en_linea(b, pars, ic, del_fichero):
 
 def _emitir_filtro_ccitt_imagen(b, pars, ic, T, PLT0, PLT1, fx_lt, riszero,
                                risnonzero):
-    """Ruta de imagen /CCITTFaxDecode: decodifica entera a CCITT_LOG.
+    """Ruta de imagen /CCITTFaxDecode: decodifica entera a FAX.salida.
 
     Usa I_W, I_H, I_DPOS e I_LEN y lee /DecodeParms.  Deja 1 bpc empaquetado,
     I_OUTLEN octetos, e I_ERR=1 si ha salido algo.  Requiere Columns=Width (o
-    ausente) y, en modo rangos, que el stream quepa en una ventana.
+    ausente).
     """
     b.clear(ic('I_ERR'))
 
@@ -1833,47 +1935,13 @@ def _emitir_filtro_ccitt_imagen(b, pars, ic, T, PLT0, PLT1, fx_lt, riszero,
         fx_lt(T[22], ic('I_CCCOLS'), T[23])
         riszero(T[23], T[24], T[17])
         b.and_(T[21], T[24], T[25], T[17])
-        # Longitud de entrada acotada al PDF:
-        # I_CCLEN = max(0, min(DPOS+LEN, LEN) - DPOS).
-        pars.copiar('I_DPOS', 'I_END')
-        b.copy(ic('I_LEN'), ic('I_END'), SCRATCH)
-        pars.menor('LENR', 'I_END', 'LIM1')
-
-        def clamp_end_c():
-            pars.copiar('LENR', 'I_END')
-
-        pars.si('LIM1', clamp_end_c)
-        fx_lt(ic('I_DPOS'), ic('I_END'), T[16])
-        riszero(T[16], T[18], T[17])
-        pars.copiar('I_END', 'I_CCLEN')
-
-        def resta_c():
-            b.sub_cell(ic('I_CCLEN'), ic('I_DPOS'), T[17])
-
-        def cero_c():
-            pars.poner('I_CCLEN', 0)
-
-        b.if_(T[16], resta_c)
-        b.if_(T[18], cero_c)
-
-        def prepara_fuente():
-            def en_rango():
-                pars._preparar_lectura_rango('I_DPOS')
-                pars.copiar('RS_POS', 'I_CCKVAL')
-                pars.copiar('RG_LEN', 'LIM1')
-                pars.restar('LIM1', 'RS_POS')
-                pars.menor('LIM1', 'I_CCLEN', 'I_F1')
-                def demasiado():
-                    b.clear(T[25])
-                b.if_(ic('I_F1'), demasiado)
-            def clasico():
-                pars.copiar('I_DPOS', 'I_CCKVAL')
-            if pars.rango is None:
-                clasico()
-            else:
-                pars._si_addr(pars.rango, en_rango)
-                pars._si_cero_addr(pars.rango, clasico)
-        _fuente_en_linea(b, pars, ic, prepara_fuente)
+        # los del fichero los ha dejado `imagen_do` donde los de JBIG2
+        def del_fichero():
+            b.clear(ic('I_CCKVAL'))
+            b.set(ic('I_CCKVAL'), JBIG2.MON - FAX.pdf)
+            b.clear(ic('I_CCLEN'))
+            b.copy(pin('J2FI'), ic('I_CCLEN'), SCRATCH)
+        _fuente_en_linea(b, pars, ic, del_fichero)
 
         def llama():
             for n, src in (('IN', 'I_CCKVAL'), ('LE', 'I_CCLEN'),
@@ -1883,6 +1951,9 @@ def _emitir_filtro_ccitt_imagen(b, pars, ic, T, PLT0, PLT1, fx_lt, riszero,
                            ('EL', 'I_CCEOL'), ('SA', 'I_OFFCUR')):
                 b.clear(pin('FX' + n))
                 b.copy(ic(src), pin('FX' + n), SCRATCH)
+            b.clear(pin('FXMA'))
+            pars.igual('I_TIPO', 2, 'I_F1')
+            b.copy(ic('I_F1'), pin('FXMA'), SCRATCH)
             b.at(PINTOR_LOG)
             b.emit(PIN.trozo(FAX.corre))
             b.clear(ic('I_OUTLEN'))
@@ -2196,8 +2267,7 @@ def construir(b=None, config=None):
     b.while_(READING, leer_cabecera)
 
     # Interpreta la cola de tokens: Q0=LADO, Q1=PAGINA, Q2=LEN (clásica) o
-    # Q0=0 centinela, Q1=LADO, Q2=NPAG, Q3.. páginas (sesión en lote; si
-    # NPAG=0, Q3=TAMAÑO del PDF y modo rangos interactivo).
+    # Q0=0, Q1=LADO, Q2=0, Q3=TAMAÑO del PDF (se va pidiendo).
     b.clear(LADO)
     b.copy(SESION_Q_BASE, LADO, SCRATCH)
     b.clear(PAGINA)
@@ -2353,6 +2423,8 @@ def construir(b=None, config=None):
     b.copy(MODO_RANGO, HF4, SCRATCH)
     b.if_(HF4, leer_comando)
     paginas = b.abre(ACTIVO)
+    b.clear(FN_PAG)
+    b.copy(PAGINA, FN_PAG, SCRATCH)
 
     b.set(CIEN, 100)
     _patron_bf.inicializar(b)
@@ -2489,10 +2561,11 @@ def construir(b=None, config=None):
     b.set(C1001, LADO_MAX + 1)
     # --- inicializacion del modelo de color/transparencia/clips ---
     b.set(HC['c251'], cp.HASH_MOD)
-    b.clear(CS_FILL_ID); b.add(CS_FILL_ID, id_rgb)
-    b.clear(CS_STROKE_ID); b.add(CS_STROKE_ID, id_rgb)
-    b.clear(CS_FILL_TIPO); b.add(CS_FILL_TIPO, 1)
-    b.clear(CS_STROKE_TIPO); b.add(CS_STROKE_TIPO, 1)
+    # sin cs, el espacio es DeviceGray: hay quien escribe `0 sc` a secas
+    b.clear(CS_FILL_ID); b.add(CS_FILL_ID, id_gray)
+    b.clear(CS_STROKE_ID); b.add(CS_STROKE_ID, id_gray)
+    b.clear(CS_FILL_TIPO)
+    b.clear(CS_STROKE_TIPO)
     b.set(CA_FILL, 255)
     b.set(CA_STROKE, 255)
     b.set(_MINI_CONST['K_255'], 255)
@@ -2575,11 +2648,102 @@ def construir(b=None, config=None):
     def descifra_pdf(largo, sale):
         b.clear(pin('CFL'))
         b.copy(largo, pin('CFL'), SCRATCH)
+        b.clear(pin('CFBAS'))
+        b.set(pin('CFBAS'), CIFRA_EN[0])
+        pars.si('EN_BODEGA', lambda: (b.clear(pin('CFBAS')),
+                                      b.set(pin('CFBAS'), CIFRA_EN[1])))
         b.at(PINTOR_LOG)
         b.emit(PIN.trozo(CIFRA.ci_todo))
         b.clear(sale)
         b.copy(pin('CFON'), sale, SCRATCH)
     pars.cifra = descifra_pdf
+    pars.bodega = BODEGA_LOG
+    pars.bodega_ocupada = pin('ILGRA')
+    pars._asegurar_celdas(*DEFECTO)
+
+    def al_pintor(paso):
+        b.at(PINTOR_LOG)
+        b.emit(PIN.trozo(paso))
+
+    def lleva(n, celda):
+        b.clear(pin(n))
+        b.copy(celda, pin(n), SCRATCH)
+
+    def memo_busca(tipo, clave, sale):
+        lleva('MMCL', clave)
+        al_pintor(lambda: (PIN.e.pon('MMT', tipo), MEMO.busca()))
+        b.clear(sale)
+        b.copy(pin('MMV'), sale, SCRATCH)
+
+    def memo_apunta(tipo, clave, valor):
+        lleva('MMCL', clave)
+        lleva('MMV', valor)
+        al_pintor(lambda: (PIN.e.pon('MMT', tipo), MEMO.apunta()))
+
+    def memo_blancos(desde, hasta):
+        lleva('MMA', desde)
+        lleva('MMZ', hasta)
+        al_pintor(MEMO.blancos)
+        b.clear(desde)
+        b.copy(pin('MMA'), desde, SCRATCH)
+
+    def forma_busca():
+        """GTHAY = el contenido del formulario de FORM_OFF está entre los
+        dibujos, y ya en FORM_DSTOFF"""
+        for n, c in (('GTCL', 'FORM_OFF'), ('GTCA', 'FORM_CAP'),
+                     ('GTDS', 'FORM_DSTOFF')):
+            lleva(n, pars.c[c])
+        al_pintor(lambda: (PIN.e.pon('GTCL', PIN.e.GTCL + (DE_FORMA + 1)),
+                           DIBUJOS.busca()))
+
+    def forma_guarda():
+        for n, c in (('GTCL', 'CS_FORMA'), ('MMA', 'CS_BLI'),
+                     ('MMZ', 'CS_CHUNK_N')):
+            lleva(n, pars.c[c])
+        lejos = (_pin_indice(_pp.CONT_STREAM_LOG)
+                 - _pin_indice(_pp.FORM_CONTENT_BASE)) % (1 << 64)
+
+        def guarda():
+            e = PIN.e
+            e.pon('GTCL', e.GTCL + DE_FORMA)
+            e.pon('GTCA', 0)
+            DIBUJOS.busca()
+            e.pon('GTLE', e.MMZ - e.MMA)
+            e.pon('GTDS', e.MMA + lejos)
+            DIBUJOS.guarda()
+        al_pintor(guarda)
+    def ficha_busca(sale):
+        for k, n in enumerate(_memo.FORMA_CLAVE):
+            lleva('MF%d' % k, pars.c[n])
+        al_pintor(MEMO.forma_busca)
+        b.clear(sale)
+        b.copy(pin('MMV'), sale, SCRATCH)
+
+        def esta():
+            for k, n in enumerate(_memo.FORMA_DATOS, len(_memo.FORMA_CLAVE)):
+                b.clear(pars.c[n])
+                b.copy(pin('MF%d' % k), pars.c[n], SCRATCH)
+        pars._si_addr(pin('MMV'), esta)
+
+    def ficha_apunta():
+        for k, n in enumerate(_memo.FORMA_CLAVE + tuple(_memo.FORMA_DATOS)):
+            lleva('MF%d' % k, pars.c[n])
+        al_pintor(MEMO.forma_apunta)
+    DE_FORMA = 1 << 50          # las claves de las letras no llegan
+    pars.memo = SimpleNamespace(busca=memo_busca, apunta=memo_apunta,
+                                blancos=memo_blancos, guarda=forma_guarda,
+                                forma_busca=ficha_busca,
+                                forma_apunta=ficha_apunta)
+
+    def corre_destexto(entra, sale):
+        for a, de in entra.items():
+            b.clear(pin(a))
+            b.copy(pars.c[de], pin(a), SCRATCH)
+        b.at(PINTOR_LOG)
+        b.emit(PIN.trozo(DESTEXTO.tx_quita))
+        b.clear(pars.c[sale])
+        b.copy(pin('TXOK'), pars.c[sale], SCRATCH)
+    pars.destexto = lambda off: _destexto.quita_texto(pars, off, corre_destexto)
 
     def corre_infla(metodo):
         b.at(PINTOR_LOG)
@@ -2599,7 +2763,9 @@ def construir(b=None, config=None):
 
     def donde_infla2(donde):
         indice = {'malla': MALLA.DATOS,
-                  'letras': _pin_indice(fis=FF_FIS)}.get(donde)
+                  'letras': _pin_indice(fis=FF_FIS),
+                  # la de los coeficientes se recoloca
+                  _pp.PAT_STREAM_BASE: _pin_indice(fis=DCT_COEF_FIS)}.get(donde)
         if indice is None:
             indice = _pin_indice(donde)
         b.at(PINTOR_LOG)
@@ -2686,13 +2852,11 @@ def construir(b=None, config=None):
     fuentes_rt = _fuentes_rt.FuentesRuntime(pars, fr_st,
                                             base_celdas=FR_WORK_BASE,
                                             contornos_cb=_cb_flat_font)
-    pars._asegurar_celdas('FR_PIDE', 'FR_Q')
+    pars._asegurar_celdas('FR_PIDE', 'FR_Q', 'T3_YA')
     texto_rt = fuentes_rt.trt
     assert FR_WORK_BASE + len(_fuentes_rt._CELDAS) < ARENA_LOG
     assert (FR_WORK_BASE + len(_fuentes_rt._CELDAS)
             + len(_fuentes_rt._ST_EXTRA) <= 9000)
-    assert _fuentes_rt.FR_WTAB_LOG >= TXA_BASE + 32
-    assert _fuentes_rt.FR_WTAB_LOG + 256 <= _fuentes_rt.FR_BUF_LOG
     assert _fuentes_rt.FR_BUF_LOG + _fuentes_rt.FR_BUF_CAP < PDF_BASE
     assert _fuentes_rt.FR_TAB_LOG >= TXA_BASE + 32
     assert _fuentes_rt.FR_TAB_END < CAM_STATE_LOG
@@ -2734,8 +2898,6 @@ def construir(b=None, config=None):
     # Tablas de codificacion/CMap en arena y constantes del runtime de texto
     # (despues de emitir_parser porque emitir_inicio limpia las celdas de pars.c).
     texto_rt.inicializar()
-    assert _fuentes_rt.FR_WTAB_LOG + 256 <= 20_030_000
-    assert 20_030_000 + 21_744 < PDF_BASE
     # Copia la descripcion /Group de la pagina extraida por pdfparse.
     for nombre_pg, dst_pg in (('PG_S', PAGE_GRUPO_S), ('PG_I', PAGE_GRUPO_I),
                               ('PG_K', PAGE_GRUPO_K), ('PG_CS', PAGE_GRUPO_CS)):
@@ -3004,6 +3166,11 @@ def construir(b=None, config=None):
         sx = dtmp('wpx_s')
         prod = dtmp('wpx_p')
         prod2 = dtmp('wpx_p2')
+        geo_corre('tiras')
+        geo_corre('tira', 6)
+        for k, n in enumerate(['TIS'] + ['TI%d' % j for j in range(D_D)]):
+            b.clear(D_WIDTH + k)
+            b.move(geo(n), D_WIDTH + k)
         dcopia(wabs, D_WIDTH)
         b.clear(wabs)
         if eje_y:
@@ -3070,6 +3237,14 @@ def construir(b=None, config=None):
             geo_saca('QB', resto)
 
     sh_gen.cuenta = geo_cuenta
+
+    def geo_ctm_q40(i, res):
+        geo_corre('ctm_q40', i)
+        b.clear(res)
+        b.move(geo('QA'), res)      # copiar cruzaría cuatro veces la cinta
+
+    sh_gen.ctm_fina = (D_CTM, geo_ctm_q40)
+    sh_gen.puntos_finos = lambda eje, celda: geo_saca(('PTW', 'PTH')[eje], celda)
 
     # --- funciones y espacios de color ---
     _fun_texto = {}
@@ -3164,6 +3339,8 @@ def construir(b=None, config=None):
                     fun_saca(n, d)
             fun_saca('FNOK', c['FU_OK'])
             pars.si('FU_OK', vale)
+            fun_saca('FNSM', c['FU_OK'])
+            pars.si('FU_OK', lambda: (b.clear(dst[0]), b.set(dst[0], 256)))
         b.is_nonzero(desc, c['FU_G'], c['FU_K'], SCRATCH)
         b.if_(c['FU_G'], hay)
 
@@ -3174,7 +3351,7 @@ def construir(b=None, config=None):
         fun_corre('operando')
 
     sh_gen.fun = SimpleNamespace(pon=fun_pon, saca=fun_saca, corre=fun_corre,
-                                 atiende=fun_atiende)
+                                 atiende=fun_atiende, sitio=FUN_EN_PINTOR)
 
     def geo_radial_prepara(centros, extend):
         for i, c in enumerate(centros):
@@ -3259,32 +3436,14 @@ def construir(b=None, config=None):
              tmp('fxlt_tmp'), scratch=tmp('fxlt_scr'))
 
     def fx_div_floor(num, den, out):
-        """out = num // den por restas; conserva num y den."""
-        rem = tmp('fxd_rem')
-        q = tmp('fxd_q')
-        flag = tmp('fxd_flag')
-        less = tmp('fxd_less')
-        ge = tmp('fxd_ge')
-        t0 = tmp('fxd_t0')
-        b.clear(rem)
-        b.copy(num, rem, SCRATCH)
-        b.clear(q)
-        b.set(flag, 1)
-
-        def paso():
-            b.clear(flag)
-            fx_lt(rem, den, less)
-            b.is_zero(less, ge, t0, SCRATCH)
-            def resta():
-                b.sub_cell(rem, den, t0)
-                b.add(q, 1)
-                b.set(flag, 1)
-            b.if_(ge, resta)
-
-        b.while_(flag, paso)
+        """out = num // den; conserva num y den."""
+        q, ancla = tmp('fxd_q'), tmp('fxd_rem')
+        w = [tmp('fxd_w%d' % i) for i in range(7)]
+        limpiar(q, ancla, *w)
+        indice.div_u(b, b._ancla_arit({num, den, q, *w}, ancla), num, den, q, w)
         b.clear(out)
         b.copy(q, out, SCRATCH)
-        limpiar(rem, q, flag, less, ge, t0)
+        limpiar(q, ancla, *w)
 
     def fx_mul_unsigned(a, bval, out):
         """out = a * b / FIX sin signo; conserva a y b."""
@@ -4155,27 +4314,33 @@ def construir(b=None, config=None):
         b.if_(LESS, normal)
         b.if_(GE, recorta)
 
-    def calcular_tamano():
-        """Lienzo y escalas a partir de PWM x PHM (diezmilésimas de punto).
-
-        El lado mayor mide LADO píxeles y el otro, max(1, redondeo) de la
-        proporción exacta.
-        """
+    def cociente(a, veces, divisor, out):
+        """out = redondeo(a * veces / divisor)"""
         prod, den = tmp('ct_prod'), tmp('fxm_big')
-        uno, coc = tmp('fxm_small'), tmp('fxm_rem')
+        mul_loop(veces, a, prod)
+        b.clear(den)
+        b.copy(prod, den, SCRATCH)
+        b.copy(den, prod, SCRATCH)
+        b.copy(divisor, prod, SCRATCH)
+        b.clear(den)
+        b.copy(divisor, den, SCRATCH)
+        b.copy(divisor, den, SCRATCH)
+        fx_div_floor(prod, den, out)
 
-        def cociente(a, veces, divisor, out):
-            # out = redondeo(a * veces / divisor)
-            mul_loop(veces, a, prod)
-            b.clear(den)
-            b.copy(prod, den, SCRATCH)
-            b.copy(den, prod, SCRATCH)
-            b.copy(divisor, prod, SCRATCH)
-            b.clear(den)
-            b.copy(divisor, den, SCRATCH)
-            b.copy(divisor, den, SCRATCH)
-            fx_div_floor(prod, den, out)
+    BAX, BAY = tmp('ba_x'), tmp('ba_y')     # dónde va el trozo pedido
 
+    def pin_pon(nombre, celda):
+        b.clear(pin(nombre))
+        b.copy(celda, pin(nombre), SCRATCH)
+
+    def pin_saca(nombre, celda):
+        b.clear(celda)
+        b.copy(pin(nombre), celda, SCRATCH)
+
+    def medidas_en_pixeles():
+        """El lado mayor mide LADO píxeles y el otro, max(1, redondeo) de la
+        proporción exacta.  PWM x PHM van en diezmilésimas de punto."""
+        den, coc = tmp('fxm_big'), tmp('fxm_rem')
         b.lt(PWM, PHM, LESS, MT0, MT1, MT2, scratch=MT3)
         b.not_(LESS, GE, MT0)
 
@@ -4185,9 +4350,111 @@ def construir(b=None, config=None):
             cociente(LADO, menor, mayor, px_menor)
             b.is_zero(px_menor, coc, den, SCRATCH)
             b.if_(coc, lambda: b.set(px_menor, 1))
+            # en fino, justo FNZ veces más: ver fino.py
+            b.clear(coc)
+            pin_saca('FINO', coc)
+
+            def veces():
+                for x in (px_mayor, px_menor):
+                    pin_saca('FNZ', den)
+                    b.clear(MT0)
+                    b.move(x, MT0)
+                    mul_loop(MT0, den, x)
+                    b.clear(den)
+            b.if_(coc, veces)
 
         b.if_(GE, lambda: otro_lado(PWM, PHM, Wpx, Hpx))
         b.if_(LESS, lambda: otro_lado(PHM, PWM, Hpx, Wpx))
+        # la escala es una sola, la del lado mayor: el otro mide en puntos lo que
+        # quepa en sus píxeles, contando desde arriba
+        medio = tmp('ba_aux')
+
+        def ajusta(px, medida, px_mayor, mayor, suma):
+            b.clear(medio)
+            cociente(px, mayor, px_mayor, medio)
+            if suma:
+                digitos.de_magnitud(b, medida, dtmp('ba_tira'), D_WORK, d=D_D)
+                dresta(dtmp('ba_res'), D_CTM[5], dtmp('ba_tira'))
+                digitos.de_magnitud(b, medio, dtmp('ba_tira'), D_WORK, d=D_D)
+                dsuma(D_CTM[5], dtmp('ba_res'), dtmp('ba_tira'))
+            b.clear(medida)
+            b.move(medio, medida)
+        b.lt(PWM, PHM, LESS, MT0, MT1, MT2, scratch=MT3)
+        b.not_(LESS, GE, MT0)
+        b.if_(GE, lambda: ajusta(Hpx, PHM, Wpx, PWM, True))
+        b.if_(LESS, lambda: ajusta(Wpx, PWM, Hpx, PHM, False))
+        for d in (BAW, BAH, BAX, BAY):
+            b.clear(d)
+
+    def baldosa():
+        """De una página más grande que el lienzo, el trozo de BALDOSA px que
+        toca: columna + 8 * fila = FJ_K - 1.  Lo que sigue lo ve como una
+        página entera, más pequeña y corrida."""
+        for d, o in ((BAW, Wpx), (BAH, Hpx), (BAPW, PW), (BAPH, PH)):
+            b.clear(d)
+            b.copy(o, d, SCRATCH)
+        col, fila, ocho = tmp('ba_col'), tmp('ba_fila'), tmp('ba_ocho')
+        desde, fuera, hay = tmp('ba_desde'), tmp('ba_fuera'), tmp('ba_hay')
+        uno, aux = tmp('ba_uno'), tmp('ba_aux')
+        limpiar(col)
+        b.copy(FJ_K, col, SCRATCH)
+        b.sub(col, 1)
+        b.set(ocho, 8)
+        fx_div_floor(col, ocho, fila)
+        limpiar(col)
+        b.copy(FJ_K, col, SCRATCH)
+        b.sub(col, 1)
+        for _ in range(8):
+            b.sub_cell(col, fila, PT)
+        for n, px, todo, medida, puntos, i in (
+                (col, Wpx, BAW, PWM, PW, 4), (fila, Hpx, BAH, PHM, PH, 5)):
+            b.set(uno, BALDOSA)
+            limpiar(desde)
+            mul_loop(uno, n, desde)
+            b.copy(desde, BAX if i == 4 else BAY, SCRATCH)
+            fx_lt(desde, todo, hay)
+            b.is_zero(hay, fuera, PT, SCRATCH)
+            b.if_(fuera, lambda: b.clear(desde))
+            # lo que queda, y no más de una baldosa
+            b.clear(px)
+            b.copy(todo, px, SCRATCH)
+            b.sub_cell(px, desde, PT)
+            fx_lt(uno, px, hay)
+            b.if_(hay, lambda: (b.clear(px), b.set(px, BALDOSA)))
+            if i == 5:          # la y va hacia arriba: cuenta lo de debajo
+                b.clear(aux)
+                b.copy(todo, aux, SCRATCH)
+                b.sub_cell(aux, desde, PT)
+                b.sub_cell(aux, px, PT)
+                b.clear(desde)
+                b.move(aux, desde)
+            limpiar(aux)
+            cociente(desde, medida, todo, aux)
+            digitos.de_magnitud(b, aux, dtmp('ba_tira'), D_WORK, d=D_D)
+            dresta(dtmp('ba_res'), D_CTM[i], dtmp('ba_tira'))
+            dcopia(D_CTM[i], dtmp('ba_res'))
+            limpiar(aux)
+            cociente(px, medida, todo, aux)
+            b.is_zero(aux, hay, PT, SCRATCH)
+            b.if_(hay, lambda: b.set(aux, 1))
+            b.clear(medida)
+            b.copy(aux, medida, SCRATCH)
+            b.set(uno, UNIDAD_CAJA)
+            b.clear(desde)
+            b.set(desde, 1)
+            limpiar(aux)
+            cociente(desde, medida, uno, aux)
+            b.is_zero(aux, hay, PT, SCRATCH)
+            b.if_(hay, lambda: b.set(aux, 1))
+            b.clear(puntos)
+            b.move(aux, puntos)
+        limpiar(col, fila, ocho, desde, uno)
+        d_sincronizar_ctm_legado()
+
+    def calcular_tamano():
+        """Escalas a partir de Wpx x Hpx y PWM x PHM."""
+        prod, den = tmp('ct_prod'), tmp('fxm_big')
+        uno, coc = tmp('fxm_small'), tmp('fxm_rem')
         for px, medida, tope, escala, tira in (
                 (Wpx, PWM, XMAXF, SCALEX, D_SCALEX),
                 (Hpx, PHM, YMAXF, SCALEY, D_SCALEY)):
@@ -4275,7 +4542,37 @@ def construir(b=None, config=None):
             b.if_(G1, rama)
         b.clear(G1)
 
+    # "PAGINA n k 10z": solo la baldosa k de la página en fino (ver fino.py)
+    suelta, cien = tmp('fn_suelta'), tmp('fn_cien')
+    b.clear(cien)
+    b.set(cien, 100)
+    b.clear(suelta)
+    fx_lt(cien, FJ_T, suelta)
+    b.clear(cien)
+
+    def pide_fina():
+        b.sub(FJ_T, 100)
+        pin_pon('FNZ', FJ_T)
+        b.clear(FJ_T)
+        b.set(cien, 1)
+        pin_pon('FINO', cien)
+        b.clear(cien)
+        b.set(suelta, 1)
+    b.if_(suelta, lambda: b.set(cien, 1))
+    b.if_(cien, pide_fina)
     preparar_ctm_pagina()
+    medidas_en_pixeles()
+    b.clear(G2)
+    b.copy(FJ_K, G2, SCRATCH)
+    b.is_zero(FJ_T, G1, G3, SCRATCH)
+    b.if_(G1, lambda: b.if_(G2, baldosa))
+    b.clear(G2)
+
+    def fina_suelta():
+        for n, x in (('FNC', BAX), ('FNF', BAY), ('FNP', BAW), ('FNH', BAH),
+                     ('W', Wpx), ('H', Hpx)):
+            pin_pon(n, x)
+        pin_corre('fino_suelta')
     geo_corre('inicia')
     geo_fija_ctm()
     _patron_bf.iniciar_ctm_defecto(b, D_CTM)
@@ -4322,6 +4619,7 @@ def construir(b=None, config=None):
             pin_saca(p, n)
 
     def lienzo_nuevo():
+        b.if_(suelta, fina_suelta)
         for n, c in (('W', Wpx), ('H', Hpx), ('FRK', FJ_K), ('FRT', FJ_T)):
             pin_pon(n, c)
         pin_corre('inicia_pagina')
@@ -4329,15 +4627,43 @@ def construir(b=None, config=None):
         recorte_entero()
 
     def emitir_cabeceras():
-        b.out_str('BFPTS ')
-        print_uint(PW)
-        b.out_const(32)
-        print_uint(PH)
-        b.out_const(32)
-        print_uint(Wpx)
-        b.out_const(32)
-        print_uint(Hpx)
+        b.is_nonzero(MODO_RANGO, G3, G2, SCRATCH)
+        b.is_zero(MODO_RANGO, G4, G2, SCRATCH)
+        b.if_(G3, cabecera_trozo)
+        b.if_(G4, cabecera_entera)
+
+    def cabecera_trozo():
+        """BFPTS y ocho números: puntos y píxeles de la página, y del trozo que
+        sigue, dónde va y cuánto mide.  Detrás, sus píxeles."""
+        b.out_str('BFPTS')
+
+        def pon(*celdas):
+            for x in celdas:
+                b.out_const(32)
+                print_uint(x)
+        b.is_zero(BAW, G1, G2, SCRATCH)
+        b.if_(G1, lambda: pon(PW, PH, Wpx, Hpx))
+        b.is_nonzero(BAW, G1, G2, SCRATCH)
+        b.if_(G1, lambda: pon(BAPW, BAPH, BAW, BAH))
+        # la franja: filas CLIP_Y0..CLIP_Y1 (sin franja, CLIP_Y1 es enorme)
+        alto = tmp('ct_alto')
+        b.clear(alto)
+        b.is_zero(FJ_T, G1, G2, SCRATCH)
+        b.if_(G1, lambda: b.copy(Hpx, alto, SCRATCH))
+
+        def franja():
+            b.clear(alto)
+            pin_saca('FRY1', alto)
+            b.clear(BAY)
+            pin_saca('FRY0', BAY)
+            b.sub_cell(alto, BAY, PT)
+        b.is_nonzero(FJ_T, G1, G2, SCRATCH)
+        b.if_(G1, franja)
+        pon(BAX, BAY, Wpx, alto)
         b.out_const(10)
+        b.clear(alto)
+
+    def cabecera_entera():
         b.out_str('P6\n')
         print_uint(Wpx)
         b.out_const(32)
@@ -4498,7 +4824,124 @@ def construir(b=None, config=None):
         geo_corre('a_byte', idx)
         geo_saca('BYTE', dest)
 
+    def _defectos():
+        """DEF_GRIS, DEF_RGB y DEF_CMYK: dónde está escrito el espacio que los
+        recursos vigentes ponen en lugar del del dispositivo, o 0 (§8.6.5.6)"""
+        c = pars.c
+        b.clear(c['DEF_RES'])
+        b.copy(F_CUR_RES, c['DEF_RES'], SCRATCH)
+        for _, n in _DEVICE:
+            b.clear(c[n])
+        pars.scan_key_dict('DEF_RES', b'/ColorSpace', 'RT_POS', 'DEF_HAY')
+
+        def uno():
+            for i, (_, n) in enumerate(_DEVICE):
+                clave = b'Default' + n[4:].replace('GRIS', 'Gray').encode()
+                pars.igual('DEF_I', i + 1, 'DEF_SI')
+                pars.si('DEF_SI', lambda clave=clave: (
+                    pars.poner('RT_NHASH', cp.resumen_nombre(clave)),
+                    pars.poner('RT_NLEN', len(clave))))
+            pars.copiar('DEF_RES', 'RT_RES')
+            pars.emitir_localizar_recurso_runtime(b'ColorSpace', 'RT_RES')
+
+            def esta():
+                pars.emitir_pos_objeto_runtime('RT_POS')
+                pars.leer_pdf('RT_POS', 'RT_C')
+                # un nombre sería el mismo espacio, u otro sin definir
+                pars.igual('RT_C', 91, 'DEF_HAY')
+
+                def lista():
+                    for i, (_, n) in enumerate(_DEVICE):
+                        pars.igual('DEF_I', i + 1, 'DEF_SI')
+                        pars.si('DEF_SI', lambda n=n: pars.copiar(
+                            'RT_POS', n))
+                pars.si('DEF_HAY', lista)
+            pars.si('RT_OK', esta)
+            b.sub(c['DEF_I'], 1)
+
+        def hay():
+            pars.poner('DEF_I', len(_DEVICE))
+            b.while_(c['DEF_I'], uno)
+        pars.si('DEF_HAY', hay)
+
+    def defectos():
+        c = pars.c
+        b.clear(c['DEF_AHORA'])
+        b.copy(F_CUR_RES, c['DEF_AHORA'], SCRATCH)
+        pars.celdas_iguales('DEF_AHORA', 'DEF_RES', 'DEF_VISTO')
+        pars.no('DEF_VISTO', 'DEF_BUSCA')
+        pars.si('DEF_BUSCA', lambda: pars.subprograma('defectos', _defectos))
+
+    pars.defectos = defectos
+
+    def _por_defecto():
+        """El color DEF_K (1 gris, 2 RGB, 3 CMYK) para el relleno, o para el trazo
+        con DEF_TRAZO, por DEF_D, que lo sustituye; con DEF_INI, el inicial."""
+        c = pars.c
+
+        color = [c['DEF_C%d' % k] for k in range(3)]
+        pars.no('DEF_INI', 'DEF_NUM')
+        pars.si('DEF_NUM', lambda: fun_color(c['DEF_D'], color,
+                                             fun_operando))
+        pars.si('DEF_INI', lambda: fun_color(c['DEF_D'], color, None))
+        pars.no('DEF_TRAZO', 'DEF_NUM')
+
+        def pone(ident, tipo, desc, dst):
+            b.clear(ident)
+            b.add(ident, RUNTIME_CS_ID)
+            b.clear(tipo)
+            b.copy(c['DEF_K'], tipo, SCRATCH)
+            b.sub(tipo, 1)
+            b.clear(desc)
+            b.copy(c['DEF_D'], desc, SCRATCH)
+            for de, a in zip(color, dst):
+                b.clear(a)
+                b.copy(de, a, SCRATCH)
+
+        def relleno():
+            pone(CS_FILL_ID, CS_FILL_TIPO, CS_FILL_DESC, (CR, CG, CB))
+            b.clear(PATRON_ID)
+            b.clear(c['SH_PATRON'])
+            txn_paleta()
+
+        def trazo():
+            pone(CS_STROKE_ID, CS_STROKE_TIPO, CS_STROKE_DESC, (TR, TG, TB))
+            b.clear(geo('TPH'))
+        pars.si('DEF_NUM', relleno)
+        pars.si('DEF_TRAZO', trazo)
+        b.clear(HADNUM)
+        pars.poner('DEF_SI', 1)
+
+    def por_defecto(k, trazo, inicial=False):
+        defectos()
+        pars.poner('DEF_SI', 0)
+        pars.copiar(_DEVICE[k - 1][1], 'DEF_D')
+
+        def hay():
+            pars.poner('DEF_K', k)
+            pars.poner('DEF_TRAZO', int(trazo))
+            pars.poner('DEF_INI', int(inicial))
+            pars.subprograma('por_defecto', _por_defecto)
+        pars.si('DEF_D', hay)
+
+    def con_defecto(k, trazo, normal):
+        por_defecto(k, trazo)
+        pars.no('DEF_SI', 'DEF_NO')
+        pars.si('DEF_NO', normal)
+
     def apply_color():
+        con_defecto(2, False, _apply_color)
+
+    def apply_stroke_color():
+        con_defecto(2, True, _apply_stroke_color)
+
+    def apply_gray(trazo=False):
+        con_defecto(1, trazo, lambda: _apply_gray(trazo))
+
+    def apply_cmyk(trazo=False):
+        con_defecto(3, trazo, lambda: _apply_cmyk(trazo))
+
+    def _apply_color():
         operando_a_byte(2, CR)
         operando_a_byte(1, CG)
         operando_a_byte(0, CB)
@@ -4509,7 +4952,7 @@ def construir(b=None, config=None):
         txn_paleta()
         b.clear(HADNUM)
 
-    def apply_stroke_color():
+    def _apply_stroke_color():
         operando_a_byte(2, TR)
         operando_a_byte(1, TG)
         operando_a_byte(0, TB)
@@ -4518,7 +4961,7 @@ def construir(b=None, config=None):
         b.clear(geo('TPH'))
         b.clear(HADNUM)
 
-    def apply_gray(trazo=False):
+    def _apply_gray(trazo=False):
         dest = TR if trazo else CR
         operando_a_byte(0, dest)
         if trazo:
@@ -4543,38 +4986,28 @@ def construir(b=None, config=None):
             txn_paleta()
         b.clear(HADNUM)
 
-    def aplicar_canal(canal, kcomp, dest):
-        """DeviceCMYK -> RGB de la especificacion: dest = 255 - min(255, c+k)."""
-        b.clear(HC['aux0'])
-        b.copy(canal, HC['aux0'], HC['sc'])
-        b.copy(kcomp, HC['aux0'], HC['sc'])
-        hlt(HC['aux0'], C255, HC['f0'])
-        b.is_zero(HC['f0'], HC['f1'], HC['aux1'], HC['sc'])
-        b.set(dest, 255)
-        def resta():
-            hsub(dest, HC['aux0'])
-        b.if_(HC['f0'], resta)
-        def cero():
-            b.clear(dest)
-        b.if_(HC['f1'], cero)
-        hclear('aux0', 'aux1', 'f0', 'f1')
+    def tintas_a_rgb(cuatro, dst):
+        """DeviceCMYK a RGB, de celdas a celdas"""
+        for n, x in zip(('FKR', 'FKG', 'FKB', 'FKW'), cuatro):
+            fun_pon(n, x)
+        fun_corre('_cmyk_a_rgb')
+        for n, x in zip(('FKR', 'FKG', 'FKB'), dst):
+            fun_saca(n, x)
 
-    def apply_cmyk(trazo=False):
+    pars.tintas = tintas_a_rgb
+
+    def _apply_cmyk(trazo=False):
         operando_a_byte(3, CC)
         operando_a_byte(2, MM)
         operando_a_byte(1, YY)
         operando_a_byte(0, KK)
         if trazo:
-            aplicar_canal(CC, KK, TR)
-            aplicar_canal(MM, KK, TG)
-            aplicar_canal(YY, KK, TB)
+            tintas_a_rgb((CC, MM, YY, KK), (TR, TG, TB))
             b.clear(geo('TPH'))
             b.clear(CS_STROKE_ID); b.add(CS_STROKE_ID, id_cmyk)
             b.clear(CS_STROKE_TIPO); b.add(CS_STROKE_TIPO, 2)
         else:
-            aplicar_canal(CC, KK, CR)
-            aplicar_canal(MM, KK, CG)
-            aplicar_canal(YY, KK, CB)
+            tintas_a_rgb((CC, MM, YY, KK), (CR, CG, CB))
             b.clear(CS_FILL_ID); b.add(CS_FILL_ID, id_cmyk)
             b.clear(CS_FILL_TIPO); b.add(CS_FILL_TIPO, 2)
             b.clear(PATRON_ID)
@@ -4586,7 +5019,6 @@ def construir(b=None, config=None):
         b.clear(LW)
         b.is_zero(SN0, G1, PLT0, SCRATCH)
         b.if_(G1, lambda: b.copy(N0, LW, SCRATCH))
-        dcopia(D_WIDTH, D_OP[0])
         geo_corre('grosor')
         b.clear(HADNUM)
 
@@ -4850,14 +5282,6 @@ def construir(b=None, config=None):
             b.clear(dst)
             b.copy(tbase + off, dst, SCRATCH)
 
-    def pin_pon(nombre, celda):
-        b.clear(pin(nombre))
-        b.copy(celda, pin(nombre), SCRATCH)
-
-    def pin_saca(nombre, celda):
-        b.clear(celda)
-        b.copy(pin(nombre), celda, SCRATCH)
-
     _pin_texto = {}
 
     def pin_corre(metodo):
@@ -4866,6 +5290,22 @@ def construir(b=None, config=None):
             _pin_texto[metodo] = PIN.trozo(getattr(PIN, metodo))
         b.at(PINTOR_LOG)
         b.emit(_pin_texto[metodo])
+
+    _fotos_texto = {}
+
+    def fotos_corre(metodo):
+        if metodo not in _fotos_texto:
+            _fotos_texto[metodo] = PIN.trozo(getattr(FOTOS, metodo))
+        b.at(PINTOR_LOG)
+        b.emit(_fotos_texto[metodo])
+
+    fuentes_rt.fo = SimpleNamespace(pon=pin_pon, saca=pin_saca, corre=fotos_corre)
+
+    def cmaps_corre(metodo):
+        b.at(PINTOR_LOG)
+        b.emit(PIN.trozo(metodo))
+    texto_rt.cm = SimpleNamespace(pon=pin_pon, saca=pin_saca, celda=pin,
+                                  corre=cmaps_corre, cmaps=CMAPS, base=CMAPS_LOG)
 
     _patron_bf.PINTOR = SimpleNamespace(
         pin=pin, pon=pin_pon, saca=pin_saca, corre=pin_corre,
@@ -4941,20 +5381,67 @@ def construir(b=None, config=None):
         cerrar_estado()
         guardar_estado_inicial()
 
+    # El último hueco de la pila sirve para todos los niveles que no caben: se
+    # llevan a la tabla del pintor al guardarlos y se traen al reponerlos.
+    ULTIMO_Q = GSTATE_MAX - 1
+
+    def hondura_cabe(f):
+        tope = ptmp('gs_tope')
+        b.set(tope, _pintor.MAX_Q)
+        fx_lt(GSDEPTH, tope, f)
+
+    def hueco_q():
+        """(hueco de la pila, 1 si es el compartido) del nivel GSDEPTH"""
+        hueco, comp, tope = (ptmp('gs_hueco'), ptmp('gs_comp'),
+                             ptmp('gs_ultimo'))
+        b.set(tope, ULTIMO_Q - 1)
+        b.clear(comp)
+        fx_lt(tope, GSDEPTH, comp)
+        b.clear(hueco)
+        b.copy(GSDEPTH, hueco, SCRATCH)
+        b.if_(comp, lambda: b.set(hueco, ULTIMO_Q))
+        b.clear(comp)
+        fx_lt(tope, GSDEPTH, comp)
+        return hueco, comp
+
+    def celdas_compartidas():
+        d = ULTIMO_Q
+        cs = [base + d * paso + i for base, paso, n in (
+            (GSTATE_BASE, GSTATE_STRIDE, 22), (GS2_BASE, GS2_STRIDE, 23),
+            (GX_STACK_BASE, GX_STACK_STRIDE, GX_STACK_STRIDE),
+            (TQG_BASE, TQG_STRIDE, TQG_STRIDE)) for i in range(n)]
+        cs += [geo('QP%d' % (7 * d + i)) for i in range(7)]
+        assert len(cs) <= _pintor.IGUALES
+        return cs
+
+    def lleva_compartido():
+        for k, c in enumerate(celdas_compartidas()):
+            pin_pon('GVAL', c)
+            b.at(PINTOR_LOG)
+            b.emit(PIN.trozo(lambda: PIN.pila_guarda(k)))
+
+    def trae_compartido():
+        for k, c in enumerate(celdas_compartidas()):
+            b.at(PINTOR_LOG)
+            b.emit(PIN.trozo(lambda: PIN.pila_lee(k)))
+            pin_saca('GVAL', c)
+
     def push_state():
         f = tmp('gs_pf')
         t0, t1 = tmp('gs_pt0'), tmp('gs_pt1')
-        fx_lt(GSDEPTH, C32, f)
+        hondura_cabe(f)
 
         def cuerpo():
             d_serializar_estado()
             pars.copiar('FR_PIDE', 'FR_Q')
             pars.si_cero('FR_Q', lambda: pars.copiar('FR_PUESTA', 'FR_Q'))
+            hueco, comp = hueco_q()
             for d in range(GSTATE_MAX):
                 fd = tmp('gs_pd%d' % d)
-                b.eq_char(GSDEPTH, d, fd, t0, t1)
+                b.eq_char(hueco, d, fd, t0, t1)
                 b.if_(fd, lambda d=d: guardar_estado_en(d))
             pin_pon('GNIV', GSDEPTH)
+            b.if_(comp, lleva_compartido)
             pin_corre('guion_guarda')
             # lo que recorte dentro de este q no pisa la máscara de fuera
             # (en el grupo de una máscara se empieza sin recorte y con niveles
@@ -4972,6 +5459,45 @@ def construir(b=None, config=None):
         b.add(GSDEPTH, 1)
         b.clear(HADNUM)
 
+    # Un `q` justo detrás de otro no guarda nada nuevo: se cuenta y ya está.
+    Q_SEGUIDO, Q_OTRO = ptmp('gs_seguido'), ptmp('gs_otro')
+
+    def op_q():
+        texto_suelta()
+        nuevo, va = ptmp('gs_nuevo'), ptmp('gs_va')
+        b.clear(va)
+
+        def cuenta():
+            pin_pon('GNIV', GSDEPTH)
+            pin_corre('iguales_suma')
+            pin_saca('GVAL', va)
+            b.clear(HADNUM)
+        p_if(Q_SEGUIDO, cuenta)
+        b.is_zero(va, nuevo, PT, SCRATCH)
+        b.if_(nuevo, push_state)
+        b.set(Q_OTRO, 1)
+
+    def op_Q():
+        texto_suelta()
+        quedan, suyo = ptmp('gs_quedan'), ptmp('gs_suyo')
+        b.clear(quedan)
+
+        def mira():
+            pin_pon('GNIV', GSDEPTH)
+            pin_corre('iguales_lee')
+            pin_saca('GVAL', quedan)
+        b.clear(suyo)
+        fx_lt(pars.c['Q_PISO'], GSDEPTH, suyo)
+        b.if_(suyo, mira)
+        pop_state()
+
+        def otra_vez():
+            push_state()
+            pin_pon('GNIV', GSDEPTH)
+            pin_pon('GVAL', quedan)
+            pin_corre('iguales_pone')
+        p_if(quedan, otra_vez)
+
     def pop_state():
         """Q: no baja del nivel en que empezó el contenido en curso."""
         f, hay = tmp('gs_qf'), ptmp('gs_qhay')
@@ -4981,17 +5507,19 @@ def construir(b=None, config=None):
             if lienzo is not None and hasattr(lienzo, 'volcar_diferido'):
                 lienzo.volcar_diferido(b)
             fd = tmp('gs_qd0')
-            for d in range(GSTATE_MAX):
-                b.eq_char(GSDEPTH, d, fd, t0, t1)
-                b.if_(fd, lambda d=d: cargar_estado_de(d))
+            hueco, comp = hueco_q()
             pin_pon('GNIV', GSDEPTH)
+            b.if_(comp, trae_compartido)
+            for d in range(GSTATE_MAX):
+                b.eq_char(hueco, d, fd, t0, t1)
+                b.if_(fd, lambda d=d: cargar_estado_de(d))
             pin_corre('guion_repone')
             d_restaurar_estado()
             pars.copiar('FR_Q', 'FR_PIDE')
 
         def baja():
             b.sub(GSDEPTH, 1)
-            fx_lt(GSDEPTH, C32, f)
+            hondura_cabe(f)
             b.if_(f, cuerpo)
 
         fx_lt(pars.c['Q_PISO'], GSDEPTH, hay)
@@ -5234,22 +5762,6 @@ def construir(b=None, config=None):
     def comp_escala(idx, dest):
         operando_a_byte(idx, dest)
 
-    def emitir_cmyk_celdas(c, mcell, ycell, kcell, r, g, bl):
-        for inc, out in ((c, r), (mcell, g), (ycell, bl)):
-            hclear('orig_g', 'f0', 'f1', 'orig_b', 'sc')
-            b.copy(inc, HC['orig_g'], HC['sc'])
-            b.copy(kcell, HC['orig_g'], HC['sc'])
-            hlt(HC['orig_g'], C255, HC['f0'])
-            b.is_zero(HC['f0'], HC['f1'], HC['orig_b'], HC['sc'])
-            b.set(out, 255)
-            def resta():
-                hsub(out, HC['orig_g'])
-            b.if_(HC['f0'], resta)
-            def a_cero():
-                b.clear(out)
-            b.if_(HC['f1'], a_cero)
-        hclear('orig_g', 'orig_b', 'f0', 'f1')
-
     def emitir_lookup_tabla(idx_cell, tabla, dstR, dstG, dstB):
         """Busqueda unrollada en tabla Python de 256 RGB (0..255)."""
         for i in range(256):
@@ -5282,31 +5794,43 @@ def construir(b=None, config=None):
         else:
             b.clear(PATRON_ID)
             b.clear(pars.c['SH_PATRON'])
-        for ident, h, esp in entradas_cs:
-            fl = HC['orig_r']
-            b.clear(fl)
-            pars.poner('RT_TMP', h)
+        def fijos(cuales):
+            for ident, h, esp in cuales:
+                fl = HC['orig_r']
+                b.clear(fl)
+                pars.poner('RT_TMP', h)
+                pars.celdas_iguales('NAME_HASH', 'RT_TMP', 'RT_F1')
+                b.copy(pars.c['RT_F1'], fl, SCRATCH)
+                def elige(ident=ident, esp=esp):
+                    if trazo:
+                        b.clear(CS_STROKE_ID)
+                        b.add(CS_STROKE_ID, ident)
+                        b.clear(CS_STROKE_TIPO)
+                        b.add(CS_STROKE_TIPO, esp.tipo_id)
+                    else:
+                        b.clear(CS_FILL_ID)
+                        b.add(CS_FILL_ID, ident)
+                        b.clear(CS_FILL_TIPO)
+                        b.add(CS_FILL_TIPO, esp.tipo_id)
+                    dest = (TR, TG, TB) if trazo else (CR, CG, CB)
+                    rgb = esp.color_inicial()
+                    for c, v in zip(dest, rgb):
+                        b.clear(c)
+                        b.set(c, int(v) & 255)
+                    b.clear(NAME_VALID)
+                    b.clear(HADNUM)
+                b.if_(fl, elige)
+        # /G, /RGB y /CMYK solo son abreviaturas si los recursos no los definen
+        cortos = {cp.resumen_nombre(n) for n in ('G', 'RGB', 'CMYK')}
+        pars.poner('DEF_SI', 0)
+        for i, (nombre, _) in enumerate(_DEVICE):
+            pars.poner('RT_TMP', cp.resumen_nombre(nombre))
             pars.celdas_iguales('NAME_HASH', 'RT_TMP', 'RT_F1')
-            b.copy(pars.c['RT_F1'], fl, SCRATCH)
-            def elige(ident=ident, esp=esp):
-                if trazo:
-                    b.clear(CS_STROKE_ID)
-                    b.add(CS_STROKE_ID, ident)
-                    b.clear(CS_STROKE_TIPO)
-                    b.add(CS_STROKE_TIPO, esp.tipo_id)
-                else:
-                    b.clear(CS_FILL_ID)
-                    b.add(CS_FILL_ID, ident)
-                    b.clear(CS_FILL_TIPO)
-                    b.add(CS_FILL_TIPO, esp.tipo_id)
-                dest = (TR, TG, TB) if trazo else (CR, CG, CB)
-                rgb = esp.color_inicial()
-                for c, v in zip(dest, rgb):
-                    b.clear(c)
-                    b.set(c, int(v) & 255)
-                b.clear(NAME_VALID)
-                b.clear(HADNUM)
-            b.if_(fl, elige)
+            pars.si('RT_F1', lambda i=i: por_defecto(i + 1, trazo, True))
+        pars.no('DEF_SI', 'DEF_NO')
+        pars.si('DEF_SI', lambda: b.clear(NAME_VALID))
+        pars.si('DEF_NO', lambda: fijos(
+            [t for t in entradas_cs if t[1] not in cortos]))
         # Extraccion runtime de /Resources /ColorSpace (pagina/herencia/Form)
         if recursos_runtime:
             def cs_runtime():
@@ -5330,6 +5854,8 @@ def construir(b=None, config=None):
                     b.clear(HADNUM)
                 b.if_(c['RT_VALIDO'], valido)
             b.if_(NAME_VALID, cs_runtime)
+        b.if_(NAME_VALID, lambda: fijos(
+            [t for t in entradas_cs if t[1] in cortos]))
         b.clear(NAME_VALID)
         if not trazo:
             txn_paleta()
@@ -5406,8 +5932,7 @@ def construir(b=None, config=None):
                         comp_escala(2, HC['aux1'])
                         comp_escala(1, HC['aux2'])
                         comp_escala(0, HC['aux3'])
-                        emitir_cmyk_celdas(HC['aux0'], HC['aux1'], HC['aux2'],
-                                           HC['aux3'], dst[0], dst[1], dst[2])
+                        tintas_a_rgb([HC['aux%d' % k] for k in range(4)], dst)
                     elif tipo == 3:
                         hclear('aux0')
                         signo = HC['f1']
@@ -5626,6 +6151,7 @@ def construir(b=None, config=None):
         b.clear(suma)
 
     def aplicar_gs():
+        texto_suelta()
         # Un gs dentro de un Form invalida la captura plana de rectangulos
         # del padre: la cache no guarda alfa/mezcla/SMask por rectangulo.
         invalidar_captura()
@@ -5652,6 +6178,19 @@ def construir(b=None, config=None):
                             b.clear(dst)
                             b.copy(c[src], dst, SCRATCH)
                         b.if_(f, aplica)
+                    f_bm, f_bl, f_b0 = (tmp('ags_f_' + x)
+                                        for x in ('bm', 'bl', 'b0'))
+                    b.is_nonzero(BLEND_ID, f_bm, f_bl, SCRATCH)
+
+                    def se_mezcla():
+                        # en un bloque de baldosas no se vería el fondo
+                        b.eq_char(pin('ZBM'), 2, f_bl, MT0, MT1)
+
+                        def apunta():
+                            b.is_zero(pin('ZBR'), f_b0, MT0, SCRATCH)
+                            b.if_(f_b0, lambda: b.set(pin('ZBR'), 1))
+                        b.if_(f_bl, apunta)
+                    b.if_(f_bm, se_mezcla)
                     f_sm = tmp('ags_f_sm')
                     b.clear(f_sm)
                     b.copy(c['RT_SM_SET'], f_sm, SCRATCH)
@@ -5869,7 +6408,7 @@ def construir(b=None, config=None):
         b.clear(t)
         b.if_zero(OCG_C['OCG_OCULTO'], cuerpo, t)
 
-    def ejecutar_sh():
+    def pinta_sh():
         """Operador `sh`: sombreado nombrado sobre el clip actual.
 
         Si es ShadingType 1 + FunctionType 4 se evalúa por píxel en runtime
@@ -6025,6 +6564,9 @@ def construir(b=None, config=None):
         # el contenido que empieza no puede deshacer los q de fuera
         b.clear(base + FS_PISO)
         b.move(pars.c['Q_PISO'], base + FS_PISO)
+        # y lo leído del suyo, si va a trozos; el de dentro irá entero
+        b.clear(base + FS_TROZO)
+        b.move(pars.c['CS_TROZO'], base + FS_TROZO)
         b.copy(GSDEPTH, pars.c['Q_PISO'], SCRATCH)
         # Pila de marcado OCG del padre (el Form se interpreta aislado).
         ocg_base = F_OCG_BASE + d * F_OCG_STRIDE
@@ -6038,6 +6580,11 @@ def construir(b=None, config=None):
         b.copy(F_SLOT_BASE + d * F_SLOT_STRIDE + FS_PISO, pars.c['Q_PISO'],
                SCRATCH)
 
+    def _reponer_trozo(d):
+        b.clear(pars.c['CS_TROZO'])
+        b.move(F_SLOT_BASE + d * F_SLOT_STRIDE + FS_TROZO,
+               pars.c['CS_TROZO'])
+
     def _restaurar_slot(d):
         base = F_SLOT_BASE + d * F_SLOT_STRIDE
         campos = [P_POS, P_REM, F_CUR_RES, F_CUR_OFF, F_CUR_OBJ,
@@ -6049,6 +6596,7 @@ def construir(b=None, config=None):
         b.copy(base + 8, PREV, SCRATCH)
         b.clear(pars.c['OCG_PREV2'])
         b.copy(base + 9, pars.c['OCG_PREV2'], SCRATCH)
+        _reponer_trozo(d)
         _reponer_piso(d)
         ocg_base = F_OCG_BASE + d * F_OCG_STRIDE
         for off, nombre in enumerate(('OCG_PILA', 'OCG_OCULTO',
@@ -6119,8 +6667,56 @@ def construir(b=None, config=None):
     def _capa_dato(d, j):
         return CAPA_DATOS_BASE + 4 * d + j
 
-    pars._asegurar_celdas('RT_SM_TR', *('RT_TR%d' % d for d in
+    pars._asegurar_celdas('RT_SM_TR', 'RT_SM_NC', *('RT_TR%d' % d for d in
                                         range(FORM_MAX_DEPTH + 1)))
+
+    # Más hondo que FORM_MAX_DEPTH, lo guardado del último nivel se aparta en la
+    # tabla del pintor y ese nivel se vuelve a usar; al cerrarlo, vuelve.
+    F_HONDO, F_HONDOS = ptmp('fh_hondo'), ptmp('fh_hondos')
+
+    def apartado():
+        d, n = FORM_MAX_DEPTH - 1, FORM_MAX_DEPTH
+        return [base + d * paso + i for base, paso in (
+                    (F_SLOT_BASE, F_SLOT_STRIDE), (F_KEY_STACK, 6),
+                    (F_OCG_BASE, F_OCG_STRIDE))
+                for i in range(paso)] + [
+            F_GRUPO_BASE + n * F_GRUPO_STRIDE + i
+            for i in range(F_GRUPO_STRIDE)] + [
+            CAPA_TIPO_BASE + n, *(_capa_dato(n, j) for j in range(4)),
+            pars.c['RT_TR%d' % n]]
+
+    def en_apartado():
+        pin_pon('GNIV', F_HONDO)
+        b.at(PINTOR_LOG)
+        b.emit(PIN.trozo(lambda: PIN.e.pon('GNIV', PIN.e.GNIV + _pintor.MAX_Q)))
+
+    def en_el_tope():
+        f = ptmp('fh_tope')
+        b.eq_char(F_DEPTH, FORM_MAX_DEPTH, f, PT, PT2)
+        return f
+
+    def desliza():
+        en_apartado()
+        for k, c in enumerate(apartado()):
+            pin_pon('GVAL', c)
+            b.at(PINTOR_LOG)
+            b.emit(PIN.trozo(lambda: PIN.pila_guarda(k)))
+        for c in (CAPA_TIPO_BASE + FORM_MAX_DEPTH,):
+            b.clear(c)
+        b.add(F_HONDO, 1)
+        b.add(F_HONDOS, 1)
+        b.sub(F_DEPTH, 1)
+
+    def desliza_atras():
+        b.sub(F_HONDO, 1)
+        en_apartado()
+        for k, c in enumerate(apartado()):
+            b.at(PINTOR_LOG)
+            b.emit(PIN.trozo(lambda: PIN.pila_lee(k)))
+            pin_saca('GVAL', c)
+        b.add(F_DEPTH, 1)
+        # lo que se lea a trozos, de quién era ya no se sabe
+        pars.poner('CS_DUENO', 0)
 
     def pedir_capa(es_mascara):
         """Decide si el formulario recién abierto va en una capa propia."""
@@ -6150,6 +6746,16 @@ def construir(b=None, config=None):
         for c in (f_abre, f_grupo):
             b.clear(c)
         p_if(es_mascara, lambda: (b.clear(CAPA_PEND), b.set(CAPA_PEND, 2)))
+
+        def negro_de_papel():
+            # sin /BC el fondo es el negro del espacio del grupo
+            negro = ptmp('cap_negro')
+            b.eq_char(pars.c['FORM_GRUPO_CS'], 3, negro, PT, PT2)
+            b.if_(pars.c['RT_SM_NC'], lambda: b.clear(negro))
+            b.if_(negro, lambda: [
+                (b.clear(pars.c[n]), b.set(pars.c[n], 255 - _tintas.NEGRO))
+                for n in ('RT_MR', 'RT_MG', 'RT_MB')])
+        p_if(es_mascara, negro_de_papel)
 
         def apunta(d):
             b.clear(CAPA_TIPO_BASE + d)
@@ -6202,6 +6808,95 @@ def construir(b=None, config=None):
                      ('CX1', CLIP_X1), ('CY1', CLIP_Y1)):
             pin_pon(n, c)
 
+    def huella(de_quien):
+        """GRS: quién dibuja y todo el estado gráfico que hereda"""
+        pin_corre('grupo_empieza')
+        for x in (de_quien
+                  + [CR, CG, CB, TR, TG, TB, LW,
+                     geo('ANCHO8'), LCAP, CS_FILL_ID, CS_STROKE_ID,
+                     CS_FILL_TIPO, CS_STROKE_TIPO, CS_FILL_DESC,
+                     CS_STROKE_DESC, fuentes_rt.c['FR_Q']]
+                  + list(GX_STACK_SRC) + list(TQG_CELDAS)):
+            pin_pon('GVAL', x)
+            pin_corre('grupo_mezcla')
+        pin_corre('grupo_guiones')
+
+    # Lo mismo otra vez en el mismo sitio (ver repite.py).  Las fichas de los
+    # `sh`, detrás de las de los formularios.
+    FICHAS_SH = 32
+    SH_REP = ptmp('sh_rep')
+    b.clear(SH_REP)
+
+    def no_se_mira(no, mas):
+        """Con un patrón o una máscara de por medio no se mira"""
+        b.clear(no)
+        for x in [SMASK_ID, PATRON_ID, pars.c['SH_PATRON'], geo('TPH'),
+                  geo('FPH'), geo('MOACT'), CLIP_PEND, NFORMAS] + mas:
+            b.copy(x, no, SCRATCH)
+
+    def mira_si_repite(ya, de_quien):
+        """ya = 1 si dibujarlo no cambiaría nada; OVN y OVIG ya están"""
+        def compara():
+            huella(de_quien + [geo(n) for n in _geometria.CTM]
+                   + [CLIP_X0, CLIP_Y0, CLIP_X1, CLIP_Y1, CP_NIVEL, CA_FILL,
+                      CA_STROKE, BLEND_ID])
+            caja_de_recorte()
+            pin_pon('USO', CAPA_USO)
+            pin_pon('NIVEL', CLIP_NIVEL_BASE)
+            pin_corre('repite_mira')
+            b.copy(pin('OVV'), ya, SCRATCH)
+        p_if(pin('OVIG'), compara)
+
+    def forma_repetida(ya):
+        """Detrás de mirar_grupo, que deja las esquinas del /BBox"""
+        no, t = ptmp('fr_no'), ptmp('fr_t')
+        b.is_zero(pars.c['FORM_BBOX_OK'], t, PT, SCRATCH)
+        no_se_mira(no, [t, pars.c['FORM_DIRECTO']])
+        b.eq_char(pin('GRV'), 2, t, PT, PT2)
+        p_if(pars.c['FORM_BBOX_OK'], lambda: b.copy(t, no, SCRATCH))
+        pin_pon('OVN', F_DEPTH)
+        b.clear(pin('OVOB'))
+        b.is_zero(no, t, PT, SCRATCH)
+        b.if_(t, lambda: b.copy(P_FORM_OBJ, pin('OVOB'), SCRATCH))
+        b.clear(pin('OVFORM'))
+        b.set(pin('OVFORM'), 1)
+        b.clear(no)
+        pin_corre('repite_ojea')
+        mira_si_repite(ya, [P_FORM_OBJ, P_FORM_RES])
+
+    def forma_acabada():
+        pin_pon('OVN', F_DEPTH)
+        pin_corre('repite_acaba')
+
+    def ejecutar_sh():
+        no, t, ya = ptmp('sr_no'), ptmp('sr_t'), ptmp('sr_ya')
+        no_se_mira(no, [])
+        b.copy(F_DEPTH, SH_REP, SCRATCH)
+        b.add(SH_REP, FICHAS_SH)
+        pin_pon('OVN', SH_REP)
+        for n, x in (('PAQM', geo('CT4M')), ('PAQN', geo('CT5M')),
+                     ('PAQO', F_CUR_RES)):
+            pin_pon(n, x)
+        b.clear(pin('OVOB'))
+        b.is_zero(no, t, PT, SCRATCH)
+        b.if_(t, lambda: p_if(NAME_VALID, lambda: (
+            b.copy(NAME_HASH, pin('OVOB'), SCRATCH), b.add(pin('OVOB'), 1))))
+        b.clear(pin('OVFORM'))
+        b.clear(no)
+        pin_corre('repite_ojea')
+        b.clear(ya)
+        mira_si_repite(ya, [NAME_HASH, NAME_LEN, F_CUR_RES])
+        b.is_zero(ya, t, PT, SCRATCH)
+        b.if_(ya, lambda: (b.clear(NAME_VALID), b.clear(HADNUM),
+                           b.clear(SH_REP)))
+        b.if_(t, pinta_sh)
+
+    def sh_acabado():
+        """Lo que dejó apuntado ya está en el lienzo"""
+        pin_pon('OVN', SH_REP)
+        pin_corre('repite_acaba')
+        b.clear(SH_REP)
+
     def mirar_grupo(ya):
         """`ya` = el formulario no hace falta abrirlo: cae fuera del recorte o
         es un grupo pequeño que ya se dibujó igual (ver grupos.py)."""
@@ -6229,17 +6924,7 @@ def construir(b=None, config=None):
         b.is_zero(no, pin('GRP'), PT, SCRATCH)
         b.clear(no)
 
-        def huella():
-            pin_corre('grupo_empieza')
-            for x in ([P_FORM_OBJ, P_FORM_RES, CR, CG, CB, TR, TG, TB, LW,
-                       geo('ANCHO8'), LCAP, CS_FILL_ID, CS_STROKE_ID,
-                       CS_FILL_TIPO, CS_STROKE_TIPO, CS_FILL_DESC,
-                       CS_STROKE_DESC, fuentes_rt.c['FR_Q']]
-                      + list(GX_STACK_SRC) + list(TQG_CELDAS)):
-                pin_pon('GVAL', x)
-                pin_corre('grupo_mezcla')
-            pin_corre('grupo_guiones')
-        p_if(pin('GRP'), huella)
+        p_if(pin('GRP'), lambda: huella([P_FORM_OBJ, P_FORM_RES]))
         como_se_compone()
         pin_corre('grupo_busca')
         b.clear(ya)
@@ -6302,6 +6987,10 @@ def construir(b=None, config=None):
         for n in ('TPH', 'FPH', 'SPH', 'MOACT', 'MOAHORA', 'MOHON'):
             b.clear(geo(n))
         b.clear(F_DEPTH)
+        b.clear(F_HONDO)
+        b.clear(F_HONDOS)
+        for n, v in (('CS_DUENO', 1), ('CS_TROZO', 1), ('CS_META', 0)):
+            pars.poner(n, v)
         b.clear(F_CUR_OFF)
         b.clear(F_CUR_OBJ)
         b.clear(F_CAP_ACT)
@@ -6313,11 +7002,12 @@ def construir(b=None, config=None):
         b.copy(P_RES_PAGE, F_CUR_RES, SCRATCH)
         b.clear(fuentes_rt.c['FR_PUESTA'])
         b.clear(fuentes_rt.c['FR_PIDE'])
+        fotos_corre('pagina')
         for cell in F_KEY + F_TMP + F_AUX:
             b.clear(cell)
         for d in range(F_SLOT_MAX):
             base = F_SLOT_BASE + d * F_SLOT_STRIDE
-            for off in (*range(10), FS_PISO):
+            for off in (*range(10), FS_PISO, FS_TROZO):
                 b.clear(base + off)
         b.clear(pars.c['Q_PISO'])
         for j in range(FORM_MAX_DEPTH * 6):
@@ -6325,6 +7015,9 @@ def construir(b=None, config=None):
         for c in F_GRUPO_STATE:
             b.clear(c)
         b.clear(pin('ILEST'))
+        b.clear(pin('ILGRA'))
+        for n in DEFECTO:
+            b.clear(pars.c[n])
         for cell in F_OCG_STATE:
             b.clear(cell)
 
@@ -6439,8 +7132,17 @@ def construir(b=None, config=None):
         pars.poner('FORM_DSTOFF', 0)
         dentro = ptmp('hf_dentro')
         b.is_nonzero(F_DEPTH, dentro, PT, SCRATCH)
-        b.if_(dentro, lambda: [b.copy(o, c['FORM_DSTOFF'], SCRATCH)
-                               for o in (F_CUR_OFF, P_POS, P_REM)])
+        def tras_el_de_fuera():
+            b.copy(F_CUR_OFF, c['FORM_DSTOFF'], SCRATCH)
+            # el que se lee a trozos no ocupa sitio; su CS_TROZO puede estar
+            # ya en la ranura
+            pars.copiar('CS_TROZO', 'ST_F2')
+            _con_depth(lambda d: b.copy(
+                F_SLOT_BASE + d * F_SLOT_STRIDE + FS_TROZO, c['ST_F2'],
+                SCRATCH))
+            pars.si_cero('ST_F2', lambda: [
+                b.copy(o, c['FORM_DSTOFF'], SCRATCH) for o in (P_POS, P_REM)])
+        b.if_(dentro, tras_el_de_fuera)
         pars.poner('FORM_CAP', FORM_ORIGEN)
         pars.menor('FORM_DSTOFF', 'FORM_CAP', 'ST_F2')
         pars.si('ST_F2', lambda: pars.poner('FORM_DSTOFF', FORM_ORIGEN))
@@ -6517,7 +7219,14 @@ def construir(b=None, config=None):
 
         def carga():
             abiertos('olvida')
-            pars.cargar_form_stream()
+            forma_busca()
+            ya, no_ya = ptmp('cf_ya'), ptmp('cf_noya')
+            pin_saca('GTHAY', ya)
+            b.is_zero(ya, no_ya, PT, SCRATCH)
+            b.if_(ya, lambda: (pin_saca('GTLE', c['FORM_LEN']),
+                               pars.poner('ST_OK', 1)))
+            b.if_(no_ya, pars.cargar_form_stream)
+            pars.si('ST_NOCABE', lambda: pars.poner('ST_OK', 0))
 
             def apunta():
                 pin_pon('FYL', c['FORM_LEN'])
@@ -6539,6 +7248,25 @@ def construir(b=None, config=None):
         b.clear(c_max)
         b.set(c_max, FORM_MAX_DEPTH)
         _lt_r(F_DEPTH, c_max, F_AUX[1])
+
+        def aun_cabe():
+            """Un `Do` corriente puede ir más hondo, con una cuenta por página:
+            un formulario que se llama a sí mismo no acabaría."""
+            tope, uno = ptmp('fh_max'), ptmp('fh_uno')
+            uno_, dos, tres = (ptmp('fh_f%d' % i) for i in range(3))
+            b.eq_char(DO_PEND, 1, uno, PT, PT2)
+            b.set(tope, _pintor.MAX_HONDO)
+            _lt_r(F_HONDO, tope, uno_)
+            b.set(tope, HONDOS_MAX)
+            _lt_r(F_HONDOS, tope, dos)
+            b.clear(PT)
+            b.and_(uno_, dos, tres, PT)
+            b.clear(PT)
+            b.and_(tres, uno, F_AUX[1], PT)
+        lleno = ptmp('fh_lleno')
+        b.is_zero(F_AUX[1], lleno, PT, SCRATCH)
+        b.if_(lleno, aun_cabe)
+
         def _ocg_salvo_mascara(cuerpo):
             fdir = tmp('do_form_dir')
             b.is_zero(pars.c['FORM_DIRECTO'], fdir, tmp('do_form_dirt'),
@@ -6612,6 +7340,9 @@ def construir(b=None, config=None):
                 b.is_zero(pars.c['FORM_DIRECTO'], normal, PT, SCRATCH)
                 b.if_(normal, lambda: p_if(pars.c['FORM_BBOX_OK'],
                                            lambda: mirar_grupo(F_AUX[3])))
+                hace_falta = ptmp('do_falta')
+                b.is_zero(F_AUX[3], hace_falta, PT, SCRATCH)
+                b.if_(hace_falta, lambda: forma_repetida(F_AUX[3]))
 
                 def acierto():
                     invalidar_captura()
@@ -6620,6 +7351,7 @@ def construir(b=None, config=None):
                     # Un Form hijo invalida la captura del padre.
                     b.clear(F_CAP_OK)
                     b.clear(F_CAP_ACT)
+                    b.if_(en_el_tope(), desliza)
                     _con_depth(_guardar_clave_stack)
                     _con_depth(_guardar_slot)
                     new_off = F_AUX[5]
@@ -6627,8 +7359,16 @@ def construir(b=None, config=None):
                     hueco_form()
                     b.clear(new_off)
                     b.copy(pars.c['FORM_DSTOFF'], new_off, SCRATCH)
+                    pars.poner('ST_TRUNC', 0)
+                    pars.poner('ST_NOCABE', 0)
                     carga_o_reusa()
                     pars.poner('FORM_CAP', FORM_AP_MAX)
+                    a_trozos = ptmp('do_a_trozos')
+                    b.clear(a_trozos)
+                    pars.sumar('ST_TRUNC', 'ST_NOCABE')
+                    pars.si('ST_NOCABE', lambda: (
+                        b.set(a_trozos, 1), pars.poner('ST_OK', 1),
+                        pars.poner('FORM_LEN', 0)))
                     c_st = F_AUX[6]
                     b.clear(c_st)
                     b.copy(P_ST_OK, c_st, SCRATCH)
@@ -6661,9 +7401,20 @@ def construir(b=None, config=None):
                         b.clear(F_CAP_OK)
                         b.clear(F_CAP_LEN)
                         _patron_bf.empujar_ctm_defecto(b, D_CTM)
+
+                        def empieza_a_trozos():
+                            pars.copiar('FORM_OFF', 'CS_FORMA')
+                            b.add(pars.c['CS_FORMA'], 1)
+                            pars.emitir_forma_stream()
+                            pars.poner('CS_TROZO', 1)
+                            pars.poner('CS_META', 0)
+                            pin_pon_c('CS_DUENO', F_DEPTH)
+                        b.if_(a_trozos, empieza_a_trozos)
                     def no_cargado():
                         cerrar_estado()
                         _con_depth(_reponer_piso)
+                        _con_depth(_reponer_trozo)
+                        p_if(F_HONDO, desliza_atras)
                     b.clear(F_AUX[7])
                     b.copy(c_st, F_AUX[7], SCRATCH)
                     b.if_(c_st, cargado)
@@ -6684,6 +7435,41 @@ def construir(b=None, config=None):
         b.if_(hondo, lambda: b.set(pin('GRNO'), 1))
         b.if_(F_AUX[1], con_hueco)
         b.clear(pars.c['FORM_DIRECTO'])
+
+    def pin_pon_c(nombre, profundidad):
+        """CS_DUENO = nivel + 1"""
+        b.clear(pars.c[nombre])
+        b.copy(profundidad, pars.c[nombre], SCRATCH)
+        b.add(pars.c[nombre], 1)
+
+    def vuelve_a_su_trozo():
+        """Lo de fuera se lee a trozos y puede que dentro se haya leído así
+        otra cosa: entonces se empieza de nuevo y se salta hasta donde iba."""
+        c = pars.c
+        pin_pon_c('CS_OTRO', F_DEPTH)
+        pars.copiar('CS_OTRO', 'ST_F2')
+        pars.restar('ST_F2', 'CS_DUENO')
+
+        def de_nuevo():
+            pars.copiar('CS_OTRO', 'CS_DUENO')
+            pars.copiar('CS_TROZO', 'CS_META')
+            b.sub(c['CS_META'], 1)
+            pars.poner('CS_TROZO', 1)
+            for de, a in ((P_POS, 'CS_VPOS'), (P_REM, 'CS_VREM')):
+                b.clear(c[a])
+                b.copy(de, c[a], SCRATCH)
+            pars.poner('CS_FORMA', 0)
+            fuera, dentro = ptmp('vt_fuera'), ptmp('vt_dentro')
+            b.is_zero(F_DEPTH, fuera, PT, SCRATCH)
+            b.is_nonzero(F_DEPTH, dentro, PT, SCRATCH)
+            b.if_(fuera, pars.emitir_contenidos_stream)
+
+            def forma():
+                b.copy(F_CUR_OBJ, c['CS_FORMA'], SCRATCH)
+                b.add(c['CS_FORMA'], 1)
+                pars.emitir_forma_stream()
+            b.if_(dentro, forma)
+        pars.si('ST_F2', de_nuevo)
 
     def cerrar_form():
         """Fin del contenido de un Form: guarda caché si procede y restaura."""
@@ -6712,6 +7498,7 @@ def construir(b=None, config=None):
             b.if_(c_nz, hay)
         b.if_(c_ok, guardar)
         # 2) Restaurar estado gráfico, profundidad y cursores del padre.
+        texto_suelta()
         cerrar_estado()
         # un W sin operador de pintura detrás no recorta lo de fuera
         b.clear(CLIP_PEND)
@@ -6726,12 +7513,15 @@ def construir(b=None, config=None):
         _con_depth_actual(lee_tipo)
         cerrar_capa(tipo)
         b.sub(F_DEPTH, 1)
+        forma_acabada()
         def _restaurar_y_limpiar_clip(d):
             _limpiar_lexer_form()
             _restaurar_slot(d)
             if d == 0:
                 b.clear(TX_CLIP_ACTIVO)
         _con_depth(_restaurar_y_limpiar_clip)
+        p_if(F_HONDO, desliza_atras)
+        pars.si('CS_TROZO', vuelve_a_su_trozo)
         t3_restaurar_si_toca()
         si_vuelve_de_baldosa(sigue_mosaico)
 
@@ -6860,55 +7650,18 @@ def construir(b=None, config=None):
                 b.set(PATHNEWTYPE, 2)
                 b.set(PATHACT, 1)
 
-            def cmd_h():
-                fh = p_isnz_new(HADNUM)
-                fhz = nueva('hz')
-                p_not(fh, fhz)
-
-                def linea_h():
-                    para_ranura(lambda: (dcopia(NEWX_D, YOP),
-                                         dcopia(NEWY_D, CURY_D)))
-                    geo_corre('horizontal')
-                    b.set(PATHNEWTYPE, 2)
-                    b.set(PATHACT, 1)
-
-                def cierra_h():
-                    b.set(PATHACT, 2)
-
-                b.if_(fh, linea_h)
-                b.if_(fhz, cierra_h)
-
-            def cmd_v():
-                fv = p_isnz_new(HADNUM)
-                fvz = nueva('vz')
-                p_not(fv, fvz)
-
-                def linea_v():
-                    para_ranura(lambda: (dcopia(NEWX_D, CURX_D),
-                                         dcopia(NEWY_D, YOP)))
-                    geo_corre('vertical')
-                    b.set(PATHNEWTYPE, 2)
-                    b.set(PATHACT, 1)
-
-                def cierra_v():
-                    b.set(PATHACT, 2)
-
-                b.if_(fv, linea_v)
-                b.if_(fvz, cierra_v)
-
             def cmd_close():
                 b.set(PATHACT, 2)
 
             fm = p_eq(CMD, 1)
             fl = p_eq(CMD, 2)
             fh = p_eq(CMD, 3)
-            fv = p_eq(CMD, 4)
             fc = p_eq(CMD, 5)
             b.if_(p_any_cell(CMD, [1, 2]), lambda: geo_corre('uno'))
             b.if_(fm, cmd_m)
             b.if_(fl, cmd_l)
-            b.if_(fh, cmd_h)
-            b.if_(fv, cmd_v)
+            # `h` no lleva operandos: si sobra alguno, no cuenta
+            b.if_(fh, cmd_close)
             b.if_(fc, cmd_close)
 
             fnew = p_eq(PATHACT, 1)
@@ -7232,6 +7985,20 @@ def construir(b=None, config=None):
         for n in ('RPP', 'RPQ', 'RPE'):
             b.clear(pin(n))
 
+    CAJA_VIVA = (('CLN', CP_NIVEL), ('CX0', CLIP_X0), ('CY0', CLIP_Y0),
+                 ('CX1', CLIP_X1), ('CY1', CLIP_Y1))
+
+    def datos_del_trazo():
+        """Cómo es el trazo, para el pintor"""
+        for n, c in (('REMATE', LCAP), ('UNION', GX_LJ), ('INGLETE', GX_ML)):
+            pin_pon(n, c)
+        geo_corre('ancho')
+        pin_pon('ANCHO', geo('ANCHO'))
+        geo_corre('forma')
+        for n, c in (('GRAIZ', 'RAIZ'), ('GPXW', 'PXW'), ('GPTW', 'PTW'),
+                     ('GFORA', 'FORA'), ('GFORB', 'FORB')):
+            pin_pon(n, geo(c))
+
     def pintar_pendiente():
         """Pinta lo apuntado en RELLENA, PAR, TRAZA y RECORTA del pintor.
 
@@ -7353,20 +8120,12 @@ def construir(b=None, config=None):
             pin_pon(n, c)
 
         def con_trazo():
-            for n, c in (('TR', TR), ('TG', TG), ('TB', TB),
-                         ('REMATE', LCAP), ('UNION', GX_LJ),
-                         ('INGLETE', GX_ML)):
+            for n, c in (('TR', TR), ('TG', TG), ('TB', TB)):
                 pin_pon(n, c)
-            geo_corre('ancho')
-            pin_pon('ANCHO', geo('ANCHO'))
-            geo_corre('forma')
-            for n, c in (('GRAIZ', 'RAIZ'), ('GPXW', 'PXW'), ('GPTW', 'PTW'),
-                         ('GFORA', 'FORA'), ('GFORB', 'FORB')):
-                pin_pon(n, geo(c))
+            datos_del_trazo()
             pin_pon('TA', CA_STROKE)
         p_if(pin('TRAZA'), con_trazo)
-        CAJA = (('CLN', CP_NIVEL), ('CX0', CLIP_X0), ('CY0', CLIP_Y0),
-                ('CX1', CLIP_X1), ('CY1', CLIP_Y1))
+        CAJA = CAJA_VIVA
         for n, c in CAJA:
             pin_pon(n, c)
 
@@ -7386,7 +8145,7 @@ def construir(b=None, config=None):
             geo_corre('mosaico_cabe')
             geo_saca('BYTE', libre)
             b.clear(cabe)
-            fx_lt(GSDEPTH, C32, cabe)
+            hondura_cabe(cabe)
 
             def apunta():
                 desc = ptmp('ps_desc')
@@ -7492,7 +8251,11 @@ def construir(b=None, config=None):
             b.emit(PIN.trozo(RAPIDO.apunta))
             p_if(pin('RELLENA'), lambda: (
                 b.clear(pin('RPE')),
-                b.eq_char(CS_FILL_ID, id_rgb, pin('RPE'), PT, PT2)))
+                b.eq_char(CS_FILL_ID, id_rgb, pin('RPE'), PT, PT2),
+                # con /DefaultRGB, `rg` no es un color sin más
+                defectos(),
+                b.is_nonzero(pars.c['DEF_RGB'], otro, PT, SCRATCH),
+                p_if(otro, lambda: b.clear(pin('RPE')))))
         p_if(PINTA_CAMINO, lambda: p_if(igual_, repetible))
         b.clear(PINTA_CAMINO)
         pin_corre('ejecuta')
@@ -7551,15 +8314,78 @@ def construir(b=None, config=None):
         fx_lt(C16, celda, f)
         return f
 
+    # Si lo que rellena el mosaico es una letra, la cadena de fuera se aparta: la
+    # baldosa puede llevar su propio texto.  Un nivel; MTF, su profundidad.
+    MTA, MTF = ptmp('mt_a'), ptmp('mt_f')
+    MT_MATRICES = ['M%s%d%s' % (m, i, c) for m in 'TL' for i in range(6)
+                   for c in 'SM']
+    MT_DE = [TX_IN_TEXT, TX_IN_ARRAY, TX_SLEN, TX_STR_MODE, TX_STR_BYTE,
+             TX_STR_DEPTH, TX_STR_ESC, TX_OCT_CNT, TX_OCT_VAL, TX_HEX_HI,
+             TX_HEX_VAL, TX_SHOW_IDX, TX_SHOW_PEND, TX_SHOW_DEPTH, T3_SBUF]
+    MT_ES = [ptmp('mt_%d' % i) for i in range(len(MT_MATRICES) + len(MT_DE))]
+    b.clear(MTA)
+
+    def mt_aparta():
+        libre = ptmp('mt_libre')
+        b.is_zero(MTA, libre, PT, SCRATCH)
+
+        def guarda():
+            b.set(MTA, 1)
+            _copy_r(MTF, F_DEPTH)
+            for n, d in zip(MT_MATRICES, MT_ES):
+                geo_saca(n, d)
+            for o, d in zip(MT_DE, MT_ES[len(MT_MATRICES):]):
+                _copy_r(d, o)
+            b.copy(TX_SLEN, T3_SBUF, SCRATCH)
+            for c in (TX_IN_TEXT, TX_IN_ARRAY, TX_SLEN, TX_STR_MODE,
+                      TX_SHOW_IDX, TX_SHOW_PEND):
+                b.clear(c)
+        b.if_(libre, lambda: p_if(TX_IN_TEXT, guarda))
+        for c in (TX_TR, TX_TC_S, TX_TC_M, TX_TW_S, TX_TW_M, TX_TS_S, TX_TS_M,
+                  TX_TL_S, TX_TL_M, TX_TH_S, TX_TH_M):
+            b.clear(c)
+        b.set(TX_TH_M, _geometria.UNO)
+
+    def mt_vuelve():
+        mismo = ptmp('mt_mismo')
+        f = ptmp('mt_dif')
+        _copy_r(f, F_DEPTH)
+        b.sub_cell(f, MTF, PT)
+        b.is_zero(f, mismo, PT, SCRATCH)
+
+        def repone():
+            b.clear(MTA)
+            for n, o in zip(MT_MATRICES, MT_ES):
+                geo_pon(n, o)
+            for d, o in zip(MT_DE, MT_ES[len(MT_MATRICES):]):
+                _copy_r(d, o)
+        b.if_(mismo, lambda: p_if(MTA, repone))
+
     def empieza_mosaico():
         """Estado con el que se ejecutan las baldosas: el inicial, recortado por
         la figura y en el espacio inicial del contenido donde está el patrón.
         La opacidad y la mezcla del relleno las hereda cada trazo."""
         push_state()
+        mt_aparta()
         for n, c in (('CLN', CP_NIVEL), ('CX0', CLIP_X0), ('CY0', CLIP_Y0),
                      ('CX1', CLIP_X1), ('CY1', CLIP_Y1)):
             geo_saca('MO' + n, c)
         geo_pon('MODEP', F_DEPTH)
+
+        def con_bloque():
+            # solo unas pocas, en una capa que luego se copia
+            pin_pon('USO', CAPA_USO)
+            pin_pon('NIVEL', CLIP_NIVEL_BASE)
+            pin_corre('bloque_abre')
+            for n, c in (('CLN', CP_NIVEL), ('CX0', CLIP_X0), ('CY0', CLIP_Y0),
+                         ('CX1', CLIP_X1), ('CY1', CLIP_Y1)):
+                pin_saca(n, c)
+            b.add(CAPA_USO, 1)
+            b.clear(CAPA_BASE)
+            b.copy(CAPA_USO, CAPA_BASE, SCRATCH)
+        pedido = ptmp('ps_bloque')
+        b.eq_char(pin('ZBM'), 1, pedido, PT, PT2)
+        b.if_(pedido, con_bloque)
 
         def del_trazo():
             for d, o in ((CR, TR), (CG, TG), (CB, TB), (CA_FILL, CA_STROKE)):
@@ -7613,9 +8439,31 @@ def construir(b=None, config=None):
         p_if(geo('BYTE'), lambda: b.set(DO_PEND, 3))
 
         def acaba():
-            geo_corre('mosaico_saca')
+            f, abierto, otra_vez, vale = (ptmp('sm_' + x) for x in (
+                'bloque', 'abierto', 'otra_vez', 'vale'))
+            b.is_zero(geo('MOHON'), f, PT, SCRATCH)
+            b.eq_char(pin('ZBM'), 2, abierto, PT, PT2)
+            b.clear(otra_vez)
+
+            def del_bloque():
+                b.eq_char(pin('ZBR'), 1, otra_vez, PT, PT2)
+                b.is_zero(otra_vez, vale, PT, SCRATCH)
+                b.if_(vale, lambda: pin_corre('bloque_copia'))
+                p_if(otra_vez, lambda: pin_corre('bloque_deshace'))
+            b.if_(f, lambda: p_if(abierto, del_bloque))
+            b.clear(abierto)
+            b.is_zero(otra_vez, f, PT, SCRATCH)
+            b.if_(f, lambda: geo_corre('mosaico_saca'))
             pop_state()
+            mt_vuelve()
             txn_paleta()
+
+            def todas():
+                for n, m in (('MOI', 0), ('MOI0', 0), ('MOI1', 1), ('MOJ', 2),
+                             ('MOJ1', 3)):
+                    geo_pon(n, pin('ZBQ%d' % m))
+                empieza_mosaico()
+            b.if_(otra_vez, todas)
         b.if_(fin, acaba)
 
     def si_vuelve_de_baldosa(cuerpo):
@@ -8622,7 +9470,7 @@ def construir(b=None, config=None):
         _imgdo.emitir(
             b, pars, pin=pin, pon=pin_pon, corre=imagen_corre, idx=_pin_indice,
             recursos=F_CUR_RES, fun=sh_gen.fun,
-            ccitt=lambda: _emitir_filtro_ccitt_imagen(
+            fax_sitio=(FAX.salida, FAX_MAX), ccitt=lambda: _emitir_filtro_ccitt_imagen(
                 b, pars, ic, IMG_T, PLT0, PLT1, fx_lt, riszero, risnonzero),
             dct=lambda: _emitir_filtro_dct_imagen(
                 b, pars, ic, IMG_T, PLT0, PLT1, fx_lt, riszero, risnonzero))
@@ -8665,11 +9513,25 @@ def construir(b=None, config=None):
         b.set(IT[1], _pin_indice(PDF_BASE) + _imgdo.LINEA_DIC)
         b.move(IT[1], IT[0])
         pin_pon('ILAUX', IT[0])
+        b.clear(pin('ILORG'))
+        pars.si('EN_BODEGA', lambda: b.copy(pars.c['LENR'], pin('ILORG'),
+                                            SCRATCH))
         imagen_corre('il_empieza')
 
     def inline_step():
         pin_pon('ILC', C)
+        pin_pon('ILB', pars.c['POS'])
+        pin_pon('ILR', C_REM)
+        si, hay = ptmp('inl_si'), ptmp('inl_hay')
+        b.is_nonzero(pars.c['CS_TROZO'], si, PT, SCRATCH)
+        b.is_zero(pars.c['CS_TROZO'], hay, PT, SCRATCH)
+        b.if_(si, lambda: PIN_suma_k('ILB', _pin_indice(_pp.CONT_STREAM_LOG)))
+        b.if_(hay, lambda: (
+            b.copy(F_CUR_OFF, pin('ILB'), SCRATCH),
+            PIN_suma_k('ILB', _pin_indice(FORM_CONTENT_BASE))))
         imagen_corre('il_paso')
+        b.copy(pin('ILL'), pars.c['POS'], SCRATCH)
+        b.sub_cell(C_REM, pin('ILL'), PT)
 
         def mide():
             b.clear(pin('IMPEND'))
@@ -9274,6 +10136,38 @@ def construir(b=None, config=None):
             b.clear(cell); b.copy(src, cell, SCRATCH)
         b.clear(T3_SBUF)
 
+    # Una Type3 dentro de otra: lo guardado de la de fuera, del último al
+    # primero.  Más hondas que esto no se recuerdan.
+    T3_HONDAS = 4
+    T3_NIVEL = ptmp('t3_nivel')
+    b.clear(T3_NIVEL)
+    _t3_bloque = (list(range(T3_SAVE_BASE, T3_SAVE_END))
+                  + list(range(T3_SAVE_LEX, T3_SBUF + 1))
+                  + [pars.c['FR_PUESTA_T3']])
+    _t3_pila = [[ptmp('t3_pila_%d_%d' % (n, k))
+                 for k in range(len(_t3_bloque))] for n in range(T3_HONDAS)]
+
+    def t3_aparta():
+        for n in range(T3_HONDAS - 1, 0, -1):
+            for o, d in zip(_t3_pila[n - 1], _t3_pila[n]):
+                _copy_r(d, o)
+        for o, d in zip(_t3_bloque, _t3_pila[0]):
+            _copy_r(d, o)
+        b.add(T3_NIVEL, 1)
+
+    def t3_vuelve():
+        for o, d in zip(_t3_pila[0], _t3_bloque):
+            _copy_r(d, o)
+        for n in range(1, T3_HONDAS):
+            for o, d in zip(_t3_pila[n], _t3_pila[n - 1]):
+                _copy_r(d, o)
+        # si vuelve una que no cupo, que no se confunda con ninguna
+        nadie = _t3_pila[-1][_t3_bloque.index(T3_PADRE)]
+        b.clear(nadie)
+        b.set(nadie, 200)
+        b.sub(T3_NIVEL, 1)
+        b.set(T3_FORM_ACTIVO, 1)
+
     def t3_restaurar_si_toca():
         b.clear(T3_COND0)
         b.is_nonzero(T3_FORM_ACTIVO, T3_COND0, T3_COND1, SCRATCH)
@@ -9287,101 +10181,64 @@ def construir(b=None, config=None):
             def hace():
                 t3_restaurar_estado()
                 b.clear(T3_FORM_ACTIVO)
+                p_if(T3_NIVEL, t3_vuelve)
             b.if_(T3_T1, hace)
         b.if_(T3_COND0, rest)
-
-    def t3_cargar_charproc():
-        """Copia el stream plano del CharProc actual a FORM_CONTENT_BASE.
-
-        Deja FR_T3_CP_NUM con la longitud copiada (0 si falta, hay /Filter o
-        no cabe).  Limite documentado: CharProcs sin filtros; los Flate se
-        omiten (se puede ampliar con pars.cargar_form_stream).
-        """
-        c = fuentes_rt.c
-        b.clear(c['FR_T3_CP_NUM'])
-        pars.scan_key('FR_T3_CP_OFF', b'/Filter', b'stream',
-                      'FR_T3_POS', 'FR_T3_FOUND')
-        b.clear(c['FR_T3_KIND'])
-        def hay_filtro():
-            b.set(c['FR_T3_KIND'], 1)
-        pars.si('FR_T3_FOUND', hay_filtro)
-        def sin_filtro():
-            pars.scan_key('FR_T3_CP_OFF', b'/Length', b'stream',
-                          'FR_T3_POS', 'FR_T3_FOUND')
-            def lee_len():
-                pars.saltar_ws('FR_T3_POS')
-                pars.leer_entero('FR_T3_POS', 'FR_T3_CP_NUM', 'FR_T3_TMP')
-                # cap a FORM_CONTENT_MAX
-                pars.poner('FR_T3_REF', FORM_CONTENT_MAX)
-                pars.menor('FR_T3_REF', 'FR_T3_CP_NUM', 'FR_T3_TMP')
-                def capa():
-                    pars.poner('FR_T3_CP_NUM', 0)
-                pars.si('FR_T3_TMP', capa)
-            pars.si('FR_T3_FOUND', lee_len)
-            b.clear(T3_COND0)
-            b.is_nonzero(c['FR_T3_CP_NUM'], T3_COND0, T3_COND1, SCRATCH)
-            def copia():
-                pars.scan_key('FR_T3_CP_OFF', b'stream', b'endobj',
-                              'FR_T3_POS', 'FR_T3_FOUND')
-                def hay_stream():
-                    # saltar CRLF/LF
-                    pars.leer_pdf('FR_T3_POS', 'FR_C')
-                    pars.igual('FR_C', 13, 'FR_F1')
-                    def cr():
-                        b.add(c['FR_T3_POS'], 1)
-                        pars.leer_pdf('FR_T3_POS', 'FR_C')
-                        pars.igual('FR_C', 10, 'FR_F2')
-                        def lf():
-                            b.add(c['FR_T3_POS'], 1)
-                        pars.si('FR_F2', lf)
-                    pars.si('FR_F1', cr)
-                    pars.es_cero('FR_F1', 'FR_F2')
-                    def solo_lf():
-                        pars.leer_pdf('FR_T3_POS', 'FR_C')
-                        pars.igual('FR_C', 10, 'FR_F3')
-                        def lf2():
-                            b.add(c['FR_T3_POS'], 1)
-                        pars.si('FR_F3', lf2)
-                    pars.si('FR_F2', solo_lf)
-                    b.clear(c['FR_T3_OBJ'])
-                    b.copy(pars.c['FORM_DSTOFF'], c['FR_T3_OBJ'], SCRATCH)
-                    b.clear(c['FR_T3_REF'])
-                    b.copy(c['FR_T3_CP_NUM'], c['FR_T3_REF'], SCRATCH)
-                    def paso():
-                        pars.leer_pdf('FR_T3_POS', 'FR_C')
-                        pars.dyn_escribir(FORM_CONTENT_BASE, 'FR_T3_OBJ',
-                                          'FR_C')
-                        b.add(c['FR_T3_POS'], 1)
-                        b.add(c['FR_T3_OBJ'], 1)
-                        b.sub(c['FR_T3_REF'], 1)
-                    b.while_(c['FR_T3_REF'], paso)
-                pars.si('FR_T3_FOUND', hay_stream)
-            b.if_(T3_COND0, copia)
-        b.clear(T3_COND0)
-        b.is_zero(c['FR_T3_KIND'], T3_COND0, T3_COND1, SCRATCH)
-        b.if_(T3_COND0, sin_filtro)
 
     def txn_cuerpo_type3():
         """Ejecuta el CharProc del codigo actual via pseudo-Form."""
         # dentro puede haber otro texto: el de fuera se aparta
         for src, cell in ((F_DEPTH, T3_PADRE), (TX_SHOW_IDX, T3_SAVE_IDX),
-                          (TX_SHOW_PEND, T3_SAVE_PEND), (TX_SLEN, T3_SBUF)):
+                          (TX_SHOW_PEND, T3_SAVE_PEND)):
             b.clear(cell); b.copy(src, cell, SCRATCH)
+        b.copy(TX_SLEN, T3_SBUF, SCRATCH)
         for cell in (TX_SHOW_PEND, TX_SLEN, TX_IN_ARRAY):
             b.clear(cell)
-        fuentes_rt.preparar_charproc(T3_GLYPH_CODE)
+        def dibujo(metodo):
+            b.at(PINTOR_LOG)
+            b.emit(PIN.trozo(getattr(DIBUJOS, metodo)))
+        hueco_form()
+        pin_pon('GTCL', T3_GLYPH_CODE)
+        pin_pon('GTOB', fuentes_rt.c['FR_OBJ'])
+        b.at(PINTOR_LOG)
+        b.emit(PIN.trozo(lambda: PIN.e.pon(
+            'GTCL', PIN.e.GTOB * 256 + PIN.e.GTCL)))
+        pin_pon('GTCA', pars.c['FORM_CAP'])
+        pin_pon('GTDS', pars.c['FORM_DSTOFF'])
+        dibujo('busca')
+        pin_saca('GTHAY', pars.c['T3_YA'])
+
+        def busca():
+            fuentes_rt.preparar_charproc(T3_GLYPH_CODE)
+            pars.copiar('FR_T3_CP_OFF', 'FORM_OFF')
+            pars.poner('ST_OK', 0)
+
+            def carga():
+                b.clear(pars.c['FORM_OBJ'])
+                b.copy(fuentes_rt.c['FR_T3_CP_OFF'], pars.c['FORM_OBJ'], SCRATCH)
+                pars.cargar_form_stream(max_len=FORM_CONTENT_MAX)
+            pars.si('FR_T3_CP_OK', carga)
+            pin_pon('GTOB', fuentes_rt.c['FR_T3_CP_OFF'])
+            pin_pon('GTLE', pars.c['FORM_LEN'])
+            pars.si('ST_OK', lambda: dibujo('guarda'))
+
+        def esta():
+            pars.poner('FR_T3_CP_OK', 1)
+            pars.poner('ST_OK', 1)
+            pin_saca('GTOB', pars.c['FR_T3_CP_OFF'])
+            pin_saca('GTLE', pars.c['FORM_LEN'])
+        pars.si_cero('T3_YA', busca)
+        pars.si('T3_YA', esta)
         b.clear(T3_COND0)
         b.copy(fuentes_rt.c['FR_T3_CP_OK'], T3_COND0, SCRATCH)
 
         def hay_cp():
-            hueco_form()
             b.clear(pars.c['FORM_OBJ'])
             b.copy(fuentes_rt.c['FR_T3_CP_OFF'], pars.c['FORM_OBJ'], SCRATCH)
             b.clear(pars.c['FORM_OFF'])
             b.copy(fuentes_rt.c['FR_T3_CP_OFF'], pars.c['FORM_OFF'], SCRATCH)
             pin_pon('FYN', F_DEPTH)
             abiertos('olvida')
-            pars.cargar_form_stream(max_len=FORM_CONTENT_MAX)
             pars.poner('FORM_CAP', FORM_AP_MAX)
             b.clear(T3_COND1)
             b.copy(pars.c['ST_OK'], T3_COND1, SCRATCH)
@@ -9464,20 +10321,27 @@ def construir(b=None, config=None):
                     pe.pon(n, getattr(pe, n) * pe.RSAV // pe.RSAF)
             pe.si((0 < pe.RSAF) * (0 < pe.RSAV), cambia)
         e.if_nonzero(L['FU_RES'], ancho_reserva)
-        fbf.emitir_glyph_bf(b, L, gid_cell=gid, rasterizar=False,
-                            con_ancho=False)
-        b.clear(T3_COND0)
-        b.is_nonzero(L['N_CONT'], T3_COND0, T3_T0, SCRATCH)
+        for i, (ms, mm) in enumerate(oc_matriz_glifo()):
+            pin_pon('T%dS' % i, ms)
+            pin_pon('T%dM' % i, mm)
+        e.if_nonzero(L['FU_RES'], lambda: (
+            b.at(PINTOR_LOG), b.emit(PIN.trozo(estrecha))))
 
-        def dibuja():
-            for i, (ms, mm) in enumerate(oc_matriz_glifo()):
-                pin_pon('T%dS' % i, ms)
-                pin_pon('T%dM' % i, mm)
-            e.if_nonzero(L['FU_RES'], lambda: (
-                b.at(PINTOR_LOG), b.emit(PIN.trozo(estrecha))))
+        def pon_upm():
             pin_pon('UPM', L['UPM'])
             b.is_zero(L['UPM'], T3_COND1, T3_T0, SCRATCH)
             b.if_(T3_COND1, lambda: b.set(pin('UPM'), 1000))
+        pon_upm()
+        for d, v in (('LETE', L['FF_EPOCA']), ('LETG', gid),
+                     ('LETF', L['FB_BASE']), ('LETO', L['FF_FUENTE'])):
+            pin_pon(d, v)
+        b.eq_char(TX_TR, 0, T3_COND1, T3_T0, T3_T1)
+        pin_pon('LETS', T3_COND1)
+        pin_corre('letra_busca')
+        hecha = _oc_pc('hecha')
+        pin_saca('LETHAY', hecha)
+
+        def puntos():
             idx = _oc_pc('idx'); n = _oc_pc('n'); cond = _oc_pc('cond')
             cc = _oc_pc('cc'); fin = _oc_pc('fin'); prim = _oc_pc('prim')
             val = _oc_pc('val'); ult = _oc_pc('ult')
@@ -9518,6 +10382,97 @@ def construir(b=None, config=None):
                 e.if_nonzero(ult, siguiente)
                 pin_corre('contorno')
             b.while_(cond, punto)
+            pin_corre('letra_guarda')
+
+        def coloca():
+            """Pasa el programa de un compuesto, y se queda con sus puntos"""
+            idx, i, n, val, cond = (_oc_pc('tt_' + x) for x in (
+                'idx', 'i', 'n', 'val', 'cond'))
+
+            def corre(metodo):
+                b.at(PINTOR_LOG)
+                b.emit(PIN.trozo(getattr(LETRISTA, metodo)))
+            for d, v in (('BAS', 'FB_BASE'), ('LEN', 'FB_LEN'), ('UPM', 'UPM'),
+                         ('OBJ', 'FF_FUENTE'), ('MAX', 'T_MAXP'),
+                         ('HMT', 'T_HMTX'), ('NHM', 'NUM_HM'),
+                         ('POS', 'CP_POS')):
+                pin_pon('TI' + d, L[v])
+            pin_pon('TIGID', gid)
+            corre('mira_fuente')
+            pin_saca('TIOK', cond)
+
+            def puntos_de(paso):
+                fbf._pon(e, L['CP_C0'], idx)
+                b.clear(i)
+                fx_lt(idx, L['N_PUNTOS'], n)
+
+                def uno():
+                    pin_pon('TII', i)
+                    paso()
+                    b.add(idx, 1)
+                    b.add(i, 1)
+                    fx_lt(idx, L['N_PUNTOS'], n)
+                b.while_(n, uno)
+                pin_pon('TIN', i)
+            campos = (('XM', 'TIXM'), ('XN', 'TIXN'), ('YM', 'TIYM'),
+                      ('YN', 'TIYN'))
+
+            def entra():
+                for arr, d in campos:
+                    fbf.leer_arr(e, arr, idx, val)
+                    pin_pon(d, val)
+                fbf.leer_arr(e, 'TT_FLAGS', idx, val)
+                fbf.bit_de(e, val, 0, cond)
+                pin_pon('TION', cond)
+                corre('entra_punto')
+
+            def sale():
+                corre('sale_punto')
+                for arr, d in campos + (('TT_FLAGS', 'TION'),):
+                    pin_saca(d, val)
+                    fbf.escribir_arr(e, arr, idx, val)
+
+            def contornos():
+                b.clear(i)
+                fx_lt(i, L['N_CONT'], n)
+
+                def uno():
+                    fbf.leer_arr(e, 'FIN_CONT', i, val)
+                    fx_lt(val, L['CP_C0'], cond)
+
+                    def suyo():
+                        e.sub_celda(val, L['CP_C0'])
+                        pin_pon('TIFIN', val)
+                        corre('entra_contorno')
+                    e.if_zero(cond, suyo)
+                    b.add(i, 1)
+                    fx_lt(i, L['N_CONT'], n)
+                b.while_(n, uno)
+
+            def va():
+                puntos_de(entra)
+                contornos()
+                corre('coloca')
+                pin_saca('TIOK', cond)
+                e.if_nonzero(cond, lambda: puntos_de(sale))
+            e.if_nonzero(cond, va)
+            for x in (idx, i, n, val, cond):
+                b.clear(x)
+
+        def lee():
+            fbf.emitir_glyph_bf(b, L, gid_cell=gid, rasterizar=False,
+                                con_ancho=False, coloca=coloca)
+            pon_upm()       # el de una CFF se sabe al leer su primera letra
+            b.clear(T3_COND0)
+            b.is_nonzero(L['N_CONT'], T3_COND0, T3_T0, SCRATCH)
+            e.if_nonzero(T3_COND0, puntos)
+        e.if_zero(hecha, lee)
+        e.if_nonzero(hecha, lambda: (b.clear(T3_COND0), b.set(T3_COND0, 1)))
+        pin_saca('LETNO', hecha)
+        e.if_nonzero(hecha, lambda: b.clear(T3_COND0))
+        b.clear(hecha)
+
+        def dibuja():
             for nombre in ('RELLENA', 'PAR', 'TRAZA', 'RECORTA'):
                 b.clear(pin(nombre))
             for modo in (0, 2, 4, 6):
@@ -9555,6 +10510,9 @@ def construir(b=None, config=None):
         fskipo = GX_TX_BASE + 1
         b.eq_char(TX_TR, 3, fskip, t0, t1)
         b.eq_char(TX_TR, 7, fskip7, t0, t1)
+        # los modos no valen para Type3 (§9.3.6)
+        b.eq_char(FR_TIPO, _fuentes_rt.TIPO_TYPE3, fdraw, t0, t1)
+        b.if_(fdraw, lambda: (b.clear(fskip), b.clear(fskip7)))
         b.clear(fdraw)
         b.copy(_FU_L['FU_LISTA'], fdraw, SCRATCH)
         b.if_(fdraw, lambda: b.clear(fskip7))
@@ -9878,6 +10836,8 @@ def construir(b=None, config=None):
             b.clear(T3_COND0)
             b.is_nonzero(T3_GEN_PEND, T3_COND0, T3_COND1, SCRATCH)
             def guarda():
+                p_if(T3_FORM_ACTIVO, t3_aparta)
+                b.clear(T3_FORM_ACTIVO)
                 b.set(T3_FORM_ACTIVO, 1)
                 t3_guardar_estado()
             b.if_(T3_COND0, guarda)
@@ -10001,11 +10961,81 @@ def construir(b=None, config=None):
         b.if_(fv, lambda: geo_corre('ajusta_vertical'))
         b.if_(fh, lambda: geo_corre('texto_ajusta'))
 
+    # Con /TK true y transparencia, un BT..ET entero se pinta de una vez: en
+    # una capa.  TKA = abierta, a la profundidad TKF; TKP = pedida.  Solo si
+    # el PDF lo dice, aunque la norma lo dé por puesto: casi nadie lo cumple.
+    TKA, TKP, TKF = ptmp('tk_a'), ptmp('tk_p'), ptmp('tk_f')
+    TK_DE = (CA_FILL, CA_STROKE, BLEND_ID, SMASK_ID, CAPA_USO, CAPA_BASE,
+             CP_NIVEL, CLIP_X0, CLIP_Y0, CLIP_X1, CLIP_Y1)
+    TK_ES = [ptmp('tk_%d' % i) for i in range(len(TK_DE))]
+    b.clear(TKA)
+    b.clear(TKP)
+
+    def texto_pide():
+        t = ptmp('tk_t')
+        b.clear(t)
+        b.set(t, 255)
+        b.sub_cell(t, CA_FILL, PT)
+        b.copy(BLEND_ID, t, SCRATCH)
+        b.copy(SMASK_ID, t, SCRATCH)
+        p_if(t, lambda: b.set(TKP, 1))
+        b.clear(t)
+        b.copy(TKA, t, SCRATCH)
+        p_if(t, lambda: b.clear(TKP))
+
+    def texto_junta():
+        b.clear(TKP)
+        for n in ('CAPA_I', 'CAPA_K'):
+            b.clear(pin(n))
+        caja_de_recorte()
+        pin_pon('USO', CAPA_USO)
+        pin_pon('NIVEL', CLIP_NIVEL_BASE)
+        b.add(pin('NIVEL'), 1)
+        pin_corre('abre_capa')
+        va = ptmp('tk_va')
+        pin_saca('VIS', va)
+
+        def abierta():
+            for o, d in zip(TK_DE, TK_ES):
+                _copy_r(d, o)
+            _copy_r(TKF, F_DEPTH)
+            b.set(TKA, 1)
+            b.add(CAPA_USO, 1)
+            _copy_r(CAPA_BASE, CAPA_USO)
+            for c in (CA_FILL, CA_STROKE):
+                b.clear(c)
+                b.set(c, 255)
+            b.clear(BLEND_ID)
+            b.clear(SMASK_ID)
+        b.if_(va, abierta)
+
+    def texto_suelta():
+        def cierra():
+            b.clear(TKA)
+            for o, d in zip(TK_DE, TK_ES):
+                _copy_r(o, d)
+            como_se_compone()
+            pin_corre('cierra_capa')
+
+        def mira():
+            f = ptmp('tk_mismo')
+            b.clear(f)
+            b.copy(F_DEPTH, f, SCRATCH)
+            b.sub_cell(f, TKF, PT)
+            b.is_zero(f, ptmp('tk_si'), PT, SCRATCH)
+            p_if(ptmp('tk_si'), cierra)
+        b.clear(TKP)
+        p_if(TKA, mira)
+
     def txn_op_bt():
         geo_corre('texto_bt')
+        texto_suelta()
+        p_if(GX_TK, texto_pide)
         b.set(TX_IN_TEXT, 1)
 
     def txn_op_et():
+        texto_suelta()
+
         def recorta():
             pin_corre('recorta_texto')
             for nombre in ('RELLENA', 'PAR', 'TRAZA'):
@@ -10199,13 +11229,6 @@ def construir(b=None, config=None):
         b.is_nonzero(GWAIT, HC['f0'], HC['t0'], SCRATCH)
         b.if_(HC['f0'], flush_g)
 
-        def op_par(cchar, pchar, accion):
-            hclear('a', 'b', 'c', 'sc')
-            b.eq_char(C, ord(cchar), HC['a'], HC['t0'], HC['t1'])
-            b.eq_char(PREV, ord(pchar), HC['b'], HC['t0'], HC['t1'])
-            h_and(HC['a'], HC['b'], HC['c'])
-            b.if_(HC['c'], accion)
-
         b.is_nonzero(IN_NUM, G1, PLT0, SCRATCH)
         f_kern1 = tmp('tx_hs_k1')
         f_kern2 = tmp('tx_hs_k2')
@@ -10219,6 +11242,27 @@ def construir(b=None, config=None):
         b.clear(FRAC)
         b.clear(FCNT)
         b.clear(FVAL)
+
+        # un blanco no es ninguna orden: solo cierra lo que hubiera a medias
+        f_letra = tmp('tx_hs_letra')
+        b.clear(tmp('tx_hs_32'))
+        b.set(tmp('tx_hs_32'), 32)
+        b.lt(tmp('tx_hs_32'), C, f_letra, tmp('tx_hs_l0'), tmp('tx_hs_l1'),
+             tmp('tx_hs_l2'), scratch=tmp('tx_hs_l3'))
+        b.if_(f_letra, _letra_de_orden)
+        f_cmd_b = tmp('tx_hs_cb')
+        f_cmd_run = tmp('tx_hs_cr')
+        b.eq_char(C, ord('B'), f_cmd_b, E1, E2)
+        b.not_(f_cmd_b, f_cmd_run, AN1)
+        b.if_(f_cmd_run, ejecuta_cmd)
+
+    def _letra_de_orden():
+        def op_par(cchar, pchar, accion):
+            hclear('a', 'b', 'c', 'sc')
+            b.eq_char(C, ord(cchar), HC['a'], HC['t0'], HC['t1'])
+            b.eq_char(PREV, ord(pchar), HC['b'], HC['t0'], HC['t1'])
+            h_and(HC['a'], HC['b'], HC['c'])
+            b.if_(HC['c'], accion)
 
         b.eq_char(C, ord('g'), Q2, E1, E2)
         b.eq_char(PREV, ord('r'), Q3, E3, E4)
@@ -10258,10 +11302,13 @@ def construir(b=None, config=None):
         b.and_(Q5, Q6, Q7, AN1)
         b.if_(Q7, apply_re)
 
+        b.clear(Q_OTRO)
         b.eq_char(C, ord('q'), Q1, E1, E2)
-        b.if_(Q1, push_state)
+        b.if_(Q1, op_q)
+        b.clear(Q_SEGUIDO)
+        b.move(Q_OTRO, Q_SEGUIDO)
         b.eq_char(C, ord('Q'), Q1, E1, E2)
-        b.if_(Q1, pop_state)
+        b.if_(Q1, op_Q)
         b.eq_char(C, ord('m'), Q5, E1, E2)
         b.eq_char(PREV, ord('c'), Q6, E3, E4)
         b.and_(Q5, Q6, Q7, AN1)
@@ -10299,12 +11346,11 @@ def construir(b=None, config=None):
         b.eq_char(C, ord('v'), Q1, E1, E2)
 
         def v_op():
-            # Con 4 operandos es la curva Bezier `v`; con menos se conserva
-            # la extension heredada (v con y = lineto vertical, v sola cierra).
+            # sin sus cuatro operandos no se sabe qué curva es
             hlt(CRV_NARGS, C4, HC['f0'])
             b.not_(HC['f0'], HC['f1'], HC['l1'], HC['l2'])
             b.if_(HC['f1'], lambda: b.set(CMD, 12))
-            b.if_(HC['f0'], lambda: b.set(CMD, 4))
+            b.if_(HC['f0'], lambda: b.clear(HADNUM))
 
         b.if_(Q1, v_op)
         b.eq_char(C, ord('n'), Q1, E1, E2)
@@ -10455,11 +11501,6 @@ def construir(b=None, config=None):
         b.eq_char(PREV, ord('D'), f_do_d, E3, E4)
         b.and_(f_do_o, f_do_d, f_do_ok, AN1)
         b.if_(f_do_ok, lambda: (b.clear(DO_PEND), b.set(DO_PEND, 1)))
-        f_cmd_b = tmp('tx_hs_cb')
-        f_cmd_run = tmp('tx_hs_cr')
-        b.eq_char(C, ord('B'), f_cmd_b, E1, E2)
-        b.not_(f_cmd_b, f_cmd_run, AN1)
-        b.if_(f_cmd_run, ejecuta_cmd)
 
     # ------------------------------------------------------------------
     # OCG/runtime: detecta BMC/BDC/EMC en el tokenizador de contenido,
@@ -10873,6 +11914,7 @@ def construir(b=None, config=None):
             mul_loop(MT0, PW, PWM)
             mul_loop(MT0, PH, PHM)
             b.clear(MT0)
+            medidas_en_pixeles()
             calcular_tamano()
             # el lienzo ya estaba preparado con la medida por defecto; todavía
             # no hay nada pintado, así que se empieza otro con la buena
@@ -11682,6 +12724,9 @@ def construir(b=None, config=None):
     b.clear(C_SPACE)
     b.set(LEYENDO, 1)
 
+    CR_VUELTA = tmp('cr_vuelta')    # en esta vuelta no se lee ningún octeto
+    HVAL_BARRA = tmp('hval_barra')
+
     def camino_de_corrido():
         """Entre dos operadores, las órdenes de camino que sigan, de una vez
 
@@ -11695,11 +12740,15 @@ def construir(b=None, config=None):
             # con un patrón de relleno hace falta además la ranura; lo demás es
             # estar entre dos operadores, sin nada empezado ni aplazado
             b.clear(suma)
-            for x in (PATRON_ID, IN_NUM, HADNUM, NEG, FRAC, CMD, TX_STR_MODE,
+            for x in (PATRON_ID, IN_NUM, NEG, FRAC, CMD, TX_STR_MODE,
                       TX_CMT, INL_ST, NAME_MODE, ic('I_NAMING'), CWAIT, SWAIT,
-                      GWAIT, SCWAIT, FWAIT, TX_BWAIT, TX_IN_ARRAY, DA_EN,
+                      GWAIT, SCWAIT, FWAIT, TX_BWAIT, TX_SHOW_PEND,
                       TX_EMITIR, C_SPACE):
                 b.copy(x, suma, SCRATCH)
+            # un array solo si es de texto
+            b.is_zero(TX_IN_TEXT, hay, PT, SCRATCH)
+            b.if_(hay, lambda: (b.copy(TX_IN_ARRAY, suma, SCRATCH),
+                                b.copy(DA_EN, suma, SCRATCH)))
             b.is_zero(suma, si, PT, SCRATCH)
             b.if_(si, corre)
 
@@ -11708,8 +12757,14 @@ def construir(b=None, config=None):
                 pin_pon(_camino_bf.P + n, geo(n))
             pin_pon('RPB', P_POS)
             pin_pon('RPN', C_REM)
-            b.is_zero(F_DEPTH, si, PT, SCRATCH)
-            b.is_nonzero(F_DEPTH, hay, PT, SCRATCH)
+            b.is_nonzero(TX_IN_ARRAY, pin('RPA'), PT, SCRATCH)
+            b.is_nonzero(TX_IN_TEXT, pin('RPX'), PT, SCRATCH)
+            pin_pon('RPJ', T3_SBUF)
+            PIN_suma_k('RPJ', _pin_indice(SBUF_LOG))
+            pin_pon('RPM', TX_CBUF)
+            b.sub_cell(pin('RPM'), T3_SBUF, PT)
+            b.is_nonzero(pars.c['CS_TROZO'], si, PT, SCRATCH)
+            b.is_zero(pars.c['CS_TROZO'], hay, PT, SCRATCH)
             b.if_(si, lambda: PIN_suma_k('RPB', _pin_indice(
                 _pp.CONT_STREAM_LOG)))
             b.if_(hay, lambda: (
@@ -11718,6 +12773,15 @@ def construir(b=None, config=None):
             b.at(PINTOR_LOG)
             b.emit(PIN.trozo(RAPIDO.corre))
             p_if(pin('RPL'), avanza)
+            p_if(pin('VPIDE'), con_que_se_traza)
+
+        def con_que_se_traza():
+            datos_del_trazo()
+            for n, c in (*CAJA_VIVA, ('USO', CAPA_USO),
+                         ('NIVEL', CLIP_NIVEL_BASE)):
+                pin_pon(n, c)
+            b.clear(pin('VPIDE'))
+            b.set(pin('VLISTO'), 1)
 
         def avanza():
             p_if(pin('RPY'), lambda: (invalidar_captura(),
@@ -11730,23 +12794,68 @@ def construir(b=None, config=None):
             p_if(pin('RPW'), otro_color)
             b.copy(pin('RPL'), P_POS, SCRATCH)
             b.sub_cell(C_REM, pin('RPL'), PT)
-            for x in (PREV, OCG_PREV2):
-                b.clear(x)
-                b.set(x, 32)
+            pin_saca('RPB1', PREV)
+            pin_saca('RPB2', OCG_PREV2)
             for n in ['CUXS', 'CUXM', 'CUYS', 'CUYM'] + _geometria.OPS:
                 b.clear(geo(n))
                 b.copy(pin(_camino_bf.P + n), geo(n), SCRATCH)
+            p_if(pin('RPG'), lambda: (b.clear(HADNUM), b.clear(Q_SEGUIDO)))
+            p_if(pin('RPR'), apila)
+            p_if(pin('RPS'), cadena)
+
+        def apila():
+            b.is_zero(HADNUM, si, PT, SCRATCH)
+            b.if_(si, lambda: b.clear(CRV_NARGS))
+            b.copy(pin('RPR'), CRV_NARGS, SCRATCH)
+
+            def uno():
+                b.at(PINTOR_LOG)
+                b.emit(PIN.trozo(RAPIDO.saca))
+                geo_pon('NG', pin('RPE0'))
+                geo_pon('DN', pin('RPE1'))
+                b.clear(geo('DD'))
+                b.set(geo('DD'), 8)
+                geo_corre('empuja')
+            b.while_(pin('RPR'), uno)
+            pin_saca('RPE0', SN0)
+            pin_saca('RPE2', N0)
+            pin_saca('RPH', FN0)
+            b.clear(HADNUM)
+            b.set(HADNUM, 1)
+            p_if(TX_IN_ARRAY, lambda: (dash_termina_num(),
+                                       txn_aplicar_kerning(),
+                                       b.set(CR_VUELTA, 1)))
+
+        def cadena():
+            b.sub(pin('RPS'), 1)
+            pin_saca('RPS', TX_SLEN)
+            b.is_nonzero(fuentes_rt.c['FR_PIDE'], si, PT, SCRATCH)
+            b.if_(si, lambda: b.set(CR_VUELTA, 1))
+
+            def ya():
+                # la muestra el principio de la vuelta que viene
+                b.set(CR_VUELTA, 1)
+                b.clear(TX_SHOW_IDX)
+                b.clear(TX_SHOW_PAUSA)
+                b.clear(TX_SHOW_PEND)
+                b.is_nonzero(TX_SLEN, TX_SHOW_PEND, PT, SCRATCH)
+                b.clear(TX_SHOW_DEPTH)
+                b.copy(F_DEPTH, TX_SHOW_DEPTH, SCRATCH)
+            p_if(TX_IN_ARRAY, ya)
 
         toca, blanco = ptmp('cr_toca'), ptmp('cr_blanco')
+        b.clear(CR_VUELTA)
         b.is_zero(pin('RPF'), toca, PT, SCRATCH)
         b.clear(blanco)
 
         def entre():
-            for k in (32, 10, 13, 9):
+            for k in (32, 10, 13, 9, ord(')'), ord('>'), ord(']')):
                 b.eq_char(PREV, k, si, PT, PT2)
                 b.if_(si, lambda: b.set(blanco, 1))
+            # detrás de una letra solo se sigue si lo próximo es un blanco
+            b.is_zero(blanco, pin('RPU'), PT, SCRATCH)
+            prueba()
         b.if_(toca, entre)
-        b.if_(blanco, prueba)
         p_if(pin('RPF'), lambda: b.sub(pin('RPF'), 1))
 
     def PIN_suma_k(n, k):
@@ -11767,7 +12876,7 @@ def construir(b=None, config=None):
             f0, f1, f2, f3, ft = CS_RF
             for cc in (f0, f1, f2, f3, ft):
                 b.clear(cc)
-            b.is_zero(F_DEPTH, f0, ft, SCRATCH)          # profundidad 0
+            b.is_nonzero(pars.c['CS_TROZO'], f0, ft, SCRATCH)
             b.clear(ft)
             b.is_nonzero(P_CS_PAGE, f1, ft, SCRATCH)     # streaming activo
             b.clear(ft)
@@ -11787,16 +12896,44 @@ def construir(b=None, config=None):
         def parte_parseada():
             # Contenido de pagina en streaming: rellena un chunk cuando se
             # agota el anterior (nunca antes para Forms, que usan su buffer).
-            fref = cs_cond_refill()
-            b.if_(fref, lambda: pars.emitir_cs_reabastecer())
+            b.clear(CR_VUELTA)
+            toca = ptmp('cs_toca')
+
+            def hace_falta():
+                b.clear(toca)
+                b.copy(cs_cond_refill(), toca, SCRATCH)
+                pars.si('CS_META', lambda: (b.clear(toca), b.set(toca, 1)))
+
+            def otro_trozo():
+                pars.emitir_cs_reabastecer()
+                pars.sumar('CS_CHUNK_N', 'PG_LEIDO')
+                b.add(pars.c['CS_TROZO'], 1)
+
+                def ya():
+                    for a, de in ((pars.c['POS'], 'CS_VPOS'),
+                                  (C_REM, 'CS_VREM')):
+                        b.clear(a)
+                        b.copy(pars.c[de], a, SCRATCH)
+
+                def saltado():
+                    b.sub(pars.c['CS_META'], 1)
+                    pars.si_cero('CS_META', ya)
+                pars.si('CS_META', saltado)
+                hace_falta()
+            hace_falta()
+            b.while_(toca, otro_trozo)
             b.clear(HVAL)
             b.copy(C_REM, HVAL, SCRATCH)
             b.is_nonzero(HVAL, HF2, PLT0, PLT1)
             def queda():
                 camino_de_corrido()
+                b.is_zero(CR_VUELTA, HF2, PLT0, PLT1)
+                b.if_(HF2, un_octeto)
+
+            def un_octeto():
                 b.clear(HVAL)
-                b.copy(F_DEPTH, HVAL, SCRATCH)
-                b.is_zero(HVAL, HF2, PLT0, PLT1)
+                b.copy(pars.c['CS_TROZO'], HVAL, SCRATCH)
+                b.is_nonzero(HVAL, HF2, PLT0, PLT1)
                 def pagina():
                     pars.contenido_stream_leer('POS', 'W_C')
                     b.clear(C)
@@ -11817,12 +12954,34 @@ def construir(b=None, config=None):
                     b.set(C_HAVE, 1)
                 b.if_(HF2, pagina)
                 b.clear(HVAL)
-                b.copy(F_DEPTH, HVAL, SCRATCH)
-                b.is_nonzero(HVAL, HF4, PLT2, PLT3)
+                b.copy(pars.c['CS_TROZO'], HVAL, SCRATCH)
+                b.is_zero(HVAL, HF4, PLT2, PLT3)
                 b.if_(HF4, forma)
+                b.eq_char(C, ord('/'), HF2, PLT0, PLT1)
+                b.if_(HF2, nombre_pegado)
+
+            def nombre_pegado():
+                """`S/N CS`, `f/P scn`, `1/P scn`: lo de antes de la barra acaba
+                ahí.  Se da un blanco y la barra se lee en la vuelta siguiente."""
+                b.clear(HVAL)
+                for x in (TX_STR_MODE, TX_CMT, INL_ST, NAME_MODE,
+                          ic('I_NAMING')):
+                    b.copy(x, HVAL, SCRATCH)
+                for k in (0, 9, 10, 12, 13, 32, ord('/')):
+                    b.eq_char(PREV, k, HVAL_BARRA, PLT0, PLT1)
+                    b.copy(HVAL_BARRA, HVAL, SCRATCH)
+                b.is_zero(HVAL, HVAL_BARRA, PLT0, PLT1)
+
+                def blanco():
+                    b.sub(pars.c['POS'], 1)
+                    b.add(C_REM, 1)
+                    b.clear(C)
+                    b.set(C, 32)
+                b.if_(HVAL_BARRA, blanco)
             b.if_(HF2, queda)
             b.clear(HVAL)
             b.copy(C_HAVE, HVAL, SCRATCH)
+            b.copy(CR_VUELTA, HVAL, SCRATCH)
             b.is_zero(HVAL, HF3, PLT2, PLT3)
             def agotado():
                 no_repite()
@@ -11943,12 +13102,14 @@ def construir(b=None, config=None):
         # 0b) Lo que dejó apuntado el último operador de pintura o glifo.
         p_if(pin('PEND'), pintar_pendiente)
         p_if(pin('IMPEND'), imagen_pendiente)
+        p_if(SH_REP, sh_acabado)
         b.clear(T3_HECHO)
         # con algo aún apuntado (el trazo tras un sombreado) no se lee nada
         p_if(pin('PEND'), lambda: b.set(T3_HECHO, 1))
         # 0c) La capa del formulario recién abierto y el `Do` (o el grupo de
         #     una máscara) que pidió el último operador.
         p_if(CAPA_PEND, abrir_capa)
+        p_if(TKP, texto_junta)
 
         def con_do():
             no_repite()
@@ -12042,6 +13203,67 @@ def construir(b=None, config=None):
             'fb': getattr(getattr(lienzo, 'M', None), 'fb', None),
         })
 
+    def es_rampa(sale):
+        """1 si lo pendiente es un degradado axial o radial: ver rampa.py"""
+        c = pars.c
+        tipo, clase = ptmp('er_tipo'), ptmp('er_clase')
+        b.clear(tipo)
+        b.clear(clase)
+        for t in (2, 3):
+            b.eq_char(c['SH_TYPE'], t, clase, PT, PT2)
+            b.if_(clase, lambda: b.set(tipo, 1))
+        b.clear(sale)
+        b.eq_char(slot(0, SKIND), 5, clase, PT, PT2)
+        p_if(clase, lambda: p_if(tipo, lambda: p_if(
+            c['SH_ACT'], lambda: b.set(sale, 1))))
+
+    def componer_rampa():
+        c = pars.c
+        for d, o in (('RMPX0', 'SH_CX0'), ('RMPY0', 'SH_CY0'),
+                     ('RMPX1', 'SH_CX1'), ('RMPY1', 'SH_CY1'),
+                     ('RMPTO', 'SH_G0'), ('RMPTX', 'SH_G1'), ('RMPTY', 'SH_G2'),
+                     ('RMPUO', 'SH_UB'), ('RMPUX', 'SH_INV0'), ('RMPUY', 'SH_INV2'),
+                     ('RMPVO', 'SH_VB'), ('RMPVX', 'SH_INV1'), ('RMPVY', 'SH_INV3'),
+                     ('RMPEX0', 'SH_EXT0'), ('RMPEX1', 'SH_EXT1'),
+                     ('RMPBB', 'SH_HASBB'), ('RMPBX0', 'SH_UX0'),
+                     ('RMPBX1', 'SH_UX1'), ('RMPBY0', 'SH_VY0'),
+                     ('RMPBY1', 'SH_VY1'), ('RMPFON', 'SH_FONDO'),
+                     ('RMPFR', 'SH_FR'), ('RMPFG', 'SH_FG'), ('RMPFB', 'SH_FB'),
+                     *(('RQRC%d' % i, 'SH_COORD%d' % i) for i in range(6))):
+            pin_pon(d, c[o])
+        b.clear(pin('RMPRAD'))
+        b.eq_char(c['SH_TYPE'], 3, pin('RMPRAD'), PT, PT2)
+        pin_pon('ALFA', slot(0, SK_ALFA))
+        pin_pon('MODO', slot(0, SK_BLEND))
+        pin_corre('rampa_empieza')
+        b.set(pin('RMPFAL'), 1)
+        falta = ptmp('cr_falta')
+        b.clear(falta)
+        b.set(falta, 1)
+        primera = ptmp('cr_primera')
+        b.clear(primera)
+        b.set(primera, 1)
+
+        def vuelta():
+            otra = ptmp('cr_otra')
+            b.is_zero(primera, otra, PT, SCRATCH)
+
+            def color():
+                pin_saca('RMPT', c['SH_FX'])
+                b.clear(c['SH_FOUND'])
+                b.set(c['SH_FOUND'], 1)
+                sh_gen._pixel_t23_funcion()
+                for d, o in (('RMPR', 'SH_R'), ('RMPG', 'SH_G'), ('RMPB', 'SH_B'),
+                             ('RMPVAL', 'SH_FOUND')):
+                    pin_pon(d, c[o])
+                pin_corre('rampa_apunta')
+            b.if_(otra, color)
+            b.clear(primera)
+            b.clear(pin('RMPFAL'))
+            pin_corre('rampa')
+            pin_saca('RMPFAL', falta)
+        b.while_(falta, vuelta)
+
     def componer_ranuras():
         """Compone las ranuras pendientes sobre el lienzo y las vacía."""
         _patron_bf.preparar_render(b, Wpx, Hpx)
@@ -12051,7 +13273,11 @@ def construir(b=None, config=None):
         b.clear(TXA_FBPOS)
         b.clear(Y)
         b.clear(ROWCNT)
-        b.copy(Hpx, ROWCNT, SCRATCH)
+        rampa, resto = ptmp('cr_rampa'), ptmp('cr_resto')
+        es_rampa(rampa)
+        b.is_zero(rampa, resto, PT, SCRATCH)
+        b.if_(rampa, componer_rampa)
+        b.if_(resto, lambda: b.copy(Hpx, ROWCNT, SCRATCH))
         b.while_(ROWCNT, lambda: (bucle_filas(), b.sub(ROWCNT, 1)))
         for c in (TXA_FBPOS, Y, XCOL, NFORMAS, NPATH):
             b.clear(c)
@@ -12059,9 +13285,85 @@ def construir(b=None, config=None):
             for off in (SY0, SY1, WAY, SKIND, SPREF, WLEFT, WREM):
                 b.clear(slot(k, off))
 
-    def renderizar():
+    def cabecera_fino():
+        b.out_str('BFPTS')
+
+        def pon(x):
+            b.out_const(32)
+            print_uint(x)
+        n = tmp('cf_n')
+        for x in (BAPW, BAPH):
+            pon(x)
+        for f in ('FNP', 'FNH', 'FNX', 'FNA', 'FNW'):
+            pin_saca(f, n)
+            pon(n)
+        pin_corre('fino_alto')
+        b.clear(n)
+        pin_saca('FNN', n)
+        pon(n)
+        b.clear(n)
+        b.out_const(10)
+
+    def saca_pagina():
         emitir_cabeceras()
         pin_corre('saca_lienzo')
+
+    def renderizar():
+        fino, otra = tmp('rd_fino'), tmp('rd_otra')
+        b.clear(fino)
+        pin_saca('FINO', fino)
+        b.is_zero(fino, otra, PT, SCRATCH)
+
+        def baldosa_fina():
+            pin_corre('fino_suma')
+            b.clear(FN_K)
+            pin_saca('FNK', FN_K)
+
+            def acaba():
+                cabecera_fino()
+                pin_corre('fino_saca')
+            b.is_zero(FN_K, G1, PT, SCRATCH)
+            b.if_(G1, acaba)
+
+        def primera():
+            # hay sitio si no era ya una baldosa y se sabe volver a la página
+            b.clear(FN_K)
+            b.is_zero(BAW, G1, PT, SCRATCH)
+            b.is_nonzero(MODO_RANGO, G2, PT, SCRATCH)
+            b.and_(G1, G2, G3, PT)
+            # y si no hay que releer medio disco por cada baldosa
+            b.clear(G1)
+            b.set(G1, FINO_LEE)
+            b.clear(G2)
+            b.lt(pars.c['PG_LEIDO'], G1, G2, MT0, MT1, MT2, scratch=MT3)
+            b.is_zero(G2, G1, PT, SCRATCH)
+            b.if_(G1, lambda: b.clear(G3))
+
+            def mira():
+                pin_corre('fino_mira')
+                b.clear(G4)
+                pin_saca('FINO', G4)
+
+                def otra_vez():
+                    pin_saca('FNK', FN_K)
+                    b.is_zero(FJ_T, G1, PT, SCRATCH)
+                    b.if_(G1, avisa)
+
+                def avisa():
+                    # por si alguien más quiere ir haciendo baldosas
+                    b.out_str('BFFINO ')
+                    pin_saca('FNZ', G2)
+                    print_uint(G2)
+                    b.clear(G2)
+                    b.out_const(10)
+                    b.read_into(G2)
+                    b.clear(G2)
+                b.if_(G4, otra_vez)
+            b.if_(G3, mira)
+            b.is_zero(FN_K, G1, PT, SCRATCH)
+            b.if_(G1, saca_pagina)
+        b.if_(fino, baldosa_fina)
+        b.if_(otra, primera)
 
         def limpiar_pagina():
             # Reinicia el estado de caminos para la siguiente página.
@@ -12093,6 +13395,7 @@ def construir(b=None, config=None):
     b.copy(RENDERIZAR, HF1, SCRATCH)
     b.if_(HF1, lambda: (lienzo_nuevo(), cam_limpiar_estado()))
     b.while_(LEYENDO, cuerpo_unico)
+    texto_suelta()
     b.if_(RENDERIZAR, renderizar)
 
     def emitir_consulta():
@@ -12114,41 +13417,28 @@ def construir(b=None, config=None):
 
     b.if_(f_flush_rango, vuelca_rango)
 
-    # Avance de la cola de páginas de la sesión (si la hay). En la cabecera
-    # antigua REM_SES = 0 y simplemente se cierra el bucle con ACTIVO = 0.
-    # En modo rangos (v0.16) se espera la siguiente orden interactiva por
+    # Con la cabecera corta es una sola página y se acaba.
+    # En modo rangos se espera la siguiente orden interactiva por
     # stdin: "PAGINA n\n" mantiene el bucle y reutiliza la caché de Forms;
     # "FIN\n" o EOF lo cierra.
     b.clear(PRIMERA_SES)
     b.clear(ACTIVO)
     b.clear(HF1)
     b.copy(MODO_RANGO, HF1, SCRATCH)
-    b.if_(HF1, leer_comando)
-    b.clear(HF2)
-    b.copy(MODO_RANGO, HF2, SCRATCH)
-    b.not_(HF2, HF3, PLT0)
 
-    def avance_lote():
-        b.clear(ACTIVO)
-        b.clear(HF1)
-        b.is_nonzero(REM_SES, HF1, PLT0, SCRATCH)
-
-        def siguiente_pagina():
-            b.sub(REM_SES, 1)
-            b.add(QIDX, 1)
-            for _i in range(MAX_SES):
-                b.clear(TB1)
-                b.eq_char(QIDX, _i, HF2, TB1, SCRATCH)
-                if _i < MAX_SES:
-                    def carga(_i=_i):
-                        b.clear(PAGINA)
-                        b.copy(SESION_Q_BASE + _i, PAGINA, SCRATCH)
-                    b.if_(HF2, carga)
+    def siguiente():
+        # la página se está repitiendo en fino: va otra baldosa
+        def sigue():
+            for d, o in ((PAGINA, FN_PAG), (FJ_K, FN_K)):
+                b.clear(d)
+                b.copy(o, d, SCRATCH)
+            b.clear(FJ_T)
             b.set(ACTIVO, 1)
-
-        b.if_(HF1, siguiente_pagina)
-
-    b.if_(HF3, avance_lote)
+        b.is_nonzero(FN_K, HF2, TB1, SCRATCH)
+        b.is_zero(FN_K, HF3, TB1, SCRATCH)
+        b.if_(HF2, sigue)
+        b.if_(HF3, leer_comando)
+    b.if_(HF1, siguiente)
     b.cierra(ACTIVO, paginas)
 
     # Comprobación de presupuesto de las zonas estáticas autoasignadas: los
@@ -15637,11 +16927,8 @@ def regiones_logicas():
         (CAM_STATE_LOG, CAM_STATE_LOG + CAM_STATE_CELDAS),
         (_WORK_LO, _WORK_HI),
         (TXA_BASE, TXA_BASE + 20),
-        (_fuentes_rt.FR_WTAB_LOG, _fuentes_rt.FR_BUF_LOG),
-        (_fuentes_rt.FR_ENC_KEY_LOG, _fuentes_rt.FR_ENC_KEY_LOG + 512),
         (_fuentes_rt.FR_BUF_LOG, _fuentes_rt.FR_BUF_LOG + _fuentes_rt.FR_BUF_CAP),
         (_fuentes_rt.FR_TAB_LOG, _fuentes_rt.FR_TAB_END),
-        (texto_runtime.ARENA_TXTC, texto_runtime.ARENA_TXTC_FIN),
         (DCT_WORK_LOG, DCT_WORK_LOG + DCT_WORK_CELDAS),
         (_pp.PAT_OPS_BASE, _pp.PAT_LAST_LOG + 1),
     ]
@@ -15734,11 +17021,8 @@ def preparar_layout_estandar(b1, k_scratch=64):
         (CAM_STATE_LOG, CAM_STATE_LOG + CAM_STATE_CELDAS),
         (_WORK_LO, _WORK_HI),
         (TXA_BASE, TXA_BASE + 20),
-        (_fuentes_rt.FR_WTAB_LOG, _fuentes_rt.FR_BUF_LOG),
-        (_fuentes_rt.FR_ENC_KEY_LOG, _fuentes_rt.FR_ENC_KEY_LOG + 512),
         (_fuentes_rt.FR_BUF_LOG, _fuentes_rt.FR_BUF_LOG + _fuentes_rt.FR_BUF_CAP),
         (_fuentes_rt.FR_TAB_LOG, _fuentes_rt.FR_TAB_END),
-        (texto_runtime.ARENA_TXTC, texto_runtime.ARENA_TXTC_FIN),
         (DCT_WORK_LOG, DCT_WORK_LOG + DCT_WORK_CELDAS),
         (_pp.PAT_OPS_BASE, _pp.PAT_LAST_LOG + 1),
     ]
@@ -15820,7 +17104,7 @@ def preparar_layout_estandar(b1, k_scratch=64):
     #  - DCT_COEF va tras STREAM (que termina en _pp.STREAM_LAST_LOG);
     #  - MALLA_ARENA ocupa la cola alta (geometria + framebuffer);
     #  - las tablas del pintor van a continuacion, por encima de 33.26 M.
-    _DCT_ARENA_FIS = ARENA_FIS + 2 * (_pp.STREAM_LAST_LOG - ARENA_LOG) + 128
+    _DCT_ARENA_FIS = DCT_COEF_FIS
     _DCT_ARENA_SPAN = 2 * _pp.DCT_COEF_CELDAS
     _MALLA_ARENA_FIS = MALLA_ARENA_FIS
     _MALLA_ARENA_SPAN = 2 * (_malla_rt.MALLA_ARENA_HI - _malla_rt.MALLA_ARENA_BASE)

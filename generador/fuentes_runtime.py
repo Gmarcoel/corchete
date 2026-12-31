@@ -48,19 +48,23 @@ import texto_runtime
 SCRATCH = 0
 
 # Arena libre tras TXA_* (lector.py comprueba limites y no solape).
-FR_WTAB_LOG = 20_010_000
+# Las tablas de la fuente en uso, donde fotos.py puede copiarlas.
+FT_LOG = texto_runtime.TABLAS_LOG
+FR_WTAB_LOG = FT_LOG
 FR_BUF_LOG = 20_010_512
 FR_BUF_CAP = 16_384
 # Tablas de codificacion runtime (clave nombre hash251+251*len y Unicode).
-# Viven en la arena libre justo tras FR_BUF (no se tocan con FR_WTAB).
-FR_ENC_KEY_LOG = 20_027_000
-FR_ENC_UC_LOG = 20_027_256
+FR_ENC_KEY_LOG = FT_LOG + 256
+FR_ENC_UC_LOG = FT_LOG + 512
+FR_CODE_GID = FT_LOG + 768
+FR_TOUNI = FT_LOG + 1024
 
 # Región de las fuentes incrustadas, tras el pintor (ver PIN_REGIONES en
 # lector.py): los programas de fuente y los CIDToGIDMap ya descomprimidos, uno
 # detrás de otro, y sus tablas.
-FF_BUF_LOG = 63_000_000
-FF_BUF_CAP = 2_500_000
+FF_BUF_LOG = 200_000_000
+FF_BUF_CAP = 24_000_000
+FF_BUF_LLENO = 2_500_000        # pasado esto se empieza de nuevo
 FF_RANURAS = 24
 FF_CG_LOG = FF_BUF_LOG + FF_BUF_CAP             # código -> GID ya resuelto
 FF_CLAVE_LOG = FF_CG_LOG + 256 * FF_RANURAS     # código -> clave de su nombre
@@ -69,8 +73,7 @@ FF_BASE_LOG = FF_GNUM_LOG + 256                 # las claves: Standard, WinAnsi,
 FF_SID_LOG = FF_BASE_LOG + 3 * 256              # SID estándar de CFF -> clave
 FF_MAC_LOG = FF_SID_LOG + 391                   # código Mac 128..255 -> Unicode
 FF_XOR_LOG = FF_MAC_LOG + 128                   # a xor b de medios bytes
-FF_ANCHO_LOG = FF_XOR_LOG + 256                 # CID -> avance (ver guarda_ancho)
-FF_POST_LOG = FF_ANCHO_LOG + 65536              # nombre estándar de post -> clave
+FF_POST_LOG = FF_XOR_LOG + 256                  # nombre estándar de post -> clave
 FF_RES_LOG = FF_POST_LOG + 258                  # fuentes de reserva
 
 # Celdas fijas extra (hueco estatico libre 8960..8998; por debajo de ARENA_LOG
@@ -117,8 +120,11 @@ franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron
 dcroat'''.split()
 assert len(_ORDEN_MAC) == 258
 
+import fotos
 import fuentes_reserva as _reserva
 FF_FIN = FF_RES_LOG + _reserva.CELDAS           # y una celda de paso
+FF_ANCHO_LOG = 110_000_000                      # CID -> avance (ver guarda_ancho)
+FF_ANCHO_FIN = FF_ANCHO_LOG + fotos.FOTOS * fotos.BANCO
 
 
 def constantes_ff():
@@ -217,7 +223,6 @@ def _mapa_agl():
 
 _AGL_KEY_A_UNICODE = _mapa_agl()
 
-
 # Tablas de las 14 fuentes estándar (ISO 32000-1 9.6.2.2) en la arena de
 # paso 2, entre FR_BUF_LOG+FR_BUF_CAP y CAM_STATE_LOG (20_100_000).  El
 # emisor las rellena con escrituras dinámicas canónicas (O(1) en bf2c y
@@ -233,9 +238,7 @@ FR_NOMBRE_KEYS = FR_GID_ASCII + FR_NG
 FR_NOMBRE_VALS = FR_NOMBRE_KEYS + _fe.TAM_NOMBRE
 FR_UNI_TAB = FR_NOMBRE_VALS + _fe.TAM_NOMBRE
 FR_UNI_LEN = len(_fe.UNI_TAB)
-FR_CODE_GID = FR_UNI_TAB + FR_UNI_LEN
-FR_TOUNI = FR_CODE_GID + 256
-FR_TAB_TMP = FR_TOUNI + 256
+FR_TAB_TMP = FR_UNI_TAB + FR_UNI_LEN
 FR_TAB_END = FR_TAB_TMP + 1
 assert FR_TAB_END < 20_100_000
 # Tamaño de tabla de nombres/uni: se comprueba en lector.py.
@@ -511,6 +514,7 @@ class FuentesRuntime:
         pars.poner('FR_ST_OK', 0); pars.poner('FR_ST_CAN', 0)
         pars.poner('FR_ST_FLT', 0); pars.poner('FR_ST_LEN', 0)
         pars.poner('FR_ST_DATA', 0)
+        pars.quita_texto(obj_nombre)
         pars.scan_key(obj_nombre, b'stream', b'endobj', 'FR_ST_POS',
                       'FR_FOUND')
         def hay():
@@ -1090,7 +1094,26 @@ class FuentesRuntime:
     # ------------------------------------------------------------------
     # seleccion en Tf
     # ------------------------------------------------------------------
-    def _localizar_fuente(self, out_obj_nombre):
+    def _recursos_del_padre(self):
+        """FR_OBJ = los /Resources que tapan los de la página: hay ficheros con
+        la fuente solo en ellos"""
+        pars = self.pars
+        pars.poner('FR_FOUND', 0)
+        pars.scan_key_dict('PAGEOFF', b'/Parent', 'FR_POS', 'FR_FOUND')
+        pars.poner('FR_OBJ', 0)
+
+        def padre():
+            self._resolver_ref('FR_POS', 'FR_POS2')
+
+            def sube():
+                pars._buscar_heredado('FR_POS2', b'/Resources', 'FR_POS',
+                                      'FR_FOUND')
+                pars.si('FR_FOUND', lambda: self._resolver_ref(
+                    'FR_POS', 'FR_OBJ'))
+            pars.si('FR_OK', sube)
+        pars.si('FR_FOUND', padre)
+
+    def _localizar_fuente(self, out_obj_nombre, del_padre=False):
         """Busca /Font /Nombre en los recursos activos (F_CUR_RES) y deja
         en out_obj_nombre el offset del objeto fuente; RT_OK=1 si lo halla.
         Secuencial (scan_key + buscar_nombre_en_dict + parse/seq), sin
@@ -1098,7 +1121,10 @@ class FuentesRuntime:
         pars = self.pars; b = self.b; c = self.c
         pars.poner('RT_OK', 0)
         b.clear(c[out_obj_nombre])
-        self._st_to(c['FR_OBJ'], 'F_CUR_RES')
+        if del_padre:
+            self._recursos_del_padre()
+        else:
+            self._st_to(c['FR_OBJ'], 'F_CUR_RES')
         pars.scan_key('FR_OBJ', b'/Font', b'endobj', 'FR_POS', 'FR_FOUND')
         def hay_font():
             pars.saltar_ws('FR_POS')
@@ -2930,16 +2956,157 @@ class FuentesRuntime:
         pars.si('FR_F1', rama)
         b.clear(c['FR_F1'])
 
+    # lo que queda de una fuente leída y no está en tablas (ver fotos.py)
+    _SUELTAS_FR = ('FR_FIRST', 'FR_LAST', 'FR_DW', 'FR_DESC', 'FR_KIND', 'FR_FF',
+                   'FR_T3_RES') + tuple(
+        'FR_FM_%s%s' % (v, c) for v in 'ABCDEF' for c in 'SM')
+    _SUELTAS_L = ('UPM', 'NUM_GID', 'NUM_HM', 'LOCA_FMT', 'MP_BASE', 'MP_LEN',
+                  'FF_ACT', 'FF_FUENTE', 'WA_SELLO')
+    _SUELTAS_PRE = ('CFF_', 'T_', 'T1_', 'ES_', 'FB_', 'FU_', 'SUB_', 'MT_')
+    _CUENTAS = ('DIF_N', 'NRANGOS', 'NCIDR', 'NCIDC', 'NND', 'W2_N', 'UNI_N')
+
+    def _sueltas(self):
+        import fuentes_bf
+        import fuentes_contornos_runtime
+        L = fuentes_contornos_runtime.disposicion()
+        out = [self.st[n] for n in _ST_ESTATICAS]
+        out += [self.c[n] for n in self._SUELTAS_FR]
+        out += [self.trt._a(n) for n in self.trt._ESTADO_REINICIO]
+        out += [L[n] for n in fuentes_bf._ESCALARES
+                if n in self._SUELTAS_L or n.startswith(self._SUELTAS_PRE)]
+        out = list(dict.fromkeys(out))
+        assert len(out) <= fotos.SUELTAS - fotos.CABEZA, len(out)
+        return out
+
+    def _clave_de_foto(self):
+        """FO_CLAVE del objeto FR_OBJ.  FO_AUX: es una copia, que en otra
+        página estará en otro sitio."""
+        pars, b, c = self.pars, self.b, self.c
+        from pdfparse import PDF_BASE
+        pars.copiar('FR_OBJ', 'FO_CLAVE')
+        b.add(c['FO_CLAVE'], 1)
+        pars.menor('FR_OBJ', 'LENR', 'FO_T')
+        pars.no('FO_T', 'FO_AUX')
+
+        def copia():
+            pars.leer_pdf('FR_OBJ', 'FO_T')
+            pars.igual('FO_T', 48, 'FO_OK')
+
+            def numerada():
+                # delante lleva el flujo de objetos y su puesto (_copiar_a_aux)
+                pars.copiar('FR_OBJ', 'FO_POS')
+                pars.restar('FO_POS', 'LENR')
+                pars.sumar('AUX_B0', 'FO_POS')
+                b.sub(c['FO_POS'], 3)
+                pars.dyn_leer(PDF_BASE, 'FO_POS', 'FO_CLAVE')
+                b.add(c['FO_POS'], 1)
+                pars.dyn_leer(PDF_BASE, 'FO_POS', 'FO_T')
+                self.fo.pon('FOCL', c['FO_CLAVE'])
+                self.fo.pon('FOV', c['FO_T'])
+                self.fo.corre('clave_copia')
+
+            def suelta():
+                # escrita dentro de otra: solo vale en esta página
+                self.fo.pon('FOCL', c['FR_OBJ'])
+                self.fo.corre('clave_suelta')
+            pars.si_cero('FO_OK', suelta)
+            pars.si('FO_OK', numerada)
+            self.fo.saca('FOCL', c['FO_CLAVE'])
+        pars.si('FO_AUX', copia)
+
+    def _otra_fuente(self):
+        """Pone la fuente FR_OBJ (RT_OK): de su foto o, si no hay, leyéndola."""
+        pars, b, c, fo = self.pars, self.b, self.c, self.fo
+        import fuentes_contornos_runtime as fcr
+        L = fcr.disposicion()
+        c['FO_LEN'] = L['FB_LEN']
+        pars.copiar('RT_OK', 'FO_VALE')
+        pars.poner('FO_HAY', 0)
+        pars.poner('FO_AUX', 0)
+
+        def mira():
+            self._clave_de_foto()
+            fo.pon('FOCL', c['FO_CLAVE'])
+            fo.pon('FOEP', L['FF_EPOCA'])
+            fo.corre('busca')
+            fo.saca('FOHAY', c['FO_HAY'])
+        pars.si('FO_VALE', mira)
+        pars.si_cero('FO_HAY', lambda: fo.corre('hueco'))
+        fo.corre('banco')
+        fo.saca('FOV', L['WA_BANCO'])
+
+        def esta():
+            for celda in self._sueltas():
+                fo.corre('toma')
+                fo.saca('FOV', celda)
+            pars.copiar('FR_OBJ', 'FR_PUESTA')
+            b.clear(c['FR_T3_CP_OK'])
+            b.clear(c['FR_T3_CP_OFF'])
+            pars.si('FO_LEN', lambda: fcr.emitir_duena(b, self))
+            self.trt.reiniciar_codigo()
+        pars.si('FO_HAY', esta)
+        pars.si_cero('FO_HAY', self._leer_fuente)
+        pars.no('FO_HAY', 'FO_T')
+        pars.y('FO_T', 'FO_VALE', 'FO_OK')
+
+        def guarda():
+            for i, n in enumerate(self._CUENTAS):
+                fo.pon('FON%d' % i, self.trt._a(n))
+            fo.pon('FOEP', L['FF_EPOCA'])
+            # una Type3 guarda sitios del fichero
+            self._st_eq('FR_TIPO', TIPO_TYPE3, 'FO_T')
+            pars.y('FO_T', 'FO_AUX', 'FO_T2')
+            fo.corre('para_siempre')
+            pars.si('FO_T2', lambda: fo.corre('para_esta_pagina'))
+            fo.corre('guarda')
+            for celda in self._sueltas():
+                fo.pon('FOV', celda)
+                fo.corre('deja')
+        pars.si('FO_OK', guarda)
+
+    def _objeto_del_nombre(self):
+        """_localizar_fuente, con lo que ya se sepa de esta página"""
+        pars, b, c, fo = self.pars, self.b, self.c, self.fo
+        for d, s in (('FORE', self.st['F_CUR_RES']), ('FONO', c['RT_NHASH']),
+                     ('FOLA', c['RT_NLEN'])):
+            fo.pon(d, s)
+        fo.corre('nombre_busca')
+        fo.saca('FOV', c['FR_OBJ'])
+        pars.poner('RT_OK', 0)
+        pars.poner('RT_KIND', 0)
+        pars.copiar('FR_OBJ', 'FO_HAY')
+        pars.si('FO_HAY', lambda: pars.poner('RT_OK', 1))
+
+        def busca():
+            self._localizar_fuente('FR_OBJ')
+
+            def de_pagina():
+                self._st_to(c['FR_OBJ'], 'F_CUR_RES')
+                pars.celdas_iguales('FR_OBJ', 'RES_PAGE', 'FO_T')
+                b.clear(c['FR_OBJ'])
+                pars.si('FO_T', lambda: self._localizar_fuente('FR_OBJ', True))
+            pars.si_cero('RT_OK', de_pagina)
+
+            def hallada():
+                for d, s in (('FORE', self.st['F_CUR_RES']),
+                             ('FONO', c['RT_NHASH']), ('FOLA', c['RT_NLEN']),
+                             ('FOV', c['FR_OBJ'])):
+                    fo.pon(d, s)
+                fo.corre('nombre_guarda')
+            pars.si('RT_OK', hallada)
+        pars.si_cero('FO_HAY', busca)
+
     def seleccionar(self, objeto=None):
         """Tf: la fuente que da NAME_HASH; o la del desplazamiento `objeto`"""
         pars = self.pars; b = self.b; c = self.c; st = self.st
-        # preparar busqueda secuencial de /Font (sin buscar_off inline)
+        pars._asegurar_celdas('FO_CLAVE', 'FO_AUX', 'FO_T', 'FO_T2', 'FO_OK',
+                              'FO_POS', 'FO_HAY', 'FO_VALE', 'FO_YA')
         if objeto is None:
             b.clear(c['RT_NHASH'])
             self._bcopy(c['NAME_HASH'], c['RT_NHASH'])
             b.clear(c['RT_NLEN'])
             self._bcopy(c['NAME_LEN'], c['RT_NLEN'])
-            self._localizar_fuente('FR_OBJ')
+            self._objeto_del_nombre()
         else:
             pars.copiar(objeto, 'FR_OBJ')
             pars.poner('RT_OK', 1)
@@ -2952,8 +3119,10 @@ class FuentesRuntime:
             self.trt.reiniciar_codigo()
             for nombre in ('FR_HI_PEND', 'FR_HI_BYTE', 'FR_NO_DRAW'):
                 b.clear(st[nombre])
-        pars.si('FR_F2', puesta)
-        pars.si_cero('FR_F2', self._leer_fuente)
+
+        pars.copiar('FR_F2', 'FO_YA')
+        pars.si('FO_YA', puesta)
+        pars.si_cero('FO_YA', self._otra_fuente)
         b.clear(c['RT_OK']); b.clear(c['FR_TMP']); b.clear(c['FR_TMP2'])
         # limpiar residuos parser usados como FLAG/F1.. (por claridad)
         for n in ('FR_FLAG', 'FR_F1', 'FR_F2', 'FR_F3', 'FR_F4', 'FR_OK',

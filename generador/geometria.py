@@ -63,7 +63,7 @@ class Geometria:
             + ['QA', 'QB', 'QS']        # factores en coma fija y signo
             # sombreado radial: ver `radial_prepara`
             + ['RC%d' % i for i in range(6)] + ['REXT0', 'REXT1']
-            + ['RH', 'RR', 'RD', 'RAS', 'RA', 'RE', 'RRAIZ']
+            + ['RH', 'RR', 'RD', 'RAS', 'RA', 'RE', 'RRAIZ', 'RCONC']
             + ['R%s%s' % (n, c) for n in ('UX', 'UY', 'DR', 'PX', 'PY', 'LX',
                                           'LY', 'X', 'B', 'Q', 'C', 'T')
                for c in 'SM'] + ['RG', 'RF', 'RHAY']
@@ -531,16 +531,16 @@ class Geometria:
         """d = raíz entera de la celda n, por Newton desde un valor > 0"""
         e = self.e
         v = getattr(e, n)
-        e.pon(d, 0)
 
         def saca():
+            # `desde` puede llevar la raíz anterior: d no se toca antes
             e.pon('U', desde)
             e.pon('U', (e.U + v // e.U) // 2)
             e.pon('V', (e.U + v // e.U) // 2)
             e.mientras(e.V < e.U, lambda: (
                 e.pon('U', e.V), e.pon('V', (e.U + v // e.U) // 2)))
             e.pon(d, e.U)
-        e.si(v, saca)
+        e.si(v, saca, lambda: e.pon(d, 0))
 
     def radial_prepara(self):
         """RC0..RC5 = x0 y0 r0 x1 y1 r1 en 1/2^40; REXT0 y REXT1, /Extend."""
@@ -573,6 +573,8 @@ class Geometria:
         e.pon('S', e.RA * (1 << 18))
         self._raiz('RE', 'S', 1 << 32)
         e.pon('RRAIZ', 1)
+        # concéntricos: basta la distancia al centro
+        e.pon('RCONC', (e.RLXM + e.RLYM < 1) * (0 < e.RDRM))
 
     def _radial_raiz(self, num, den, signo):
         """Prueba t = num / den: vale si el radio no es negativo y /Extend"""
@@ -587,16 +589,19 @@ class Geometria:
         self._suma(ex(0), e.RR * self.RT)
         self._suma((e.RTS + e.RDRS) % 2, e.RTM * e.RDRM)
 
-        def dentro():
-            # t en complemento a dos corrido, para comparar las dos raíces
-            e.pon('U', 1 << 60)
-            e.si(e.RTS, lambda: e.pon('U', e.U - e.RTM),
-                 lambda: e.pon('U', e.U + e.RTM))
-            e.pon('V', 1)
-            e.si(e.U < 1 << 60, lambda: e.pon('V', e.REXT0))
-            e.si(ex((1 << 60) + self.RT) < e.U, lambda: e.pon('V', e.REXT1))
-            e.si(e.V * (e.RHAY < e.U), lambda: e.pon('RHAY', e.U))
-        e.si(e.N <= e.P, dentro)
+        e.si(e.N <= e.P, self._radial_t)
+
+    def _radial_t(self):
+        """RHAY = t (RTS, RTM), corrido 2^60, si es mayor y /Extend lo deja"""
+        e = self.e
+        # en complemento a dos corrido, para comparar las dos raíces
+        e.pon('U', 1 << 60)
+        e.si(e.RTS, lambda: e.pon('U', e.U - e.RTM),
+             lambda: e.pon('U', e.U + e.RTM))
+        e.pon('V', 1)
+        e.si(e.U < 1 << 60, lambda: e.pon('V', e.REXT0))
+        e.si(ex((1 << 60) + self.RT) < e.U, lambda: e.pon('V', e.REXT1))
+        e.si(e.V * (e.RHAY < e.U), lambda: e.pon('RHAY', e.U))
 
     def radial(self):
         """QA, QB = punto en 1/2^40 -> QB = se pinta, QA = t de 0 a 2^32.
@@ -614,42 +619,54 @@ class Geometria:
              lambda: e.pon('T', e.RG // self.RUNI + 1))
         for c in 'XY':
             e.pon('RP%sM' % c, getattr(e, 'RP%sM' % c) // e.T)
-        self._par_sm('RLX', ((e.RPXS + e.RUXS) % 2, e.RPXM * e.RUXM),
-                     ((e.RPYS + e.RUYS) % 2, e.RPYM * e.RUYM))
-        self._par_sm('RLY', ((e.RPYS + e.RUXS) % 2, e.RPYM * e.RUXM),
-                     ((e.RPXS + e.RUYS + 1) % 2, e.RPXM * e.RUYM))
-        e.pon('RLXM', e.RLXM // self.RUNI)
-        e.pon('RLYM', e.RLYM // self.RUNI)
-        self._par_sm('RX', ((e.RLXS + e.RDRS) % 2, e.RLXM * e.RDRM),
-                     (ex(0), e.RD * e.RR))
-        self._par_sm('RB', (e.RLXS, e.RLXM * e.RD), (e.RDRS, e.RR * e.RDRM))
         e.pon('RHAY', 0)
-        # mitades del discriminante, hasta 2^31
-        e.pon('RF', e.RE * (e.RLYM // 512) + e.RE * (e.RLYM % 512) // 512)
-        e.pon('RG', e.RXM)
-        e.si(e.RG < e.RF, lambda: e.pon('RG', e.RF))
-        e.pon('RG', e.RG // (1 << 31) + 1)
-        e.pon('A1', e.RXM // e.RG)
-        e.pon('B1', e.RF // e.RG)
-        e.pon('RF', 1)
-        e.si(e.RAS, lambda: e.pon('S', e.A1 * e.A1 + e.B1 * e.B1),
-             lambda: e.si(e.A1 < e.B1, lambda: e.pon('RF', 0),
-                          lambda: e.pon('S', (e.A1 - e.B1) * (e.A1 + e.B1))))
 
-        def corta():
-            # raíces q / A y C / q, con q = B + signo(B) * raíz
+        def concentricos():
+            e.pon('S', e.RPXM * e.RPXM + e.RPYM * e.RPYM)
             self._raiz('RRAIZ', 'S', e.RRAIZ + 1)
-            e.pon('RQM', e.RBM + e.RRAIZ * e.RG)
-            self._par_sm('RC', (ex(0), e.RLXM * e.RLXM + e.RLYM * e.RLYM),
-                         (ex(1), e.RR * e.RR))
-            e.si(e.RA, lambda: self._radial_raiz(e.RQM, e.RA,
-                                                 (e.RBS + e.RAS) % 2))
-            e.pon('RG', e.RQM // (1 << 44) + 1)
-            e.pon('RQM', e.RQM // e.RG)
-            e.pon('RCM', e.RCM // e.RG)
-            e.si(e.RQM, lambda: self._radial_raiz(e.RCM, e.RQM,
-                                                  (e.RCS + e.RBS) % 2))
-        e.si(e.RF, corta)
+            e.si(e.RRAIZ < e.RR, lambda: e.pon('RTM', e.RR - e.RRAIZ),
+                 lambda: e.pon('RTM', e.RRAIZ - e.RR))
+            e.pon('RTS', ((e.RRAIZ < e.RR) + e.RDRS) % 2)
+            e.pon('RTM', e.RTM * self.RT // e.RDRM)
+            self._radial_t()
+
+        def general():
+            self._par_sm('RLX', ((e.RPXS + e.RUXS) % 2, e.RPXM * e.RUXM),
+                         ((e.RPYS + e.RUYS) % 2, e.RPYM * e.RUYM))
+            self._par_sm('RLY', ((e.RPYS + e.RUXS) % 2, e.RPYM * e.RUXM),
+                         ((e.RPXS + e.RUYS + 1) % 2, e.RPXM * e.RUYM))
+            e.pon('RLXM', e.RLXM // self.RUNI)
+            e.pon('RLYM', e.RLYM // self.RUNI)
+            self._par_sm('RX', ((e.RLXS + e.RDRS) % 2, e.RLXM * e.RDRM),
+                         (ex(0), e.RD * e.RR))
+            self._par_sm('RB', (e.RLXS, e.RLXM * e.RD), (e.RDRS, e.RR * e.RDRM))
+            # mitades del discriminante, hasta 2^31
+            e.pon('RF', e.RE * (e.RLYM // 512) + e.RE * (e.RLYM % 512) // 512)
+            e.pon('RG', e.RXM)
+            e.si(e.RG < e.RF, lambda: e.pon('RG', e.RF))
+            e.pon('RG', e.RG // (1 << 31) + 1)
+            e.pon('A1', e.RXM // e.RG)
+            e.pon('B1', e.RF // e.RG)
+            e.pon('RF', 1)
+            e.si(e.RAS, lambda: e.pon('S', e.A1 * e.A1 + e.B1 * e.B1),
+                 lambda: e.si(e.A1 < e.B1, lambda: e.pon('RF', 0),
+                              lambda: e.pon('S', (e.A1 - e.B1) * (e.A1 + e.B1))))
+
+            def corta():
+                # raíces q / A y C / q, con q = B + signo(B) * raíz
+                self._raiz('RRAIZ', 'S', e.RRAIZ + 1)
+                e.pon('RQM', e.RBM + e.RRAIZ * e.RG)
+                self._par_sm('RC', (ex(0), e.RLXM * e.RLXM + e.RLYM * e.RLYM),
+                             (ex(1), e.RR * e.RR))
+                e.si(e.RA, lambda: self._radial_raiz(e.RQM, e.RA,
+                                                     (e.RBS + e.RAS) % 2))
+                e.pon('RG', e.RQM // (1 << 44) + 1)
+                e.pon('RQM', e.RQM // e.RG)
+                e.pon('RCM', e.RCM // e.RG)
+                e.si(e.RQM, lambda: self._radial_raiz(e.RCM, e.RQM,
+                                                      (e.RCS + e.RBS) % 2))
+            e.si(e.RF, corta)
+        e.si(e.RCONC, concentricos, general)
         e.pon('QB', 0)
 
         def pinta():
@@ -1024,6 +1041,15 @@ class Geometria:
         self._par('N', ['OP3', 'OP1'], ['OP2'])
         self._par('O', ['OP3', 'OP1'], ['OP2', 'OP0'])
 
+    def ctm_q40(self, i):
+        """QA = el número i de la CTM con 40 bits de fracción, en complemento a dos"""
+        e = self.e
+        m = getattr(e, 'CT%dM' % i)
+        e.pon('QA', m // UNO % (1 << 23) * (1 << 40)
+              + m % UNO * (1 << 36) // UNO * 16)
+        e.si(getattr(e, 'CT%dS' % i),
+             lambda: e.pon('QA', ex((1 << 64) - 1) - e.QA + 1))
+
     def cuadro(self):
         """Do: M, N y O = (0, 0), (1, 0) y (0, 1), las esquinas de una imagen"""
         e = self.e
@@ -1080,6 +1106,8 @@ class Geometria:
         # 1000 px de grosor ya lo tapan todo
         e.si(ex(UNO * 100000) < e.T, lambda: e.pon('T', UNO * 100000))
         e.pon('ANCHO', (e.T * e.PXW * 256 + e.PTW * 5000) // (e.PTW * 10000))
+        # finísimo no es lo mismo que cero
+        e.si((0 < e.T) * igual(e.ANCHO, 0), lambda: e.pon('ANCHO', 1))
 
     def forma(self):
         """FORA, FORB = a b y c d entre RAIZ, en 1/4096, si la matriz deforma.

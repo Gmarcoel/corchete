@@ -120,6 +120,9 @@ class Grupos:
             e.si((fin < a * 256 + self.B) + (ex(b) * 256 + self.B < ini)
                  + (ex(b) <= a), lambda: e.pon('GRV', 1))
         e.pon('GRN', e.GRN + e.GRP)
+        # en fino, lo mismo de la página
+        e.pon('GRE', LADO)
+        e.si(e.FINO, lambda: e.pon('GRE', e.FNZ * LADO))
 
         def repetido():
             e.pon('GRK', e.GRS)
@@ -144,7 +147,7 @@ class Grupos:
                                   lambda: (e.pon('GRV', 2), e.pon('GRQ', 1))))
             e.si(e.GRC, conocido, apunta)
         e.si(e.GRP * (1 - e.GRV) * (1 - e.GRNO) * (ex(PRONTO) < e.GRN)
-             * (e.GRXB <= e.GRXA + LADO) * (e.GRYB <= e.GRYA + LADO)
+             * (e.GRXB <= e.GRXA + e.GRE) * (e.GRYB <= e.GRYA + e.GRE)
              * (ex(T + 1) < e.W) * (ex(T + 1) < e.H), repetido)
 
     def _grupo_sitio(self):
@@ -259,6 +262,7 @@ class Grupos:
         esquinas BXA.. BYC"""
         e = self.e
         self.vuelca()
+        self._cambia()
         e.pon('GRD', e.lee(e.GRI + 2))
         e.pon('GRTW', e.lee(e.GRI + 3))
         e.pon('GRTH', e.lee(e.GRI + 4))

@@ -15,6 +15,8 @@ que no caben llevan además un exponente (ver `_ancha`).
 """
 from fractions import Fraction
 
+import perfiles
+import tintas
 from bucles_bf import NOMBRES as NOMBRES_BUCLES, Bucles
 from lotes_bf import NOMBRES as NOMBRES_LOTES, Lotes
 from puro import ex, igual
@@ -49,6 +51,7 @@ VT = VS + MAX_COMP              # salidas de una función de la lista
 PI = VT + MAX_COMP              # pila: valor y si es lógico
 PT = PI + 2 * (MAX_PILA + 4)    # copia para roll
 AB = PT + 2 * (MAX_PILA + 4)    # llaves abiertas
+LLAVE = 256                     # dónde abre, y los bloques que había
 CE = AB + 64                    # bloques cerrados: abre, cierra
 NI = CE + 256                   # tipo 3 por los que se ha pasado
 DI = NI + 32                    # lo ya cargado: posición y sitio
@@ -56,7 +59,8 @@ PO = DI + 2 * MAX_DIR           # potencias de 256
 TB = PO + 8                     # tablas de bucles_bf
 SE = TB + Bucles.TAM             # senos de 0 a 90 grados
 PASOS = 4096
-CABEZA = SE + PASOS + 1
+GA = SE + PASOS + 1             # de luz a octeto: ver perfiles
+CABEZA = GA + perfiles.VUELTA + 1
 
 OPS = ('abs add and atan bitshift ceiling copy cos cvi cvr div dup eq exch exp '
        'false floor ge gt idiv index le ln log lt mod mul ne neg not or pop '
@@ -91,7 +95,7 @@ NOMBRES = (
                         'LIS', 'ESP', 'ET', 'NE', 'NS', 'PA', 'BAD')]
     # compilador
     + ['FC' + s for s in ('ES', 'EN', 'FR', 'DD', 'NG', 'HA', 'OP', 'PC', 'AB',
-                          'CE', 'T', 'DE')]
+                          'CE', 'T', 'DE', 'BA')]
     # evaluador
     + ['FE' + s for s in ('NO', 'I', 'J', 'K', 'M', 'L', 'NI', 'NT', 'LC', 'PC',
                           'PF', 'OP', 'AR', 'SP', 'A', 'AT', 'B', 'BT', 'R',
@@ -103,17 +107,20 @@ NOMBRES = (
     + ['FW' + s for s in 'ABKSFRH']
     + NOMBRES_BUCLES
     + NOMBRES_LOTES
+    + perfiles.NOMBRES
     + ['FKX', 'FKY', 'FKZ', 'FKR', 'FKG', 'FKB', 'FKU', 'FKV', 'FKW', 'FKA',
        'FKC', 'FKD'])
 if len(NOMBRES) % 2:
     NOMBRES.append('FNPAR')
 
 
-class Funciones(Bucles, Lotes):
+class Funciones(Bucles, Lotes, perfiles.Perfiles):
     """`e` es el emisor; `base` y `total`, su trozo de la arena."""
 
     cabeza = CABEZA
     TB, PILA = TB, PI
+    GA, DI, VE, MAX_DIR, ETAPA = GA, DI, VE, MAX_DIR, ETAPA
+    CALRGB, INDEXADO = CALRGB, INDEXADO
 
     def __init__(self, e, base, total):
         self.e, self.B, self.fin = e, base, base + total
@@ -205,7 +212,7 @@ class Funciones(Bucles, Lotes):
         e.si(self._num('FunctionType'),
              lambda: e.pon('FCT', igual(self._val('FunctionType'), 4 * UNO)))
         e.si(e.FCT, lambda: e.pon('FCES', 1), lambda: e.pon('FCES', 0))
-        for n in ('FCAB', 'FCCE', 'FNBAD', 'FCHA'):
+        for n in ('FCAB', 'FCBA', 'FCCE', 'FNBAD', 'FCHA'):
             e.pon(n, 0)
         self.abre_tramos()
 
@@ -336,9 +343,9 @@ class Funciones(Bucles, Lotes):
         e.si(igual(e.FCOP, COD['sin']) + igual(e.FCOP, COD['cos']), self._senos)
         e.si(e.FCOP, lambda: self._instruccion(e.FCOP, 0),
              lambda: e.si(igual(e.FCHA, resumen('if')),
-                          lambda: e.si(e.FCCE, con_if, mal),
+                          lambda: e.si(e.FCBA < e.FCCE, con_if, mal),
                           lambda: e.si(igual(e.FCHA, resumen('ifelse'))
-                                       * (1 < e.FCCE), con_ifelse, mal)))
+                                       * (e.FCBA + 1 < e.FCCE), con_ifelse, mal)))
         # fuera de todo `if`: un tramo, que puede ser otra vuelta del anterior
         e.si(e.FBF * igual(e.FCAB, 1) * (1 - e.FNBAD),
              lambda: self.cierra_tramo(CODIGOS))
@@ -347,7 +354,9 @@ class Funciones(Bucles, Lotes):
         e = self.e
 
         def cabe():
-            e.escribe(self._dir(AB, e.FCAB), e.FNAL)
+            e.escribe(self._dir(AB, e.FCAB), e.FNAL * LLAVE + e.FCBA)
+            # los bloques de fuera no valen para los `if` de dentro
+            e.pon('FCBA', e.FCCE)
             e.pon('FCAB', e.FCAB + 1)
         e.si(e.FCAB < 64, cabe, lambda: e.pon('FNBAD', 1))
         self._instruccion(NOP, 0)
@@ -357,7 +366,10 @@ class Funciones(Bucles, Lotes):
 
         def cabe():
             e.pon('FCAB', e.FCAB - 1)
-            e.escribe(self._dir(CE, e.FCCE * 2), e.lee(self._dir(AB, e.FCAB)))
+            e.pon('FCT', e.lee(self._dir(AB, e.FCAB)))
+            e.pon('FCCE', e.FCBA)
+            e.pon('FCBA', e.FCT % LLAVE)
+            e.escribe(self._dir(CE, e.FCCE * 2), e.FCT // LLAVE)
             e.escribe(self._dir(CE + 1, e.FCCE * 2), e.FNAL)
             e.pon('FCCE', e.FCCE + 1)
         e.si((0 < e.FCAB) * (e.FCCE < 128), cabe, lambda: e.pon('FNBAD', 1))
@@ -1796,10 +1808,8 @@ class Funciones(Bucles, Lotes):
     def _cmyk_a_rgb(self):
         """FKR, FKG, FKB = color de las tintas FKR, FKG, FKB, FKW (0..255)"""
         e = self.e
-        for d in ('FKR', 'FKG', 'FKB'):
-            x = getattr(e, d) + e.FKW
-            e.si(ex(255) < x, lambda d=d: e.pon(d, 0),
-                 lambda d=d, x=x: e.pon(d, ex(255) - x))
+        tintas.color(e, ('FKR', 'FKG', 'FKB', 'FKW'), ('FKR', 'FKG', 'FKB'),
+                     ('FKX', 'FKY', 'FKZ', 'FKU', 'FKV', 'FKA'))
 
     def _ultimo(self):
         e = self.e
@@ -1826,8 +1836,11 @@ class Funciones(Bucles, Lotes):
         e.si(igual(e.FNCLA, GRIS), gris)
         e.si(igual(e.FNCLA, RGB), rgb)
         e.si(igual(e.FNCLA, CMYK), cmyk)
-        e.si(igual(e.FNCLA, CALGRIS) + igual(e.FNCLA, CALRGB)
-             + igual(e.FNCLA, LAB), calibrado)
+        e.pon('FNPA', igual(e.FNCLA, CALRGB) * e.lee(e.FNET + 4))
+        e.si(e.FNPA, self._de_perfil, lambda: e.si(
+            igual(e.FNCLA, CALGRIS) + igual(e.FNCLA, CALRGB)
+            + igual(e.FNCLA, LAB), calibrado))
+        e.pon('FNPA', 0)
         e.si(ex(LAB) < e.FNCLA, lambda: e.pon('FNOK', 0))
 
     # --- espacios con blanco propio ---

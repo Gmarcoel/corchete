@@ -22,7 +22,7 @@ from puro import ex, igual
 PAD = bytes.fromhex('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A')
 MAX_MSG = 256
 MAX_CAD = 8192          # octetos de una cadena
-MAX_BIG = 4096 + 256    # lo que se cifra y resume en cada vuelta de la revisión 6
+MAX_BIG = 7168 + 256    # lo que se cifra y resume en cada vuelta de la revisión 6
 
 
 def _raiz(n, k):
@@ -45,8 +45,10 @@ P24, P32 = 1 << 24, 1 << 32
 
 ENTRADAS = [
     'CFL',                      # largo del PDF
+    'CFBAS',                    # posición de su primer octeto
     'CFON',                     # 1 al acabar si se ha descifrado
     'CFR', 'CFLEN', 'CFP', 'CFPN', 'CFEM',  # /R, /Length, |/P|, negativo, metadatos
+    'CFDU', 'CFJ5',             # se prueba como dueño
     'CFALG', 'CFALS',           # streams y cadenas: 0 nada, 1 RC4, 2 AES
     'CFNUM', 'CFGEN',           # objeto
     'CFC', 'CFE',               # cadena: octeto que entra; 9 si ya está entera
@@ -68,10 +70,10 @@ class Cifra:
     """Métodos que se emiten con `e`.  `base`: TAM celdas a cero, que vuelven a
     quedar a cero; `pdf`: posición del primer octeto (+1) del PDF."""
 
-    TAM = 26_000
+    TAM = 30_000
 
-    def __init__(self, e, base, pdf):
-        self.e, self.PDF = e, pdf
+    def __init__(self, e, base):
+        self.e = e
         c = base
 
         def zona(n):
@@ -99,12 +101,13 @@ class Cifra:
         self.EST, self.NUE = zona(32), zona(16)
         self.CAD = zona(MAX_CAD + 32)
         self.U, self.UE, self.PERM = zona(64), zona(64), zona(64)
+        self.OE = zona(64)
         self.MAY = zona(4096)           # mayoría de cada carril
         self.CIF = [zona(256) for _ in range(4)]    # (2,1) (3,2) (1,3) (1,1)
         self.SHK, self.SHH, self.SHG = zona(80), zona(24), zona(24)
         self.SHW = zona(80)
         self.EH = zona(8)
-        self.KH = zona(64)
+        self.KH = zona(64 + 48)
         self.BIG = zona(MAX_BIG)
         assert c <= base + self.TAM, c - base
 
@@ -724,16 +727,30 @@ class Cifra:
         self._bucle('CFSJ', 8, sale)
 
     def ci_clave_5(self):
-        """Algoritmo 2.A con contraseña vacía: la clave del documento está en /UE,
-        cifrada con el resumen de la sal que cierra /U.  CFON, si /Perms cuadra"""
+        """Algoritmo 2.A: con la contraseña vacía, primero como usuario y luego
+        como dueño"""
+        e = self.e
+        e.pon('CFDU', 0)
+        e.pon('CFJ5', 2)
+        e.mientras(e.CFJ5, lambda: (
+            e.pon('CFJ5', e.CFJ5 - 1), self._clave_5(),
+            e.si(e.CFON, lambda: e.pon('CFJ5', 0), lambda: e.pon('CFDU', 1))))
+
+    def _clave_5(self):
+        """La clave del documento está en /UE, cifrada con el resumen de la sal
+        que cierra /U; o en /OE, con la de /O y los 48 octetos de /U.  CFON, si
+        /Perms cuadra"""
         e = self.e
         lee, escribe, pon = e.lee, e.escribe, e.pon
         self.ci_tablas()
         self._sha_tablas()
         # algoritmo 2.B: una vuelta de SHA-256 y, en la revisión 6, las demás
         self._bucle('CFI', 8, lambda: escribe(
-            e.CFI + self.BIG, lee(e.CFI + self.U + 40)))
-        pon('CFSN', 8)
+            e.CFI + self.BIG, lee(
+                e.CFI + self.O + 40 + (1 - e.CFDU) * (self.U - self.O))))
+        self._bucle('CFI', 48, lambda: escribe(
+            e.CFI + self.BIG + 8, lee(e.CFI + self.U)))
+        pon('CFSN', 8 + 48 * e.CFDU)
         pon('CFSM', 0)
         pon('CFRD', 0)
         pon('CFGO', 1)
@@ -747,6 +764,9 @@ class Cifra:
                 e.CFRL + 33 < e.CFRD + 1, lambda: pon('CFGO', 0)))
 
             def mas():
+                self._bucle('CFSY', 48, lambda: escribe(
+                    e.CFSY + e.CFSD + self.KH, lee(e.CFSY + self.U)))
+                pon('CFSD', e.CFSD + 48 * e.CFDU)
                 pon('CFSN', e.CFSD * 64)
                 self._bucle('CFSY', e.CFSN, lambda: escribe(
                     e.CFSY + self.BIG, lee(e.CFSY % e.CFSD + self.KH)))
@@ -771,7 +791,8 @@ class Cifra:
             self._bucle('CFI', 48, lambda: escribe(e.CFI + self.CAD, 0))
             self._bucle('CFI', 32, lambda: escribe(
                 e.CFI + self.CAD + 16,
-                lee(e.CFRD * (self.PERM - self.UE) + e.CFI + self.UE)))
+                lee(e.CFRD * (self.PERM - self.UE) + (1 - e.CFRD) * e.CFDU
+                    * (self.OE - self.UE) + e.CFI + self.UE)))
             pon('CFX0', self.CAD)
             pon('CFA', 0)
             pon('CFK', 48 - 16 * e.CFRD)
@@ -918,7 +939,7 @@ class Cifra:
     # --- el fichero ---
     def _c(self, pos):
         """Octeto del PDF en `pos`, más 1 (así está en la cinta)"""
-        return self.e.lee(pos + self.PDF)
+        return self.e.lee(pos + self.e.CFBAS)
 
     def _es(self, pos, texto):
         r = igual(self._c(pos), texto[0] + 1)
@@ -983,6 +1004,10 @@ class Cifra:
                     pon('CFCI', 0)
                     e.si(e.CFR < 5, self.ci_clave, self.ci_clave_5)
                 e.si(e.CFON, clave)
+                # con los streams en claro la página se lee sin contraseña; las
+                # cadenas, si van cifradas, se quedan como están
+                e.si((1 - e.CFON) * (1 - e.CFSTM) * (ex(3) < e.CFVV), lambda: (
+                    pon('CFON', 1), pon('CFALG', 0), pon('CFALS', 0)))
                 e.si(e.CFON, lambda: None, lambda: pon('CFMOD', 2))
             e.si(e.CFMOD, lambda: None, listo)
             pon('CFMOD', e.CFMOD + 1)
@@ -1144,7 +1169,7 @@ class Cifra:
                      pon('CFCLV', k), pon('CFI', e.CFX + 1 + len(pal))))
         claves = ((1, b'R'), (2, b'P'), (4, b'V'), (5, b'EncryptMetadata'),
                   (6, b'CFM'), (7, b'StmF'), (8, b'StrF'), (9, b'O'), (10, b'U'),
-                  (11, b'UE'), (12, b'Perms'))
+                  (11, b'UE'), (12, b'Perms'), (13, b'OE'))
         e.si(self._es(e.CFX + 1, b'Length'), lambda: clave(3, b'Length'))
         e.si(e.CFENC, lambda: [
             e.si(self._es(e.CFX + 1, p), lambda k=k, p=p: clave(k, p))
@@ -1175,7 +1200,8 @@ class Cifra:
                     (9, lambda: (self._cadena('CFI'), self._guarda(self.O))),
                     (10, lambda: (self._cadena('CFI'), self._guarda(self.U))),
                     (11, lambda: (self._cadena('CFI'), self._guarda(self.UE))),
-                    (12, lambda: (self._cadena('CFI'), self._guarda(self.PERM)))):
+                    (12, lambda: (self._cadena('CFI'), self._guarda(self.PERM))),
+                    (13, lambda: (self._cadena('CFI'), self._guarda(self.OE)))):
                 e.si(igual(e.CFCLV, k), f)
 
         def hay():
@@ -1305,7 +1331,7 @@ class Cifra:
         pon('CFO', 0)
         pon('CFA', 1)
         pon('CFFI', 1)
-        pon('CFX0', e.CFS0 + self.PDF)
+        pon('CFX0', e.CFS0 + self.e.CFBAS)
         self._quita(e.CFALG)
         e.si(igual(e.CFALG, 2) * (0 < e.CFLP), self._largo)
 
@@ -1329,7 +1355,7 @@ class Cifra:
                    lambda: (pon('CFJ', e.CFJ - 1), pon('CFT', e.CFT * 10)))
         e.si(e.CFK < e.CFT, lambda: e.mientras(e.CFLP < e.CFI, lambda: (
             pon('CFI', e.CFI - 1),
-            e.escribe(e.CFI + self.PDF, e.CFK % 10 + 49),
+            e.escribe(e.CFI + self.e.CFBAS, e.CFK % 10 + 49),
             pon('CFK', e.CFK // 10))))
 
     def _reescribe(self):
@@ -1343,7 +1369,7 @@ class Cifra:
 
         def da(x):
             pon('CFQP', x)
-            e.escribe(e.CFQW + self.PDF, e.CFQP)
+            e.escribe(e.CFQW + self.e.CFBAS, e.CFQP)
             pon('CFQW', e.CFQW + 1)
 
         def cadena():
@@ -1409,7 +1435,7 @@ class Cifra:
                 e.mientras(e.CFD0 < e.CFQW, lambda: (
                     pon('CFQR', e.CFQR - 1), pon('CFQW', e.CFQW - 1),
                     pon('CFT', self._c(e.CFQW)),
-                    e.escribe(e.CFQR + self.PDF, e.CFT)))
+                    e.escribe(e.CFQR + self.e.CFBAS, e.CFT)))
             e.si(e.CFHL, lambda: None, arrima)
             pon('CFHL', e.CFHL + 1)
         e.mientras(e.CFHL < 2, vuelta)

@@ -33,7 +33,7 @@ NOMBRES = (
     + ['SH_CX0', 'SH_CY0', 'SH_CX1', 'SH_CY1']
     + ['SH_X%d' % i for i in range(8)]
     + ['SH_Y%d' % i for i in range(4)]
-    + ['SH_SEL0', 'SH_CTMP']
+    + ['SH_SEL0', 'SH_CTMP', 'SH_ESC', 'SH_ESCM', 'SH_GRANDE']
     # Sombreados generales Type 2/3, funciones 0/2/3, CMYK y patrones Type 2.
     + ['SH_EXT0', 'SH_EXT1', 'SH_NADA', 'SH_MODO']
     + ['SH_COORD%d' % i for i in range(6)]
@@ -75,6 +75,8 @@ class _Gen:
     """Emisor de operaciones sobre las celdas SH_* del Parser."""
 
     def __init__(self, pars):
+        self.puntos_finos = None        # lee(eje, celda), en 1/10^4 de punto
+        self.ctm_fina = (None, None)    # (tiras, lee(i, celda)): CTM con más decimales
         self.pars = pars
         self.b = pars.b
         self.c = pars.c
@@ -511,14 +513,27 @@ class _Gen:
             b.while_(self.A('SH_W5'), frac_loop)
         self.if_('SH_W4', frac_si)
         # entero << 40 -> S0 y se guarda en V3 (q40_div clobbera S0..S9)
+        # (con SH_ESC, entre 64 o entre 16384: ver `coords`)
         self.clr('SH_S0')
-        self.shl('SH_W0', 16, 'SH_S1')
-        self.shl('SH_S1', 16, 'SH_S2')
-        self.shl('SH_S2', 8, 'SH_S0')
+        for tope, v in ((2048, 1), (1 << 17, 2)):
+            self.setc('SH_S2', tope)
+            self.lt_u('SH_W0', 'SH_S2', 'SH_S1')
+            self._rama2('SH_S1', lambda: None,
+                        lambda v=v: self.setc('SH_GRANDE', v))
+
+        def segun(menos):
+            self.setc('SH_S2', 1 << (23 + menos))
+            self.lt_u('SH_W0', 'SH_S2', 'SH_S1')
+            self._rama2('SH_S1', lambda: None, lambda: self.setc(
+                'SH_W0', (1 << (23 + menos)) - 1))
+            self.shl('SH_W0', 16, 'SH_S1')
+            self.shl('SH_S1', 16 - menos, 'SH_S2')
+            self.shl('SH_S2', 8, 'SH_S0')
+            self.shl('SH_W1', 16 - menos, 'SH_S4')
+        self._segun_escala('SH_ESC', segun)
         self.cp('SH_S0', 'SH_V3')
         # fraccion: (W1 << 40) / 10^W2 usando q40_div
         self.clr('SH_S3')
-        self.shl('SH_W1', 16, 'SH_S4')
         self.shl('SH_S4', 16, 'SH_S5')
         self.shl('SH_S5', 8, 'SH_S3')      # fnum Q40
         # denominador = 10^W2 * 2^40
@@ -591,6 +606,23 @@ class _Gen:
             self.setc(n, v)
         for i in range(9):
             self.clr('SH_Z%d' % i)
+        self.clr('SH_ESC')
+        self.clr('SH_ESCM')
+
+    def _segun_escala(self, celda, hace):
+        """hace(bits) con lo que haya elegido `coords`"""
+        def alguna():
+            self._eqchar(celda, 1, 'SH_S3')
+            self._rama2('SH_S3', lambda: hace(6), lambda: hace(14))
+        self.cp(celda, 'SH_S3')
+        self._rama2('SH_S3', alguna, lambda: hace(0))
+
+    def _agranda(self, matriz):
+        def por(bits):
+            for i in range(4 if bits else 0):
+                self.shl(matriz + str(i), bits, 'SH_S0')
+                self.cp('SH_S0', matriz + str(i))
+        self._segun_escala('SH_ESCM', por)
 
     # -- transformacion de coordenadas y preparacion del sombreado -------
     def _strip_q40(self, strip_addr, out):
@@ -753,6 +785,7 @@ class _Gen:
         import pdfparse as pp
         pars = self.pars
         b = self.b
+        pars.quita_texto(dict_pos)
         pars.scan_key_dict(dict_pos, b'/Filter', 'SH_V0', 'SH_OPID')
         self.clr('SH_FLATE')
 
@@ -844,10 +877,9 @@ class _Gen:
                     self._rama2('SH_D0', lambda: None, self._fallo)
                 self._rama2('SH_OK', copia, self._fallo)
             def flate():
-                self.setc('SH_TB4', tope if malla else HEAP_GLOBAL - 4096)
-                self.sub_u('SH_TB4', 'SH_TB4', dst_cell)
-                self.setc('SH_TB5', 1)
-                self.lt_u('SH_TB5', 'SH_TB4', 'SH_D0')
+                # con un fichero que casi llena la zona no queda sitio detrás
+                self.setc('SH_TB4', (tope if malla else HEAP_GLOBAL - 4096) - 1)
+                self.lt_u(dst_cell, 'SH_TB4', 'SH_D0')
                 self._rama2('SH_D0', lambda: self._flate_llama(
                     dst_cell, out_end, malla), self._fallo)
             self._rama2('SH_D0', plano, flate)
@@ -1328,11 +1360,26 @@ class _Gen:
                 self.cp('SH_TB%d' % i, 'SH_MAT%d' % i)
         # Coords Type 2/3
         self._eqchar('SH_TYPE', 1, 'SH_D0')
-        def coords():
+        def lee_coords():
             self._clave_q40_array('SH_POS', b'/Coords',
                                   ['SH_COORD0', 'SH_COORD1', 'SH_COORD2',
                                    'SH_COORD3', 'SH_COORD4', 'SH_COORD5'],
                                   (0, 0, 0, 0, 0, 0))
+
+        def coords():
+            self.clr('SH_GRANDE')
+            lee_coords()
+
+            def grandes():
+                # el cuadrado de la longitud no cabe: las coordenadas se leen
+                # divididas y la matriz se multiplica por lo mismo
+                self.cp('SH_GRANDE', 'SH_ESC')
+                self.cp('SH_GRANDE', 'SH_ESCM')
+                lee_coords()
+                if es_patron:
+                    self._agranda('SH_MAT')
+                    self.clr('SH_ESCM')
+            self._si('SH_GRANDE', grandes)
         def sin_coords():
             for i in range(6):
                 self.clr('SH_COORD%d' % i)
@@ -1359,6 +1406,7 @@ class _Gen:
                     self.leer_num_pdf_q40('SH_V0', d)
             self._si('SH_V4', arr)
         self._si('SH_OPID', hay_bb)
+        self.clr('SH_ESC')
         # Function
         self._si_vivo(lambda: self._resolver_funcion(d_ctm, wpx_addr,
                                                      hpx_addr, pw_addr, ph_addr))
@@ -1397,33 +1445,49 @@ class _Gen:
             d_ctm, wpx_addr, hpx_addr, pw_addr, ph_addr), self._fallo)
 
     # -- geometria axial/radial y transformacion ---------------------------
+    def _por_q40(self, src, dst):
+        """dst = el entero src en Q40"""
+        self.cp(src, 'SH_TB15')
+        self.shl('SH_TB15', 16, dst)
+        self.shl(dst, 16, 'SH_TB15')
+        self.shl('SH_TB15', 8, dst)
+
+    def _puntos_q40(self, eje, enteros, dst):
+        """El ancho (0) o el alto (1) de la página en puntos, a Q40.  En puntos
+        enteros no vale: en una página pequeña muy ampliada, el trozo que toca
+        mide 25,6 y el sombreado se iría corriendo."""
+        if self.puntos_finos is None:
+            return self._por_q40(enteros, dst)
+        self.puntos_finos(eje, self.A('SH_TB15'))
+        self.setc('SH_TB14', 10000)
+        self.udivmod('SH_TB15', 'SH_TB14', 'SH_TB12', 'SH_TB10')
+        self._por_q40('SH_TB10', 'SH_TB11')
+        self.udivmod('SH_TB11', 'SH_TB14', 'SH_TB10', 'SH_TB15')
+        self._por_q40('SH_TB12', dst)
+        self.add('SH_TB10', dst)
+
     def _calcular_transformacion(self, d_ctm, wpx_addr, hpx_addr,
                                  pw_addr, ph_addr):
         b = self.b
         self.color_nuevo()
         for i in range(6):
-            self._strip_q40(d_ctm[i], 'SH_TB%d' % i)
-        for src, dst in ((pw_addr, 'SH_TB13'), (wpx_addr, 'SH_TB14')):
-            self.cp(src, 'SH_TB10')
-            self.shl('SH_TB10', 16, 'SH_TB11')
-            self.shl('SH_TB11', 16, 'SH_TB12')
-            self.shl('SH_TB12', 8, dst)
+            if d_ctm is self.ctm_fina[0]:
+                self.ctm_fina[1](i, self.A('SH_TB%d' % i))
+            else:
+                self._strip_q40(d_ctm[i], 'SH_TB%d' % i)
+        self._agranda('SH_TB')
+        self._puntos_q40(0, pw_addr, 'SH_TB13')
+        self._por_q40(wpx_addr, 'SH_TB14')
         self.q40_div('SH_TB13', 'SH_TB14', 'SH_TB6')  # sx
-        for src, dst in ((ph_addr, 'SH_TB13'), (hpx_addr, 'SH_TB14')):
-            self.cp(src, 'SH_TB10')
-            self.shl('SH_TB10', 16, 'SH_TB11')
-            self.shl('SH_TB11', 16, 'SH_TB12')
-            self.shl('SH_TB12', 8, dst)
+        self._puntos_q40(1, ph_addr, 'SH_TB13')
+        self._por_q40(hpx_addr, 'SH_TB14')
         self.q40_div('SH_TB13', 'SH_TB14', 'SH_TB7')  # sy
+        self._puntos_q40(1, ph_addr, 'SH_TB13')
         self.cp('SH_TB6', 'SH_TB8')
         self.clr('SH_TB9')
         self.clr('SH_TB10')
         self.neg('SH_TB7', 'SH_TB11')
         self.clr('SH_TB12')
-        self.cp(ph_addr, 'SH_TB14')
-        self.shl('SH_TB14', 16, 'SH_TB15')
-        self.shl('SH_TB15', 16, 'SH_TB14')
-        self.shl('SH_TB14', 8, 'SH_TB13')
         self._inv_aff_mean(['SH_TB0', 'SH_TB1', 'SH_TB2',
                             'SH_TB3', 'SH_TB4', 'SH_TB5'],
                            ['SH_INV0', 'SH_INV1', 'SH_INV2',
@@ -1511,6 +1575,9 @@ class _Gen:
             self.clr('SH_G0')
             self.clr('SH_G1')
             self.clr('SH_G2')
+            # principio y fin en el mismo punto: no se pinta en ningún sitio
+            self.cp('SH_UX0', 'SH_UX1')
+            self.setc('SH_HASBB', 1)
         def normal():
             # A = dx/den -> TB3 ; B = dy/den -> TB4
             self.q40_div('SH_TB0', 'SH_TB2', 'SH_TB3')

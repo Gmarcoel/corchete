@@ -134,6 +134,7 @@ class Vigente:
     def _vigente(self):
         """COLOR pasa a ser el pendiente; lo que haya a medias, ahora"""
         e = self.e
+        self._cambia()
         e.pon('COLOR', (e.CB * 256 + e.CG) * 256 + e.CR)
         self._apunta_zona()
         e.pon('VCOL', e.COLOR)

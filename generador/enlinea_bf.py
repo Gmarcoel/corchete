@@ -8,12 +8,20 @@ demás es de imagen_do.py, que los lee como los de cualquier otra imagen:
     ILPIDE = 1   diccionario completo; hay que llamar a `il_mide`
     ILPIDE = 2   datos completos; se puede pintar
 
+Cada llamada gasta lo que pueda del trozo de contenido que hay en la cinta.  Dónde
+acaban los datos lo dice su medida, si van sin filtro, o el propio flujo, si son
+Flate: `Salta` lo recorre sin sacar nada.  En los demás se busca un EI que no lleve
+detrás más datos.
+
 Se emite con el emisor del pintor.
 """
+import bodega
+import infla
 from puro import ex, igual
 
 DIC = 6144              # octetos del diccionario, con su paleta
-DATOS = 400_000         # octetos codificados
+DATOS = 400_000         # octetos codificados; los demás, a lo que quede de la bodega
+VISTA = 10              # los que se miran detrás de un EI
 
 CELDAS = [
     'ILC',              # octeto que llega
@@ -22,7 +30,16 @@ CELDAS = [
     'ILAUX',            # sitio del diccionario
     'ILN', 'ILTIP', 'ILNOM', 'ILLAR', 'ILINI', 'ILPAR', 'ILESC', 'ILCOM', 'ILD',
     'ILQ', 'ILTGT', 'ILMOD', 'ILCR', 'ILM', 'ILVAL', 'ILLEN', 'ILNET', 'ILNO',
+    'ILCF',             # el filtro, y en RunLengthDecode lo que queda de tramo
+    'ILB', 'ILR',       # entra: índice del octeto que sigue y cuántos quedan
+    'ILBI', 'ILL',      # el primero; sale: los gastados
+    'ILORG',            # entra: lo que ocupa el PDF en la bodega
+    'ILTOPE',           # octetos que caben
+    'ILGRA',            # la bodega está cogida
+    'ILFAL', 'ILK', 'ILBIEN',
+    'ILTOCA',           # el ILEST de esta vuelta
 ]
+FUERA = ('ILC', 'ILAUX', 'ILB', 'ILR', 'ILBI', 'ILL', 'ILORG')
 
 # Tabla 91 y tabla 92: abreviaturas.  Las de los espacios de color y la de
 # /Interpolate (que no se usa) se quedan como están.
@@ -39,16 +56,137 @@ def _num(s):
     return int.from_bytes(s, 'big')
 
 
+class Salta(infla.Infla):
+    """Recorre un flujo que llega a trozos hasta donde acaba, sin descomprimirlo"""
+    VENTANA = len(infla.ESTADO)     # en su sitio, el estado propio
+    TAM = infla.Infla.TAM - infla.VENTANA + VENTANA
+
+    def _mio(self, guarda):
+        for k, n in enumerate(infla.ESTADO):
+            if guarda:
+                self.e.escribe(self.VEN + k, getattr(self.e, n))
+            else:
+                self.e.pon(n, self.e.lee(self.VEN + k))
+
+    def empieza(self):
+        self.guarda()
+        self.inicia()
+        self._mio(True)
+        self.repone()
+
+    def sigue(self):
+        """Gasta de ILB; deja en ILK los octetos y ILBIEN = 1 si ha acabado bien,
+        2 si estaba mal, y en ILFAL los que ha leído de más"""
+        e = self.e
+        self.guarda()
+        self._mio(False)
+        e.pon('ZLIN', e.ILB)
+        e.pon('ZLRE', e.ILR)
+        e.pon('ZLUS', 0)
+        e.pon('ZLQ', 1)
+        e.pon('ZLVA', 1)
+        e.pon('ILBIEN', 0)
+        pasos = {infla.CABECERA: self._cabecera, infla.BLOQUE: self._bloque,
+                 infla.SIMBOLOS: self._simbolos, infla.CRUDO: self._crudo,
+                 infla.LARGOS_CL: self._largos_cl, infla.LARGOS: self._largos}
+
+        def vuelta():
+            self._llena()
+
+            def paso():
+                e.pon('ZLPA', e.ZLFA)
+                for k, f in pasos.items():
+                    e.si(igual(e.ZLPA, k), f)
+                e.si(igual(e.ZLFA, infla.FIN), lambda: e.pon('ZLVA', 0))
+            e.si(e.ZLAV < 49, lambda: e.pon('ZLVA', 0), paso)
+        e.mientras(e.ZLVA, vuelta)
+        e.pon('ILK', e.ZLUS)
+        e.pon('ILFAL', e.ZLAV // 8)
+        e.si(igual(e.ZLFA, infla.FIN) * (1 - e.ILBIEN),
+             lambda: e.pon('ILBIEN', 2))
+        self._mio(True)
+        self.repone()
+
+    def _llena(self):
+        e = self.e
+        e.mientras((e.ZLAV < 49) * (0 < e.ZLRE), lambda: (
+            e.pon('ZLAC', e.ZLAC + e.lee(e.ZLIN) * e.lee(e.ZLAV + self.POT)),
+            e.pon('ZLAV', e.ZLAV + 8), e.pon('ZLIN', e.ZLIN + 1),
+            e.pon('ZLRE', e.ZLRE - 1), e.pon('ZLUS', e.ZLUS + 1)))
+
+    def _fin_de_bloque(self):
+        super()._fin_de_bloque()
+        self.e.si(self.e.ZLBF, lambda: self.e.pon('ILBIEN', 1))
+
+    def _crudo(self):
+        e = self.e
+        e.mientras((0 < e.ZLLE) * (7 < e.ZLAV), lambda: (
+            self._gasta(8), e.pon('ZLLE', e.ZLLE - 1), e.pon('ZLW', e.ZLW + 1)))
+        e.pon('ZLK', e.ZLLE)
+        e.si(e.ZLRE < e.ZLK, lambda: e.pon('ZLK', e.ZLRE))
+        for n, s in (('IN', 1), ('US', 1), ('W', 1), ('RE', 0), ('LE', 0)):
+            v = getattr(e, 'ZL' + n)
+            e.pon('ZL' + n, v + e.ZLK if s else v - e.ZLK)
+        e.si(e.ZLLE < 1, self._fin_de_bloque)
+
+    def _simbolos(self):
+        """ZLW cuenta lo que habría salido: una copia no puede venir de antes"""
+        e = self.e
+
+        def para():
+            e.pon('ZLPA', 0)
+
+        def mal():
+            e.pon('ZLFA', infla.FIN)
+            para()
+
+        def extra(d):
+            e.pon('ZLX', e.ZLE // 64 % 16)
+            e.pon(d, e.ZLE // 1024 + e.ZLAC % e.lee(e.ZLX + self.POT))
+            self._gasta_var(e.ZLX)
+
+        def largo():
+            extra('ZLLE')
+            self._simbolo(self.DD)
+
+            def distancia():
+                extra('ZLD')
+                e.si(e.ZLW < e.ZLD, mal)
+                e.pon('ZLW', e.ZLW + e.ZLLE)
+            e.si(igual(e.ZLE // 16 % 4, infla.LARGO), distancia, mal)
+            e.pon('ZLLE', 0)
+
+        def otro():
+            self._simbolo(self.LL)
+            e.pon('ZLV', e.ZLE // 16 % 4)
+
+            def raro():
+                e.si(igual(e.ZLV, infla.LARGO), largo)
+                e.si(igual(e.ZLV, infla.FIN_BLOQUE), lambda: (
+                    self._fin_de_bloque(), para()))
+                e.si(igual(e.ZLV, infla.MAL), mal)
+            e.si(e.ZLV, raro, lambda: e.pon('ZLW', e.ZLW + 1))
+        e.pon('ZLPA', 1)
+        e.mientras(e.ZLPA, lambda: (
+            self._llena(), e.si(e.ZLAV < 49, para, otro)))
+        # `sigue` mira la fase con ZLPA: que no case con las que quedan
+        e.pon('ZLPA', infla.FIN)
+
+
 class EnLinea:
-    def __init__(self, e, datos):
-        self.e, self.DAT = e, datos
+    def __init__(self, e, datos, bodega, salta):
+        self.e, self.DAT, self.BOD, self.salta = e, datos, bodega, salta
 
     def il_empieza(self):
         """ILAUX ya puesto"""
         e = self.e
         for n in CELDAS:
-            if n not in ('ILC', 'ILAUX'):
+            if n not in FUERA:
                 e.pon(n, 0)
+        e.pon('ILTOPE', DATOS)
+        e.si(e.ILORG < bodega.MAX, lambda: e.pon(
+            'ILTOPE', ex(DATOS + bodega.MAX) - e.ILORG))
+        e.pon('ILGRA', 1)       # que nadie la llene a medias
         e.pon('ILEST', 1)
         self._pon(b'<<')
 
@@ -60,13 +198,23 @@ class EnLinea:
             e.pon('ILN', e.ILN + 1)
 
     def il_paso(self):
+        """ILC y lo que siga, hasta que haya algo que pedir"""
         e = self.e
         e.pon('ILFIN', 0)
         e.pon('ILPIDE', 0)
-        e.pon('ILD', e.ILEST)
-        e.si(igual(e.ILD, 1), self._diccionario)
-        e.si(igual(e.ILD, 2), self._datos)
-        e.si(igual(e.ILD, 3), self._final)
+        e.pon('ILBI', e.ILB)
+
+        def uno():
+            e.pon('ILTOCA', e.ILEST)
+            e.si(igual(e.ILTOCA, 1), self._diccionario)
+            e.si(igual(e.ILTOCA, 2), self._datos)
+            e.si(igual(e.ILTOCA, 3), self._final)
+            e.si(igual(e.ILTOCA, 4), self._suma)
+        uno()
+        e.mientras((0 < e.ILEST) * (1 - (0 < e.ILPIDE)) * (0 < e.ILR), lambda: (
+            e.pon('ILC', e.lee(e.ILB)), e.pon('ILB', e.ILB + 1),
+            e.pon('ILR', e.ILR - 1), uno()))
+        e.pon('ILL', e.ILB - e.ILBI)
 
     def _blanco(self):
         c = self.e.ILC
@@ -142,33 +290,128 @@ class EnLinea:
             e.si(e.ILNET, lambda: e.pon('ILTGT', e.ILLEN), lambda: e.pon(
                 'ILTGT', (e.IMW * e.IMNC * e.IMBPC + 7) // 8 * e.IMH))
             e.pon('ILMOD', igual(e.ILTGT, 0))
+            # RunLengthDecode lleva su propia marca de fin
+            e.si(igual(e.ILNET, 1) * igual(e.ILCF, 4), lambda: (
+                e.pon('ILMOD', 2), e.pon('ILCF', 0)))
         e.si(e.ILVAL, medida)
+        e.si(igual(e.ILNET, 1) * igual(e.ILCF, 1), lambda: (
+            e.pon('ILMOD', 3), self.salta.empieza()))
 
     # --- datos ---
+    def _apunta(self, v):
+        """Uno más, con su +1"""
+        e = self.e
+        e.si(e.ILQ < DATOS, lambda: e.escribe(e.ILQ + self.DAT, v),
+             lambda: e.si(e.ILQ < e.ILTOPE, lambda: e.escribe(
+                 e.ILQ + e.ILORG + (self.BOD - DATOS), v),
+                 lambda: e.pon('ILVAL', 0)))
+        e.pon('ILQ', e.ILQ + 1)
+
+    def _flate(self):
+        """Desde ILC mismo, que es el de antes de ILB"""
+        e = self.e
+        e.pon('ILB', e.ILB - 1)
+        e.pon('ILR', e.ILR + 1)
+        self.salta.sigue()
+        e.pon('ILR', e.ILR - e.ILK)
+        e.mientras(e.ILK, lambda: (
+            self._apunta(e.lee(e.ILB) + 1), e.pon('ILB', e.ILB + 1),
+            e.pon('ILK', e.ILK - 1)))
+
+        def acabado():
+            # lo leído de más se devuelve, si es de este trozo; si no, ya se
+            # sabe que es de la suma
+            e.pon('ILK', e.ILB - e.ILBI)
+            e.si(e.ILFAL < e.ILK, lambda: e.pon('ILK', e.ILFAL))
+            e.pon('ILB', e.ILB - e.ILK)
+            e.pon('ILR', e.ILR + e.ILK)
+            e.pon('ILQ', e.ILQ - e.ILK)
+            e.pon('ILK', e.ILFAL - e.ILK)
+
+            def bien():
+                e.pon('ILEST', 4)
+                e.pon('ILM', 5 < e.ILK)
+                e.pon('ILFAL', 0)
+                e.si(e.ILK < 4, lambda: e.pon('ILFAL', 4 - e.ILK),
+                     lambda: e.pon('ILEST', 3))
+            e.pon('ILM', 0)
+            e.si(igual(e.ILBIEN, 1), bien, lambda: e.pon('ILMOD', 1))
+        e.si(e.ILBIEN, acabado)
+
+    def _suma(self):
+        """Los cuatro octetos de Adler-32, que alguno se deja: entonces ya
+        viene el EI"""
+        e = self.e
+        e.pon('ILD', self._blanco())
+        e.si(e.ILD * igual(e.ILM, 3), self._acaba, lambda: (
+            e.pon('ILM', e.ILD + (1 - e.ILD) * (
+                igual(e.ILC, 69) * igual(e.ILM, 1) * 2
+                + igual(e.ILC, 73) * igual(e.ILM, 2) * 3)),
+            e.si(e.ILFAL, lambda: e.pon('ILFAL', e.ILFAL - 1)),
+            e.si((e.ILFAL < 1) * (e.ILM < 2), lambda: (
+                e.pon('ILM', 0), e.pon('ILEST', 3)))))
+
+    def _hay_mas_datos(self):
+        """ILK = 1 si lo que viene no puede ser contenido"""
+        e = self.e
+        e.pon('ILK', 0)
+        e.pon('ILFAL', 0)
+
+        def mira():
+            e.pon('ILD', e.lee(e.ILB + e.ILFAL))
+            e.pon('ILFAL', e.ILFAL + 1)
+            e.si((ex(126) < e.ILD) + (e.ILD < 32) * (1 - (
+                igual(e.ILD, 0) + igual(e.ILD, 9) + igual(e.ILD, 10)
+                + igual(e.ILD, 12) + igual(e.ILD, 13))),
+                lambda: e.pon('ILK', 1))
+            # una cadena puede llevar cualquier cosa
+            e.si(igual(e.ILD, 40) + e.ILK, lambda: e.pon('ILFAL', VISTA))
+        e.mientras((e.ILFAL < VISTA) * (e.ILFAL < e.ILR), mira)
+
     def _datos(self):
         e = self.e
 
         def octeto():
-            e.si(e.ILQ < DATOS, lambda: e.escribe(e.ILQ + self.DAT, e.ILC + 1),
-                 lambda: e.pon('ILVAL', 0))
-            e.pon('ILQ', e.ILQ + 1)
-            e.si(e.ILMOD, busca, lambda: e.si(
+            e.si(igual(e.ILMOD, 3), self._flate, suelto)
+
+        def suelto():
+            self._apunta(e.ILC + 1)
+            e.si(e.ILMOD, lambda: e.si(
+                igual(e.ILMOD, 2), tramo, busca), lambda: e.si(
                 igual(e.ILQ, e.ILTGT), lambda: (e.pon('ILEST', 3),
                                                 e.pon('ILM', 0))))
 
+        def acabado():
+            e.pon('ILEST', 3)
+            e.pon('ILM', 0)
+
+        def tramo():
+            def cabeza():
+                e.si(e.ILC < 128, lambda: e.pon('ILCF', e.ILC + 1),
+                     lambda: e.si(igual(e.ILC, 128), acabado,
+                                  lambda: e.pon('ILCF', 1)))
+            e.si(e.ILCF, lambda: e.pon('ILCF', e.ILCF - 1), cabeza)
+
         def busca():
-            """El filtro no se sabe dónde acaba: un EI entre blancos"""
+            """El filtro no se sabe dónde acaba: un EI entre blancos.  Detrás
+            de un fax o de `~>` vale también pegado a los datos"""
             e.pon('ILD', self._blanco())
 
             def blanco():
-                e.si(igual(e.ILM, 3), lambda: (
-                    e.pon('ILQ', e.ILQ - 4), self._acaba()),
-                    lambda: e.pon('ILM', 1))
-            e.si(e.ILD, blanco, lambda: e.si(
-                igual(e.ILM, 1) * igual(e.ILC, 69), lambda: e.pon('ILM', 2),
-                lambda: e.si(igual(e.ILM, 2) * igual(e.ILC, 73),
-                             lambda: e.pon('ILM', 3),
-                             lambda: e.pon('ILM', 0))))
+                e.pon('ILK', 1)
+                e.si(igual(e.ILM, 3) + igual(e.ILM, 5), self._hay_mas_datos)
+                e.si(e.ILK, lambda: e.pon('ILM', 1), lambda: (
+                    e.pon('ILQ', e.ILQ - 3 - igual(e.ILM, 3)), self._acaba()))
+
+            def otro():
+                e.pon('ILD', igual(e.ILM, 6) + igual(e.ILCF, 7))
+                e.pon('ILD', igual(e.ILC, 69) * (
+                    igual(e.ILM, 1) * 2 + (1 - igual(e.ILM, 1)) * (0 < e.ILD) * 4))
+                e.si(e.ILD, lambda: e.pon('ILM', e.ILD), lambda: e.pon(
+                    'ILM', igual(e.ILC, 73) * (
+                        igual(e.ILM, 2) * 3 + igual(e.ILM, 4) * 5)
+                    + igual(e.ILC, 62) * 6))
+            e.si(e.ILD, blanco, otro)
         # tras `ID` va un blanco; si es CR LF, son dos octetos
         e.pon('ILNO', e.ILCR * igual(e.ILC, 10))
         e.pon('ILCR', 0)
@@ -178,6 +421,7 @@ class EnLinea:
         e = self.e
         e.pon('ILEST', 0)
         e.pon('ILFIN', 1)
+        e.pon('ILGRA', ex(DATOS) < e.ILQ)
         e.pon('ILPIDE', e.ILVAL * (0 < e.ILQ) * 2)
 
     def _final(self):

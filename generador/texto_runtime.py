@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import unicodedata
 
+import cmaps
 import inflate
 
 # ---------------------------------------------------------------------------
@@ -375,8 +376,24 @@ TABLAS = {
     MODO_ZAPFDINGBATS: _TABLA_ZAPF,
 }
 
+# Los afiiNNNNN de la lista de Adobe, por tramos: (primero, cuántos, Unicode)
+AFII = (
+    (10017, 6, 0x410), (10023, 1, 0x401), (10024, 26, 0x416),
+    (10050, 1, 0x490), (10051, 11, 0x402), (10062, 1, 0x40E),
+    (10065, 6, 0x430), (10071, 1, 0x451), (10072, 26, 0x436),
+    (10098, 1, 0x491), (10099, 11, 0x452), (10110, 1, 0x45E),
+    (10145, 1, 0x40F), (10146, 1, 0x462), (10147, 1, 0x472),
+    (10148, 1, 0x474), (10193, 1, 0x45F), (10194, 1, 0x463),
+    (10195, 1, 0x473), (10196, 1, 0x475), (57388, 1, 0x60C),
+    (57392, 10, 0x660), (57403, 1, 0x61B), (57407, 1, 0x61F),
+    (57409, 26, 0x621), (57440, 7, 0x640), (57448, 11, 0x648),
+    (57470, 1, 0x647), (57664, 27, 0x5D0), (61352, 1, 0x2116))
+
 # Mapa nombre -> Unicode (construido a partir de AGL y de las tablas).
 NOMBRE_A_UNICODE.update(_AGL_BASE)
+for _ini, _n, _u in AFII:
+    NOMBRE_A_UNICODE.update(('afii%05d' % (_ini + _k), _u + _k)
+                            for _k in range(_n))
 for _c, _n in _NOMBRES_WIN_EXTRA.items():
     if _n in NOMBRE_A_UNICODE:
         continue
@@ -478,14 +495,14 @@ def unicode_a_ascii(u):
 
 def hash_nombre(nombre):
     """Checksum (longitud, h1, h2) usado por el runtime para nombres de
-    glifo; h1 = suma de bytes, h2 = suma de sumas prefijas."""
+    glifo; h1 = suma de bytes, h2 = 9·h2 + h1 a cada byte."""
     if isinstance(nombre, str):
         nombre = nombre.encode('latin1')
     h1 = 0
     h2 = 0
     for c in nombre:
         h1 += c
-        h2 += h1
+        h2 = (9 * h2 + h1) % 2 ** 64
     return len(nombre), h1, h2
 
 
@@ -529,6 +546,9 @@ CM_EUC = 7           # EUC japonés (1, 2 y 3 bytes)
 CM_KSC = 8           # KSC/UHC coreano (1 y 2 bytes)
 CM_ROMAN = 9         # Roman (1 byte)
 CM_UTF32 = 10        # UTF-32BE (4 bytes)
+CM_GB18030 = 11      # GBK2K (1, 2 y 4 bytes)
+CM_CNS = 12          # EUC de Taiwán (1, 2 y 4 bytes)
+CM_JIS = 13          # H y V (2 bytes)
 
 # Rangos de codespace por defecto de cada modo predefinido:
 # (nbytes, lo, hi).  Se usan en BF cuando el CMap no trae codespacerange
@@ -539,13 +559,18 @@ RANGOS_PREDEFINIDOS = {
     CM_UCS2: [(2, 0x0000, 0xFFFF)],
     CM_GBK: [(1, 0x00, 0x7F), (2, 0x8100, 0xFEFE)],
     CM_BIG5: [(1, 0x00, 0x7F), (2, 0x8100, 0xFEFE)],
-    CM_SJIS: [(1, 0x00, 0x7F), (1, 0xA1, 0xDF),
+    CM_SJIS: [(1, 0x00, 0x80), (1, 0xA0, 0xDF), (1, 0xFD, 0xFF),
               (2, 0x8100, 0x9FFC), (2, 0xE040, 0xFCFC)],
     CM_EUC: [(1, 0x00, 0x7F), (2, 0x8EA1, 0x8EDF),
              (2, 0xA1A1, 0xFEFE), (3, 0x8FA1A1, 0x8FFEFE)],
     CM_KSC: [(1, 0x00, 0x7F), (2, 0x8100, 0xFEFE)],
     CM_ROMAN: [(1, 0x00, 0xFF)],
     CM_UTF32: [(4, 0x00000000, 0x7FFFFFFF)],
+    CM_GB18030: [(1, 0x00, 0x7F), (2, 0x8140, 0xFEFE),
+                 (4, 0x81308130, 0xFE39FE39)],
+    CM_CNS: [(1, 0x00, 0x7F), (2, 0xA1A1, 0xFEFE),
+             (4, 0x8EA1A1A1, 0x8EA7FEFE)],
+    CM_JIS: [(2, 0x2121, 0x7E7E)],
 }
 
 
@@ -563,6 +588,12 @@ def clasificar_cmap_predefinido(nombre):
     vertical = sup.endswith('-V')
     if sup in ('IDENTITY-H', 'IDENTITY-V'):
         return CM_IDENTIDAD, vertical, 1 if vertical else 0
+    if sup in ('H', 'V'):
+        return CM_JIS, sup == 'V', 1 if sup == 'V' else 0
+    if 'GBK2K' in sup:
+        return CM_GB18030, vertical, 1 if vertical else 0
+    if 'CNS-EUC' in sup:
+        return CM_CNS, vertical, 1 if vertical else 0
     if 'UTF32' in sup or 'UTF-32' in sup:
         return CM_UTF32, vertical, 1 if vertical else 0
     if 'UTF16' in sup or 'UTF-16' in sup:
@@ -586,28 +617,8 @@ def clasificar_cmap_predefinido(nombre):
 
 
 # Nombres predefinidos conocidos (para comparar en runtime con (len,h1,h2)).
-NOMBRES_CMAP_PREDEFINIDOS = [
-    'Identity-H', 'Identity-V',
-    'UniGB-UCS2-H', 'UniGB-UCS2-V', 'UniGB-UTF16-H', 'UniGB-UTF16-V',
-    'GB-EUC-H', 'GB-EUC-V', 'GBpc-EUC-H', 'GBpc-EUC-V',
-    'GBK-EUC-H', 'GBK-EUC-V', 'GBKp-EUC-H', 'GBKp-EUC-V',
-    'GBK2K-H', 'GBK2K-V',
-    'B5pc-H', 'B5pc-V', 'ETen-B5-H', 'ETen-B5-V',
-    'ETenms-B5-H', 'ETenms-B5-V', 'CNS-EUC-H', 'CNS-EUC-V',
-    'HKscs-B5-H', 'HKscs-B5-V',
-    'UniCNS-UCS2-H', 'UniCNS-UCS2-V', 'UniCNS-UTF16-H', 'UniCNS-UTF16-V',
-    'H', 'V', '83pv-RKSJ-H', '90ms-RKSJ-H', '90ms-RKSJ-V',
-    '90msp-RKSJ-H', '90msp-RKSJ-V', '90pv-RKSJ-H', 'Add-RKSJ-H',
-    'Add-RKSJ-V', 'EUC-H', 'EUC-V', 'Ext-RKSJ-H', 'Ext-RKSJ-V',
-    'UniJIS-UCS2-H', 'UniJIS-UCS2-V', 'UniJIS-UCS2-HW-H',
-    'UniJIS-UCS2-HW-V', 'UniJIS-UTF16-H', 'UniJIS-UTF16-V',
-    'UniJIS2004-UTF16-H', 'UniJIS2004-UTF16-V',
-    'UniJISX0213-UTF32-H', 'UniJISX0213-UTF32-V',
-    'KSC-EUC-H', 'KSC-EUC-V', 'KSCms-UHC-H', 'KSCms-UHC-V',
-    'KSCms-UHC-HW-H', 'KSCms-UHC-HW-V', 'KSCpc-EUC-H',
-    'UniKS-UCS2-H', 'UniKS-UCS2-V', 'UniKS-UTF16-H', 'UniKS-UTF16-V',
-    'UniKR-UTF16-H', 'UniKR-UTF16-V',
-    'Roman', 'Roman-H', 'Roman-V',
+NOMBRES_CMAP_PREDEFINIDOS = ['Identity-H', 'Identity-V'] + cmaps.NOMBRES + [
+    'UniKR-UTF16-H', 'UniKR-UTF16-V', 'Roman', 'Roman-H', 'Roman-V',
 ]
 # Tabla de codificación: (len, h1, h2) -> (modo, vertical).
 HASH_A_MODO_CMAP = {}
@@ -719,33 +730,32 @@ class MetricasCID:
 # 4. Emisor BF en runtime (TextureRuntime)
 # ---------------------------------------------------------------------------
 
-# Zona de arena propia (libre: tras FR_BUF_LOG+16384 y antes de
-# CAM_STATE_LOG=20_100_000; sin tocar FR_WTAB/FR_BUF ni PDF_BASE).
-ARENA_TXTC = 20_060_000
-CS_RANGOS = ARENA_TXTC + 0          # 64 * 10 = 640
-CS_CIDR = ARENA_TXTC + 640          # 512 * 5 = 2560
-CS_CIDC = ARENA_TXTC + 3200         # 512 * 4 = 2048
-CS_NOTDEF = ARENA_TXTC + 5248       # 64 * 5 = 320
-CS_W2 = ARENA_TXTC + 9664           # 256 * 8 = 2048
-CS_NOMBRES = ARENA_TXTC + 11712     # 512 * 4 = 2048
-ENC_COUNTS = ARENA_TXTC + 13760     # 16
-CS_ENC = ARENA_TXTC + 13776         # 7 * 512 = 3584
-CS_UNI = ARENA_TXTC + 17616         # 1024 * 4 = 4096
-CS_NAMEBUF = ARENA_TXTC + 21712     # 32
-CS_DIF = ARENA_TXTC + 21744         # 256 * 2 = 512
-ARENA_TXTC_FIN = CS_DIF + 512
-assert ARENA_TXTC > 20_010_512 + 16384
-assert ARENA_TXTC_FIN < 20_100_000
-
+# Zona de arena propia, con las demás tablas de la fuente en uso.
+TABLAS_LOG = 100_000_000        # antes van las de fuentes_runtime
+ARENA_TXTC = TABLAS_LOG + 1536
 MAX_RANGOS = 64
-MAX_CIDR = 512
-MAX_CIDC = 512
+MAX_CIDR = 4096
+MAX_CIDC = 4096
+UC_MAX = 8                      # CMap que se siguen por /UseCMap
 MAX_NOTDEF = 64
-MAX_W2 = 256
+MAX_W2 = 1024
 MAX_ENC_OV = 256
 MAX_DIF = 256
 MAX_UNI = 1024
 MAX_NOMBRES = 512
+
+CS_RANGOS = ARENA_TXTC
+CS_CIDR = CS_RANGOS + MAX_RANGOS * 10
+CS_CIDC = CS_CIDR + MAX_CIDR * 5
+CS_NOTDEF = CS_CIDC + MAX_CIDC * 4
+CS_W2 = CS_NOTDEF + MAX_NOTDEF * 5
+CS_NOMBRES = CS_W2 + MAX_W2 * 8
+ENC_COUNTS = CS_NOMBRES + MAX_NOMBRES * 4
+CS_ENC = ENC_COUNTS + 16
+CS_UNI = CS_ENC + 7 * 512
+CS_NAMEBUF = CS_UNI + MAX_UNI * 4
+CS_DIF = CS_NAMEBUF + 32
+ARENA_TXTC_FIN = CS_DIF + MAX_DIF * 2
 
 # Modos de CMap predefinido se importan de las constantes CM_*.
 BASE_BIAS = 32768
@@ -769,6 +779,8 @@ _CELDAS = [
     'TOK_KIND', 'TV', 'TN', 'TNEG', 'TNIB', 'SEC',
     'ST1_V', 'ST1_N', 'ST2_V', 'ST2_N', 'SECV', 'SECN',
     'WMODE_PEND', 'ULT_NOMBRE', 'OFF', 'LIM', 'ANY_HEX',
+    # cadena de /UseCMap
+    'UC_HIJO', 'UC_OBJ', 'UC_N', 'UC_K', 'UC_HAY', 'UC_SIGUE', 'UC_LEIDO',
     # estado de ToUnicode
     'TU_SEC', 'TU_CODE', 'TU_N', 'TU_V', 'TU_CNT',
     # temporales / trabajo
@@ -786,7 +798,7 @@ _CELDAS = [
     'TMPX', 'KC1', 'KC2',
     'S_ANC', 'S_Q', 'S_REM', 'S_KC', 'S_FL', 'S_L', 'S_GE',
     'S_1', 'S_2', 'S_3', 'S_4',
-    'NMODO', 'NVERT', 'NIDENT', 'WMODE_VAL', 'TSTAGE',
+    'NMODO', 'NVERT', 'NIDENT', 'NCMID', 'CM_ID', 'WMODE_VAL', 'TSTAGE',
     'WCID', 'WMAG', 'WSGN', 'W1Y_WS', 'VX_WS', 'VY_WS',
     'DW2_WS', 'DW2_VXS', 'DW2_VYS', 'K125', 'K159', 'K160', 'K33', 'K58',
     'K48', 'K57', 'K95', 'K9', 'K10', 'K13', 'K40', 'K41', 'K44',
@@ -812,6 +824,7 @@ class TextoRuntime:
 
     def __init__(self, fr):
         self.fr = fr
+        self.cm = None          # los CMap predefinidos (cmaps.py)
         self.pars = fr.pars
         self.b = fr.b
         self.c = fr.c
@@ -1055,7 +1068,7 @@ class TextoRuntime:
                         self._cp('IDX', 'CODE_LEN')
                         self._cp('VAL', 'T2')
                         self._escribir_arena(CS_NAMEBUF, 'IDX', 'VAL')
-                        # h1 += byte ; h2 += h1 ; len++
+                        # h1 += byte ; h2 = 9 * h2 + h1 ; len++
                         self._add('ACC', 0)
                         b.clear(self._a('T3'))
                         self._copy_to_t3('T2')
@@ -1063,6 +1076,8 @@ class TextoRuntime:
                         b.clear(self._a('T3'))
                         b.clear(self._a('T4'))
                         b.copy(self._a('ACC'), self._a('T4'), self._a('T0'))
+                        for _ in range(8):
+                            b.copy(self._a('ACC2'), self._a('T4'), self._a('T0'))
                         b.copy(self._a('T4'), self._a('ACC2'), self._a('T0'))
                         b.clear(self._a('T4'))
                         self._add('CODE_LEN', 1)
@@ -1127,7 +1142,7 @@ class TextoRuntime:
         'ST1_V', 'ST1_N', 'ST2_V', 'ST2_N', 'SECV', 'SECN', 'WMODE_PEND',
         'ULT_NOMBRE', 'OFF', 'LIM', 'ANY_HEX', 'TU_SEC', 'TU_CODE',
         'TU_N', 'TU_V', 'TU_CNT', 'TU_MODE', 'UNI', 'NMODO', 'NVERT', 'NIDENT',
-        'WMODE_VAL', 'TSTAGE', 'WCID', 'WMAG', 'WSGN',
+        'NCMID', 'CM_ID', 'WMODE_VAL', 'TSTAGE', 'WCID', 'WMAG', 'WSGN',
         'W1Y_WS', 'VX_WS', 'VY_WS', 'NDEF_TMP',
     )
 
@@ -1228,7 +1243,7 @@ class TextoRuntime:
         self._si('F3', prueba_u)
         # tabla de nombres (checksum length,h1,h2) como cadena de
         # comparaciones BF: sin tablas que inicializar en arena.
-        for ln, h1, h2, u in ENTRADAS_NOMBRE_GLIFO[:MAX_NOMBRES]:
+        for ln, h1, h2, u in ENTRADAS_NOMBRE_GLIFO:
             def prueba_tabla(ln=ln, h1=h1, h2=h2, u=u):
                 self._igual_val('CODE_LEN', ln, 'F1')
                 def chk1():
@@ -1334,7 +1349,11 @@ class TextoRuntime:
             def pon(nombre=nombre):
                 modo, vert = HASH_A_MODO_CMAP[hash_nombre(nombre)]
                 self._set('BASE_MODE', modo)
-                self._set('CMAP_IDENT', 1 if modo == CM_IDENTIDAD else 0)
+                self._set('CM_ID', cmaps.NUMERO.get(nombre, 0))
+                # 2: el código es el Unicode
+                self._set('CMAP_IDENT', {CM_IDENTIDAD: 1, CM_UCS2: 2,
+                                         CM_UTF16: 2,
+                                         CM_UTF32: 2}.get(modo, 0))
                 if vert:
                     self._set('VERTICAL', 1)
                 self._set('FOUND', 1)
@@ -2030,7 +2049,8 @@ class TextoRuntime:
     def _aplicar_base_runtime(self):
         """Añade los codespace del BASE_MODE actual (predefinido/usecmap)."""
         for modo in (CM_IDENTIDAD, CM_UTF16, CM_UCS2, CM_GBK, CM_BIG5,
-                     CM_SJIS, CM_EUC, CM_KSC, CM_ROMAN, CM_UTF32):
+                     CM_SJIS, CM_EUC, CM_KSC, CM_ROMAN, CM_UTF32,
+                     CM_GB18030, CM_CNS, CM_JIS):
             self._igual_val('BASE_MODE', modo, 'F1')
             def aplica(modo=modo):
                 for n, lo, hi in RANGOS_PREDEFINIDOS[modo]:
@@ -2144,6 +2164,8 @@ class TextoRuntime:
         self.b.while_(self._a('FLAG2'), bc)
         # cidrange (stride 5: n, lo, hi, cid0, 0)
         def rangos(base_arena, contador, solo_si_falta):
+            # entre ellos manda el último: los del padre van antes
+            self._cp('UC_HAY', 'FLAG')
             self._set('J', 0); self._set('FLAG2', 1)
             def br():
                 self._clear('FLAG2')
@@ -2164,19 +2186,21 @@ class TextoRuntime:
                                 self._menor('CODE', 'T5', 'F4')
                                 self._and('F3', 'F4', 'F1')
                                 def hit():
-                                    # cid = cid0 + (CODE - lo)
+                                    # cid = cid0 + (CODE - lo); en los
+                                    # notdefrange, el mismo para todos
                                     self._cp('IDX', 'J'); self._mul_const('IDX', 5); self._add('IDX', 3)
                                     self._leer_arena(base_arena, 'IDX', 'T9')  # cid0
-                                    self._cp('T4', 'CODE')
-                                    self.pars.restar(self._n('T4'), self._n('T7'))
                                     self._cp('CID', 'T9')
-                                    self.b.copy(self._a('T4'), self._a('CID'), self._a('T0'))
+                                    if base_arena != CS_NOTDEF:
+                                        self._cp('T4', 'CODE')
+                                        self.pars.restar(self._n('T4'), self._n('T7'))
+                                        self.b.copy(self._a('T4'), self._a('CID'), self._a('T0'))
                                     self._set('FLAG', 1)
                                 self._si('F1', hit)
                             self._si('F3', mira_hi)
                         self._si('F2', mira_lo)
                     if solo_si_falta:
-                        self._si_no('FLAG', procesar)
+                        self._si_no('UC_HAY', procesar)
                     else:
                         procesar()
                     self._add('J', 1); self._set('FLAG2', 1)
@@ -2220,7 +2244,28 @@ class TextoRuntime:
             def ident():
                 self._clear('CID')
                 self._cp('CID', 'CODE')
+                # en las cuatro colecciones de Adobe, el ASCII va del CID 1 al 95
+                self._igual_val('BASE_MODE', CM_UCS2, 'F2')
+                self._igual_val('BASE_MODE', CM_UTF16, 'F3')
+                self._si('F3', lambda: self._set('F2', 1))
+                self._ge('CODE', 0x20, 'F3')
+                self._and('F2', 'F3', 'F4')
+                self._menor('CODE', 0x7F, 'F3')
+                self._and('F3', 'F4', 'F2')
+                self._si('F2', lambda: self._add('CID', -31))
             self._si('F1', ident)
+
+        def tabla():
+            for celda, n in (('CMCOD', 'CODE'), ('CMLEN', 'CODE_LEN'),
+                             ('CMID', 'CM_ID')):
+                self.cm.pon(celda, self._a(n))
+            self.cm.corre(self.cm.cmaps.busca)
+            self.cm.saca('CMCID', self._a('CID'))
+            self._set('FLAG', 1)
+        if self.cm is not None:
+            self._cp('F1', 'CM_ID')
+            self._si('FLAG', lambda: self._clear('F1'))
+            self._si('F1', tabla)
         self._si_no('FLAG', base)
         self._clear('T4', 'T5', 'T6', 'T7', 'T8', 'T9')
 
@@ -2331,6 +2376,8 @@ class TextoRuntime:
                         b.copy(self._a('T3'), self._a('ACC'), self._a('T0'))
                         b.clear(self._a('T4'))
                         b.copy(self._a('ACC'), self._a('T4'), self._a('T0'))
+                        for _ in range(8):
+                            b.copy(self._a('ACC2'), self._a('T4'), self._a('T0'))
                         b.copy(self._a('T4'), self._a('ACC2'), self._a('T0'))
                         self._add('CODE_LEN', 1)
                     self._si('F3', guarda)
@@ -2543,7 +2590,7 @@ class TextoRuntime:
         self._si_no('F1', self._cmap_token_name_cid)
 
     def _cmap_token_name_cid(self):
-        self._clear('ULT_NOMBRE', 'NMODO', 'NVERT', 'NIDENT')
+        self._clear('ULT_NOMBRE', 'NMODO', 'NVERT', 'NIDENT', 'NCMID')
         self._buf_igual('WMode', 'F1')
         def es_wmode():
             self._set('WMODE_PEND', 1)
@@ -2557,6 +2604,7 @@ class TextoRuntime:
             def pon(nombre=nombre):
                 modo, vert = HASH_A_MODO_CMAP[hash_nombre(nombre)]
                 self._set('NMODO', modo)
+                self._set('NCMID', cmaps.NUMERO.get(nombre, 0))
                 self._set('NVERT', 1 if vert else 0)
                 self._set('NIDENT', 1 if modo == CM_IDENTIDAD else 0)
                 self._set('ULT_NOMBRE', 2)
@@ -2577,6 +2625,7 @@ class TextoRuntime:
         self._igual_val('ULT_NOMBRE', 2, 'F1')
         def aplica():
             self._cp('BASE_MODE', 'NMODO')
+            self._cp('CM_ID', 'NCMID')
             self._cp('CMAP_IDENT', 'NIDENT')
             self._igual_val('NVERT', 1, 'F2')
             self._igual_val('WMODE_SET', 0, 'F3')
@@ -2730,6 +2779,14 @@ class TextoRuntime:
                     self._si('F1', leido)
                 self._si('OK2', obj)
             self._si('OK', ok)
+
+            def nombre():
+                # /Identity-H: los códigos ya son Unicode
+                self._saltar_ws('POS')
+                self._leer_pdf('POS', 'T2')
+                self._igual_val('T2', 47, 'F1')
+                self._si('F1', lambda: self._set('CMAP_IDENT', 2))
+            self._si_no('OK', nombre)
         self._si('FOUND', hay)
 
     def _buscar_unicode(self, code_name, len_name):
@@ -2763,7 +2820,8 @@ class TextoRuntime:
             self._set('TU_MODE', 1)
             self._clear('TU_SEC', 'ST1_N', 'ST2_N', 'SEC')
         else:
-            self._clear('NRANGOS', 'NCIDR', 'NCIDC', 'NND', 'SEC', 'TSTAGE',
+            # las tablas las vacía `seleccionar_type0`: se suman las del padre
+            self._clear('SEC', 'TSTAGE',
                         'ST1_N', 'ST2_N', 'ST1_V', 'ST2_V', 'WMODE_SET',
                         'WMODE_PEND', 'ULT_NOMBRE', 'NMODO', 'NVERT', 'NIDENT')
         self._cp('LIM', 'FR_ST_LEN')
@@ -2881,12 +2939,6 @@ class TextoRuntime:
         b.while_(self._a('FLAG'), bucle)
         if tounicode:
             self._clear('TU_MODE', 'TU_SEC', 'ST1_N', 'ST2_N', 'SEC')
-        else:
-            # sin codespace: 2 bytes completos (o base ya por usecmap)
-            self._igual_val('NRANGOS', 0, 'F1')
-            def sin():
-                self._append_codespace_const(2, 0, 0xFFFF)
-            self._si('F1', sin)
         self._clear('T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'FLAG')
 
     # ------------------------------------------------------------------
@@ -2897,11 +2949,66 @@ class TextoRuntime:
         self._set('CMAP_IDENT', 1)
         self._aplicar_base_runtime()
 
+    def _cmaps_incrustados(self):
+        """Los CMap de POS2: antes, los que hereda con /UseCMap, del más lejano al
+        más cercano, y lo que diga cada uno se suma y manda sobre lo anterior."""
+        b = self.b
+
+        def sube():
+            # UC_OBJ = el CMap del que hereda, si lo hay
+            self._clear('UC_HAY')
+            self._scan_key('UC_OBJ', b'/UseCMap', None, 'POS', 'FOUND')
+
+            def hay():
+                self._saltar_ws('POS')
+                self.pars.parsear_ref(self._n('POS'), self._n('ACC'),
+                                      self._n('OK'))
+                self._si('OK', lambda: self.pars.resolver_objeto_off(
+                    self._n('ACC'), self._n('UC_OBJ'), self._n('UC_HAY')))
+            self._si('FOUND', hay)
+
+        def otro():
+            sube()
+
+            def si():
+                self._add('UC_N', 1)
+                self._menor('UC_N', UC_MAX, 'UC_SIGUE')
+            self._clear('UC_SIGUE')
+            self._si('UC_HAY', si)
+        self._cp('UC_HIJO', 'POS2')
+        self._cp('UC_OBJ', 'POS2')
+        self._set('UC_N', 0)
+        self._set('UC_SIGUE', 1)
+        b.while_(self._a('UC_SIGUE'), otro)
+        self._add('UC_N', 1)
+        self._set('UC_LEIDO', 0)
+
+        def lee():
+            self._add('UC_N', -1)
+            self._cp('UC_OBJ', 'UC_HIJO')
+            self._cp('UC_K', 'UC_N')
+            b.while_(self._a('UC_K'), lambda: (sube(), self._add('UC_K', -1)))
+            self.fr._abrir_fontfile(self._n('UC_OBJ'))
+            self._igual_val('FR_ST_OK', 1, 'F1')
+
+            def leido():
+                self._parsear_cmap_stream()
+                self._set('UC_LEIDO', 1)
+            self._si('F1', leido)
+        self._cp('UC_SIGUE', 'UC_N')
+        b.while_(self._a('UC_SIGUE'), lambda: (
+            lee(), self._cp('UC_SIGUE', 'UC_N')))
+        # sin codespace: 2 bytes completos (o base ya por usecmap)
+        self._igual_val('NRANGOS', 0, 'F1')
+        self._si('F1', lambda: self._append_codespace_const(2, 0, 0xFFFF))
+        self._igual_val('UC_LEIDO', 0, 'F1')
+        self._si('F1', self._fallback_identity)
+
     def seleccionar_type0(self, obj_name='FR_OBJ'):
         self._set('ES_TYPE0', 1)
         self._set('CMAP_ACTIVA', 1)
         self._clear('NRANGOS', 'NCIDR', 'NCIDC', 'NND', 'W_N', 'W2_N',
-                    'BASE_MODE', 'CMAP_IDENT', 'VERTICAL', 'WMODE_SET',
+                    'BASE_MODE', 'CMAP_IDENT', 'CM_ID', 'VERTICAL', 'WMODE_SET',
                     'WMODE_PEND', 'ULT_NOMBRE', 'DIF_N', 'GLYPH', 'CID',
                     'GID', 'MAPEO_OK', 'SEC', 'TSTAGE')
         self._set('DW', 1000)
@@ -2944,13 +3051,7 @@ class TextoRuntime:
                         self.pars.resolver_objeto_off(
                             self._n('ACC'), self._n('POS2'), self._n('OK2'))
                         def obj():
-                            self.fr._abrir_fontfile(self._n('POS2'))
-                            self._igual_val('FR_ST_OK', 1, 'F1')
-                            def leido():
-                                self._leer_pdf if False else None
-                                self._parsear_cmap_stream()
-                            self._si('F1', leido)
-                            self._si_no('F1', self._fallback_identity)
+                            self._cmaps_incrustados()
                         self._si('OK2', obj)
                     self._si('OK', hay)
                 self._si('F3', ref)
@@ -2960,6 +3061,8 @@ class TextoRuntime:
             self._si_no('F1', no_nombre)
         self._si('FOUND', hay_enc)
         self._si_no('FOUND', self._fallback_identity)
+        if self.cm is not None:
+            cmaps.emitir_carga(self.b, self.cm, self.cm.base, self._a('CM_ID'))
         # metricas del descendiente
         self._clear('W_N', 'W2_N')
         import fuentes_contornos_runtime as fcr
@@ -3136,7 +3239,7 @@ class TextoRuntime:
             self._si('F3', fuera)
             def dentro():
                 self._cp('IDX', code_name)
-                self._leer_arena(20_010_000, 'IDX', 'WMAG')
+                self._leer_arena(TABLAS_LOG, 'IDX', 'WMAG')
             self._si_no('F3', dentro)
         self._si_no('F1', con_tabla)
         self._q88_desde_milli('WSGN', 'WMAG', tx_w0_s, tx_w0_m)

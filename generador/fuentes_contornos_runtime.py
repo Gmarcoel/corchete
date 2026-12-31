@@ -24,7 +24,7 @@ import fuente_tipo1
 import fuentes_bf as fbf
 from fuentes_bf import _pon, leer_byte, leer_u16, leer_u32
 from bfasm import SCRATCH
-from fuentes_runtime import (FF_BUF_LOG, FF_BUF_CAP, FF_RANURAS, FF_CG_LOG,
+from fuentes_runtime import (FF_BUF_LOG, FF_BUF_CAP, FF_BUF_LLENO, FF_RANURAS, FF_CG_LOG,
                              FF_CLAVE_LOG, FF_GNUM_LOG, FF_BASE_LOG, FF_SID_LOG,
                              FF_MAC_LOG, FF_XOR_LOG, FF_ANCHO_LOG,
                              FF_POST_LOG, FF_RES_LOG)
@@ -95,7 +95,7 @@ def _olvida_ranura(e, ranura):
     e.b.while_(n, paso)
 
 
-# Avances de la fuente en uso: una celda por código o CID, con el sello de la
+# Avances de cada fuente guardada: una celda por código o CID, con el sello de la
 # fuente (múltiplo de 2^32) más el avance en millonésimas de em.  Al cambiar de
 # fuente basta con cambiar de sello.
 
@@ -103,7 +103,9 @@ def olvida_anchos(b):
     L = disposicion()
     e = fbf._Ops(b, L)
     e.set(L['WA_V'], 1 << 32)
-    e.add_cell(L['WA_SELLO'], L['WA_V'])
+    # nunca se repite, aunque se reponga una fuente de antes (fotos.py)
+    e.add_cell(L['WA_ULTIMO'], L['WA_V'])
+    _pon(e, L['WA_ULTIMO'], L['WA_SELLO'])
 
 
 def guarda_ancho(b, primero, ultimo, avance):
@@ -127,6 +129,7 @@ def guarda_ancho(b, primero, ultimo, avance):
     e.if_zero(f, tramo)
     _pon(e, avance, v)
     e.add_cell(v, L['WA_SELLO'])
+    e.add_cell(i, L['WA_BANCO'])
 
     def uno():
         _escribe_ff(e, FF_ANCHO_LOG, i, v)
@@ -159,7 +162,9 @@ def lee_ancho(b, codigo, avance, hay):
     e.lt(codigo, v, f)
 
     def dentro():
-        _lee_ff(e, FF_ANCHO_LOG, codigo, v)
+        _pon(e, codigo, L['WA_I'])
+        e.add_cell(L['WA_I'], L['WA_BANCO'])
+        _lee_ff(e, FF_ANCHO_LOG, L['WA_I'], v)
         e.lt(v, L['WA_SELLO'], f)
 
         def suyo():
@@ -232,6 +237,7 @@ def _vacia(e):
     L = e.L
     e.clear(L['FF_N'])
     e.clear(L['FF_LIBRE'])
+    e.add(L['FF_EPOCA'], 1)
     for k in range(FF_RANURAS):
         for n in ('FF_CLA', 'FF_INI', 'FF_TAM', 'FF_DIC'):
             e.clear(L['%s%d' % (n, k)])
@@ -389,8 +395,8 @@ def _de_ascii(e, pars, fr):
         b.while_(L['FL_SIG'], rellena)
         saca(24)
 
-    # lo que sale nunca pasa del texto, salvo por las z
-    e.set(L['FL_DES'], FF_BUF_CAP)
+    # lo que sale nunca pasa del texto, salvo por las z: algo de margen
+    e.set(L['FL_DES'], FF_BUF_CAP - 12_288)
     e.lt(L['FL_DES'], c['FR_ST_LEN'], t1)
     e.if_nonzero(t1, lambda: _pon(e, L['FL_DES'], c['FR_ST_LEN']))
     e.sub_celda(L['FL_DES'], c['FR_ST_LEN'])
@@ -447,14 +453,16 @@ def _trae(e, pars, fr):
     def intento():
         e.clear(L['FF_OTRA'])
         # sin ranura, o sin sitio para la tabla de una Type 1
-        e.set(L['FF_LIM'], FF_BUF_CAP - fuente_tipo1.RESERVA)
-        # ni para lo que se ha dejado al final
-        e.if_nonzero(L['FL_ASC'], lambda: _tope(e, c['FR_ST_DATA'],
-                                                L['FF_LIM'], L['FF_T1']))
+        e.set(L['FF_LIM'], FF_BUF_LLENO - fuente_tipo1.RESERVA)
         e.igual_const(L['FF_N'], FF_RANURAS, L['FF_T1'])
         e.lt(L['FF_LIBRE'], L['FF_LIM'], L['FF_T2'])
         e.if_zero(L['FF_T2'], lambda: e.set(L['FF_T1'], 1))
         e.if_nonzero(L['FF_T1'], lambda: _vacia(e))
+        # la última puede pasarse, y mucho: las chinas enteras miden 20 MB
+        e.set(L['FF_LIM'], FF_BUF_CAP - fuente_tipo1.RESERVA)
+        # ni para lo que se ha dejado al final
+        e.if_nonzero(L['FL_ASC'], lambda: _tope(e, c['FR_ST_DATA'],
+                                                L['FF_LIM'], L['FF_T1']))
         _pon(e, L['FF_LIM'], L['FF_TOPE'])
         e.sub_celda(L['FF_LIM'], L['FF_LIBRE'])
 
@@ -596,22 +604,29 @@ def emitir_cargar(b, pars, fr, L):
     carga()
 
 
-def _prepara(e, pars, fr):
-    """Lee las tablas de la fuente activa y lo que hace falta del PDF."""
-    b, L, c = e.b, e.L, fr.c
-    fr._st_set('FR_ACTIVA', 1)
-    # lo resuelto vale mientras no cambie el diccionario de fuente
-    _pon(e, L['FF_ACT'], L['FF_I'])
+def emitir_duena(b, fr):
+    """Los GID resueltos de la ranura valen mientras no cambie el diccionario
+    de fuente que la usa."""
+    L, c = disposicion(), fr.c
+    e = fbf._Ops(b, L)
     e.clear(L['FF_BAS'])
     for k in range(FF_RANURAS):
         e.igual_const(L['FF_ACT'], k, L['FF_T1'])
 
         def es(k=k):
-            e.igual_celda(L['FF_DIC%d' % k], c['FR_OBJ'], L['FF_T2'])
+            e.igual_celda(L['FF_DIC%d' % k], c['FO_CLAVE'], L['FF_T2'])
             e.if_zero(L['FF_T2'], lambda: e.set(L['FF_BAS'], 1))
-            _pon(e, c['FR_OBJ'], L['FF_DIC%d' % k])
+            _pon(e, c['FO_CLAVE'], L['FF_DIC%d' % k])
         e.if_nonzero(L['FF_T1'], es)
     e.if_nonzero(L['FF_BAS'], lambda: _olvida_ranura(e, L['FF_ACT']))
+
+
+def _prepara(e, pars, fr):
+    """Lee las tablas de la fuente activa y lo que hace falta del PDF."""
+    b, L, c = e.b, e.L, fr.c
+    fr._st_set('FR_ACTIVA', 1)
+    _pon(e, L['FF_ACT'], L['FF_I'])
+    emitir_duena(b, fr)
     # CFF suelto (empieza por 1), Type 1 (por % o por la marca PFB) o sfnt
     e.clear(L['W0'])
     leer_byte(e, L['W0'], L['W1'])
@@ -1130,6 +1145,17 @@ def _busca_charset(e, buscado, por_nombre, out):
     b.while_(sigue, glifo)
 
 
+# Codificación predefinida Expert de CFF: (primer código, último, SID del primero)
+EXPERT = (
+    (32, 32, 1), (33, 34, 229), (36, 43, 231), (44, 46, 13), (47, 47, 99),
+    (48, 57, 239), (58, 59, 27), (60, 63, 249), (65, 69, 253), (73, 73, 258),
+    (76, 79, 259), (82, 84, 263), (86, 86, 266), (87, 88, 109), (89, 91, 267),
+    (93, 126, 270), (161, 163, 304), (166, 170, 307), (172, 172, 312),
+    (175, 175, 313), (178, 179, 314), (182, 184, 316), (188, 188, 158),
+    (189, 189, 155), (190, 190, 163), (191, 197, 319), (200, 200, 326),
+    (201, 201, 150), (202, 202, 164), (203, 203, 169), (204, 255, 327))
+
+
 def _gid_cff_simple(e, cod, out):
     """Por el nombre que da el PDF y, si no da ninguno, por la codificación de
     la propia fuente."""
@@ -1204,7 +1230,30 @@ def _gid_cff_simple(e, cod, out):
         e.set(W[8], 1)
         e.lt(W[8], L['CFF_ENC_OFF'], W[9])
         e.if_nonzero(W[9], tabla)
-        e.if_zero(W[9], lambda: _lee_ff(e, FF_BASE_LOG, cod, clave))
+
+        def predefinida():
+            def experta():
+                sid, tope, f, g = L['H41'], W[0], W[1], W[2]
+                e.clear(sid)
+                for a, z, s in EXPERT:
+                    e.set(tope, a)
+                    e.lt(cod, tope, f)
+                    e.set(tope, z)
+                    e.lt(tope, cod, g)
+                    e.add_cell(f, g)
+
+                    def aqui(a=a, s=s):
+                        _pon(e, cod, sid)
+                        e.sub(sid, a)
+                        e.add(sid, s)
+                    e.if_zero(f, aqui)
+                e.if_nonzero(sid, lambda: _clave_de_sid(e, sid, clave))
+                e.clear(sid)
+            e.igual_const(L['CFF_ENC_OFF'], 1, W[8])
+            e.if_nonzero(W[8], experta)
+            e.if_zero(L['CFF_ENC_OFF'],
+                      lambda: _lee_ff(e, FF_BASE_LOG, cod, clave))
+        e.if_zero(W[9], predefinida)
     e.if_nonzero(L['ES_T1'], tipo1)
 
     def tipo2():

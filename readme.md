@@ -30,16 +30,16 @@ Algunas ideas las hemos sacado de otros: los bordes suaves de font-rs, pintar un
 
 ## Qué necesita para funcionar
 
-- **Traductor.** `c/bf2c.c` lee el brainfuck y lo pasa a C. ¿Por qué??? ¿Pero entonces no tiene gracia??? A ver, lo que pasa es que normalmente brainfuck es interpretado, pero es que va demasiado lento, no podíamos hacer eso, sería aburrido (en un intérprete corriente, solo descomprimir 104 bytes son 12.400 millones de pasos). Además, el programa usa números de hasta 2⁶³ y ahí un intérprete corriente, que cuenta de uno en uno, no acabaría.
-- **Memoria.** Brainfuck trabaja sobre una fila de casillas con un número en cada una. Lo típico son 30.000 casillas con números hasta 255. Aquí hacen falta 208 millones, y de 64 bits. Serían 1,6 GB, pero solo se gasta lo que se usa.
+- **Traductor.** `c/bf2c.c` lee el brainfuck y lo pasa a C. ¿Por qué??? ¿Pero entonces no tiene gracia??? A ver, lo que pasa es que normalmente brainfuck es interpretado, pero es que va demasiado lento, no podíamos hacer eso, sería aburrido (en un intérprete corriente, solo descomprimir 104 bytes son 12.400 millones de pasos). Además, el programa usa números de hasta 2⁶³ y ahí un intérprete corriente, que cuenta de uno en uno, no acabaría. Una cosa más: cada byte que entra se guarda sumándole uno, así un cero del PDF no se confunde con que se ha acabado el fichero. Si lo pruebas con otro traductor, tiene que hacer lo mismo.
+- **Memoria.** Brainfuck trabaja sobre una fila de casillas con un número en cada una. Lo típico son 30.000 casillas con números hasta 255. Aquí hacen falta 316 millones, y de 64 bits. Serían 2,5 GB, pero solo se gasta lo que se usa.
 
 ## Lo que no dibuja o aproxima
 
-No abre PDFs con contraseña, no pasa de 1024 px de lado, los colores de imprenta van a ojo y las cosas exageradamente grandes se las salta sin avisar. El resto, más o menos bien.
+No abre PDFs con contraseña, no pasa de 8192 px de lado, los colores de imprenta van a ojo y las cosas exageradamente grandes se las salta sin avisar. El resto, más o menos bien.
 
 ## Archivos
 
-- `lector.bf.d/`: el programa completo, 1,3 GiB, partido en 28 trozos de unos 49 MiB.
+- `lector.bf.d/`: el programa completo, 2 GiB, partido en 46 trozos de unos 49 MiB.
 - `generador/`: python para generar el bf.
 - `reproducir.sh`: regenera `lector.bf` y comprueba que sale igual.
 - `construir.sh`: monta y verifica `lector.bf`, lo traduce a C y compila todo.
@@ -62,6 +62,12 @@ Se puede cambiar el compilador con `CC=clang ./construir.sh` o los hilos con `JO
 
 Argumentos: PDF, lado mayor en píxeles, prefijo de salida y páginas. Escribe `salida_p1.ppm`, `salida_p2.ppm`, etc., y saca por stdout líneas JSON con tiempos y estado.
 
+Si no te fías de `host.c`, el motor va también sin él. Le metes el PDF por la entrada y escupe la imagen, solo que tiene que ocupar menos de 3,7 MB:
+
+    { printf '1000 1 %d\n' $(wc -c < documento.pdf); cat documento.pdf; } | ./lector_fast > pagina.ppm
+
+El 1000 es el lado y el 1 la página.
+
 ## Limpiar
 
     rm -rf lector.bf lector.bf.tmp* lector.c bf2c dividir build_cache lector_fast lector-fast
@@ -72,6 +78,7 @@ MITNC-1.0 (MIT + NO CLAUDE), salvo lo que viene de otros, que conserva la suya:
 
 - Letras de reserva: Liberation 2.1.5 recortada, con [su licencia](generador/licencia-fuentes.txt) (OFL 1.1).
 - JPEG: sigue a libjpeg. *This software is based in part on the work of the Independent JPEG Group.*
+- Tablas de códigos chinos, japoneses y coreanos: las de Adobe, con [su licencia](generador/licencia-cmaps.txt) (BSD).
 - Medidas y nombres de letras: AFM y Adobe Glyph List, de Adobe.
 
 <details>

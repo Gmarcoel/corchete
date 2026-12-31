@@ -22,7 +22,7 @@ cat > "$TMP/a.bf" <<'EOF'
 EOF
 "$BF2C" --mas-uno "$TMP/a.bf" > "$TMP/a.c"
 grep -q 'bf_vuelca();' "$TMP/a.c" || fallo "no vuelca la salida"
-grep -q 'read(0, in_buf' "$TMP/a.c" || fallo "falta read(0,...)"
+grep -q 'read(0, bf_ent' "$TMP/a.c" || fallo "falta read(0,...)"
 grep -q '(void)tape;' "$TMP/a.c" || fallo "no usa tape absoluto"
 cc -O2 -o "$TMP/a" "$TMP/a.c"
 [ "$("$TMP/a")" = "A" ] || fallo "salida de a.bf"
@@ -102,7 +102,7 @@ grep -q '(void)tape;' "$TMP/fin.c" || fallo "idx_get no reconocido"
 cc -O2 -o "$TMP/fin" "$TMP/fin.c"
 [ "$("$TMP/fin" | od -An -tx1 | tr -d ' \n')" = "4400000000" ] || fallo "idx_get"
 "$BF2C" "$RAIZ/c/pruebas/carga_entrada.bf" > "$TMP/carga.c"
-grep -q 'q_ += 2' "$TMP/carga.c" || fallo "carga no reconocida"
+grep -q 'q_++' "$TMP/carga.c" || fallo "carga no reconocida"
 cc -O2 -o "$TMP/carga" "$TMP/carga.c"
 [ "$(printf 'HOLA' | "$TMP/carga" | od -An -tx1 | tr -d ' \n')" = "484f01" ] || fallo "carga"
 

@@ -32,9 +32,12 @@ TP = 32                     # registro de un distrito: capa, sitio y tres bandas
 TB = 9                      # banda: ancho y alto en bloques, x0 y0 x1 y1, tablas
 KG, KI = 80620, 53274       # K y 1/K de la 9/7, en 1/65536
 ALZAS = ((0, 29066, -1), (1, 57862, -1), (0, 3472, 1), (1, 103949, 1))
-# celda de un bloque: vecinas significativas D(3 bits) H(2) V(2), de ellas
-# negativas H(2) V(2), y lo suyo: significativa, vista, refinada, signo, módulo
-SIG, VIS, REF, SGN, MOD = 1 << 11, 1 << 12, 1 << 13, 1 << 14, 1 << 16
+# celda de un bloque: signo y módulo
+SGN, MOD = 1 << 14, 1 << 16
+# y una por cada cuatro muestras de una columna, con las de alrededor: 6 filas
+# de 3, tres bits por fila, significativas; otras tantas, de ellas negativas; y
+# de las cuatro, refinadas y ya vistas
+NEG, REF, VIS = 1 << 18, 1 << 36, 1 << 40
 P32 = 1 << 32
 
 _ESC = """
@@ -52,7 +55,7 @@ _ESC = """
  HV HN HB1 NU CB CBN CBX CBY LB NP PA PM LIN
  TA TW TH TL LOW TV THR TI TOK
  OI OC OF NCS IND PRC FB PS IRR RM ESC GXL GXH GYL GYH ROIS MBP GQ EE GG
- NS SI SP SB SL ST BPL H3 H1 TIP PAZ RAW CW2 YF KF V S CH CT TZ TM
+ NS SI SP SB SL ST BPL H3 H2 H1 TIP PAZ RAW CW2 YF KF V S CH CT TZ TM
  LV RV2 PC PL PR PE UU SS SW LO HI O OE K1 K2 G F0 F1 F2 F3 FS FT HM HX VM JX0 JX1 JY0 JY1
 """.split()
 ENTRADAS = ['JXCSP', 'JXALM']       # espacio de color del PDF; 1: solo la opacidad
@@ -99,6 +102,20 @@ def _ctx_signo(f):
     return (12 + b if a else 9 + b) * 2 + s
 
 
+def _cruz(f):
+    """De una ventana de 3 x 3: las de los lados, H, y arriba y abajo, V"""
+    return (f >> 3 & 1) + (f >> 5 & 1), (f >> 1 & 1) + (f >> 7 & 1)
+
+
+def _estado(k):
+    """Estado k del MQ: valor probable, los dos siguientes, lo que se corre A
+    si sale el improbable y, en lo alto, su intervalo"""
+    q, m, l, s = _QE[k // 2]
+    b = k % 2
+    return (b + (m * 2 + b << 1) + (l * 2 + (b ^ s) << 8)
+            + (16 - q.bit_length() << 15) + (q << 36))
+
+
 class Jpx:
     """Se emite con el emisor `e`; los datos entran y salen por la ventana de
     `imagen_bf.Imagen`.
@@ -117,12 +134,13 @@ class Jpx:
             c += n
             return a
         self.TQE = zona(94)
-        self.TSG = zona(188)
         self.CTX = zona(20)
-        self.TZC = zona(3 * 128)
-        self.TPA = zona(3 << 14)        # por pasada: contexto + 1, 0 si no toca
+        self.TZC = zona(3 * 512)        # contexto + 1, 0 si ya es significativa
+        self.TRF = zona(512)            # contexto al refinar, 0 si no lo es
+        self.TSA = zona(512)
         self.TSC = zona(256)
-        self.BLO = zona(6400)
+        self.BLO = zona(4100)
+        self.FLG = zona(3400)
         self.BUF = zona(MAX_BUF + 16)
         self.SEG = zona(MAX_SEG * 3)
         self.ARB = zona(3 * 40)
@@ -249,39 +267,19 @@ class Jpx:
             e.escribe(a, x)
         for k in range(62):
             pon(self.POT + k, 1 << k)
-        for i, (q, m, l, s) in enumerate(_QE):
-            for b in (0, 1):
-                pon(self.TQE + i * 2 + b, q << 16)
-                pon(self.TSG + i * 2 + b, m * 2 + b)
-                pon(self.TSG + 94 + i * 2 + b, l * 2 + (b ^ s))
-        for k, o in enumerate((0, 1, 3)):
-            for f in range(128):
-                pon(self.TZC + k * 128 + f, _ctx_cero(f, o))
+        for k in range(94):
+            pon(self.TQE + k, _estado(k))
+        for f in range(512):
+            h, w = _cruz(f)
+            d = (f & 1) + (f >> 2 & 1) + (f >> 6 & 1) + (f >> 8 & 1)
+            yo = f >> 4 & 1
+            for k, o in enumerate((0, 1, 3)):
+                pon(self.TZC + k * 512 + f,
+                    0 if yo else _ctx_cero(d + h * 8 + w * 32, o) + 1)
+            pon(self.TRF + f, 14 + (f != 16) if yo else 0)
+            pon(self.TSA + f, h + w * 4)
         for f in range(256):
             pon(self.TSC + f, _ctx_signo(f))
-        v.TZ = 9                            # tabla de pasadas sin hacer
-
-    def _tabla_bloque(self):
-        """TPA para la orientación v.TZ (0 LL y LH, 1 HL, 2 HH)"""
-        e = self.e
-        v = _V(e)
-        v.I = 0
-
-        def una():
-            # J: vecinas; T: significativa, vista, refinada
-            v.J = v.I % 128
-            v.T = v.I // 2048
-            v.X = e.lee(v.TZ * 128 + v.J + self.TZC) + 1
-            v.Y = 1 - v.T % 2
-            v.U = 0 < v.J
-            v.T = v.T // 2
-            e.escribe(v.I + self.TPA, v.X * v.Y * v.U)
-            e.escribe(v.I + (self.TPA + 32768), v.X * v.Y * (1 - v.T % 2))
-            v.X = v.U + 15
-            e.si(v.T // 2, lambda: setattr(v, 'X', 17))
-            e.escribe(v.I + (self.TPA + 16384), v.X * (1 - v.Y) * (1 - v.T % 2))
-            v.I = v.I + 1
-        e.mientras(v.I < 16384, una)
 
     def _pasos(self):
         e = self.e
@@ -1142,29 +1140,38 @@ class Jpx:
             """dst = bit con el contexto CX (o crudo, si RAW)"""
             v.CX = v.CX + self.CTX
             v.MS = lee(v.CX)
-            v.MQ = lee(v.MS + self.TQE)
+            v.MQ = v.MS // (1 << 20)
             v.MA = v.MA - v.MQ
             v.MD = v.MS % 2
 
-            def cambia():
-                escribe(v.CX, lee(v.MN + v.MS))
+            def dobla():
+                si(igual(v.MT, 0), bytein)
+                pon(MA=v.MA * 2, MC=v.MC * 2, MT=v.MT - 1)
 
-                def dobla():
-                    si(igual(v.MT, 0), bytein)
-                    pon(MA=v.MA * 2, MC=v.MC * 2, MT=v.MT - 1)
-                mientras(v.MA < 0x80000000, dobla)
+            def improbable():
+                pon(MN=v.MS // 256 % 128, MD=1 - v.MD)
 
             def lps():
-                si(v.MA < v.MQ, P(MN=self.TSG),
-                   P(MN=self.TSG + 94, MD=1 - v.MD))
+                si(v.MA < v.MQ, P(MN=v.MS // 2 % 128), improbable)
+                escribe(v.CX, lee(v.MN + self.TQE))
                 v.MA = v.MQ
-                cambia()
+                v.MN = v.MS // 32768 % 16
+
+                def de_golpe():
+                    v.MT = v.MT - v.MN
+                    v.MN = pot(v.MN)
+                    pon(MA=v.MA * v.MN, MC=v.MC * v.MN)
+                si(v.MT < v.MN,
+                   lambda: mientras(v.MA < 0x80000000, dobla), de_golpe)
 
             def mps():
                 v.MC = v.MC - v.MQ
-                si(v.MA < 0x80000000, lambda: (
-                    si(v.MA < v.MQ, P(MN=self.TSG + 94, MD=1 - v.MD),
-                       P(MN=self.TSG)), cambia()))
+
+                def cambia():
+                    si(v.MA < v.MQ, improbable, P(MN=v.MS // 2 % 128))
+                    escribe(v.CX, lee(v.MN + self.TQE))
+                    mientras(v.MA < 0x80000000, dobla)
+                si(v.MA < 0x80000000, cambia)
             si(v.MC < v.MQ, lps, mps)
             if dst != 'MD':
                 setattr(v, dst, v.MD)
@@ -1189,119 +1196,146 @@ class Jpx:
             v.T = donde
             escribe(v.T, lee(v.T) + x)
 
-        def nace(con_crudo, extra):
-            """Signo de la muestra PC, que pasa a significativa (V la leyó)"""
+        def nace(i, con_crudo=False):
+            """Signo de la fila i de la columna, que pasa a significativa.  Con
+            i None es la K de una columna a cero"""
             def con_contexto():
-                v.X = lee(v.V // 8 % 256 + self.TSC)
+                v.X = lee(lee(v.V // (NEG << 3 * i) % 512 + self.TSA) * 16
+                          + lee(v.V // (1 << 3 * i) % 512 + self.TSA) + self.TSC)
                 v.S = v.X % 2
                 v.CX = v.X // 2
                 mq('MD')
                 v.S = v.S + v.MD
                 si(igual(v.S, 2), P(S=0))
-            if con_crudo:
-                si(v.RAW, lambda: crudo('S'), con_contexto)
+            if i is None:
+                v.CX = 9
+                mq('S')
+                escribe(v.K * v.W + v.PE, v.H3 + v.S * SGN)
             else:
-                con_contexto()
-            escribe(v.PC, v.V + v.H3 + v.S * SGN + (SIG + extra))
-            v.S = v.S * 128 + 8
-            suma(v.PC - 1, v.S)
-            suma(v.PC + 1, v.S)
-            v.S = v.S * 4
-            suma(v.PC + v.CW2, v.S)
-            suma(v.PC + v.CW2 - 1, 1)
-            suma(v.PC + v.CW2 + 1, 1)
-            # con contexto vertical causal la franja no afecta a la de arriba
-            si(v.CT * igual(v.K, 0), lambda: None, lambda: (
-                suma(v.PC - v.CW2, v.S), suma(v.PC - v.CW2 - 1, 1),
-                suma(v.PC - v.CW2 + 1, 1)))
+                if con_crudo:
+                    si(v.RAW, lambda: crudo('S'), con_contexto)
+                else:
+                    con_contexto()
+                escribe(v.W * i + v.PE if i else v.PE, v.H3 + v.S * SGN)
+            v.S = v.S * NEG + 1
+
+            def arriba():
+                # con contexto vertical causal la franja no afecta a la de arriba
+                si(v.CT, lambda: None, lambda: (
+                    suma(v.PC - v.CW2, v.S * (1 << 16)),
+                    suma(v.PC - v.CW2 - 1, v.S * (1 << 17)),
+                    suma(v.PC - v.CW2 + 1, v.S * (1 << 15))))
+
+            def abajo():
+                suma(v.PC + v.CW2, v.S * 2)
+                suma(v.PC + v.CW2 - 1, v.S * 4)
+                suma(v.PC + v.CW2 + 1, v.S)
+            if i is None:
+                si(igual(v.K, 0), arriba)
+                si(igual(v.K, 3), abajo)
+                v.S = v.S * pot(v.K * 3)
+            elif i == 0:
+                arriba()
+            elif i == 3:
+                abajo()
+            m = 1 << 3 * (i or 0)
+            v.V = v.V + v.S * (16 * m)
+            suma(v.PC - 1, v.S * (32 * m))
+            suma(v.PC + 1, v.S * (8 * m))
 
         def reinicia():
             for k in range(19):
-                escribe(self.CTX + k, {0: 8, 17: 6, 18: 92}.get(k, 0))
+                escribe(self.CTX + k, _estado({0: 8, 17: 6, 18: 92}.get(k, 0)))
 
-        def por_franjas(cuerpo, columna=None):
-            """Cada muestra del bloque: PC su celda, K su fila en la franja"""
-            v.YF = 0
+        def por_franjas(columna):
+            """Cada columna de cuatro: V su celda, en PC, y PE su primer módulo"""
+            pon(YF=v.H, PC=v.CW2 + self.FLG + 1, PE=self.BLO)
 
             def franja():
-                v.KF = v.H - v.YF
+                v.KF = v.YF
                 si(ex(4) < v.KF, P(KF=4))
-                v.PE = (v.YF + 1) * v.CW2 + self.BLO + 1
-                v.LIN = v.PE + v.W
+                v.YF = v.YF - v.KF
+                v.LIN = v.PC + v.W
+                mientras(v.PC < v.LIN, lambda: (
+                    pon(V=lee(v.PC)), columna(),
+                    pon(PC=v.PC + 1, PE=v.PE + 1)))
+                pon(PC=v.PC + 2, PE=v.W * 3 + v.PE)
+            mientras(v.YF, franja)
 
-                def col():
-                    pon(PC=v.PE, K=0)
-                    if columna:
-                        columna()
-                    mientras(v.K < v.KF, lambda: (
-                        pon(V=lee(v.PC)),
-                        si(v.V, cuerpo) if columna is None else cuerpo(),
-                        pon(K=v.K + 1, PC=v.PC + v.CW2)))
-                    v.PE = v.PE + 1
-                mientras(v.PE < v.LIN, col)
-                v.YF = v.YF + 4
-            mientras(v.YF < v.H, franja)
+        def filas(muestra, i=0):
+            muestra(i)
+            if i < 3:
+                si(ex(i + 1) < v.KF, lambda: filas(muestra, i + 1))
+
+        def ventana(i):
+            return v.V // (1 << 3 * i) % 512 if i else v.V % 512
 
         def significancia():
-            def muestra():
-                v.CX = lee(v.V % 16384 + self.TPA)
+            def muestra(i):
+                v.CX = lee(ventana(i) + v.TZ)
 
                 def toca():
                     v.CX = v.CX - 1
                     deci('MD', True)
-                    si(v.MD, lambda: nace(True, VIS),
-                       lambda: escribe(v.PC, v.V + VIS))
-                si(v.CX, toca)
-            por_franjas(muestra)
+                    si(v.MD, lambda: nace(i, True))
+                    v.V = v.V + (VIS << i)
+                si(ex(1) < v.CX, toca)
+            por_franjas(lambda: si(v.V % NEG, lambda: (
+                filas(muestra), escribe(v.PC, v.V))))
 
         def refina():
-            def muestra():
-                v.CX = lee(v.V % 16384 + (self.TPA + 16384))
+            v.H2 = v.H1 * 2
+
+            def muestra(i):
+                v.CX = lee(ventana(i) + self.TRF)
 
                 def toca():
-                    v.CX = v.CX - 1
-                    si(v.V // REF % 2, lambda: None, P(V=v.V + REF))
+                    si(v.V // (REF << i) % 2, P(CX=16), P(V=v.V + (REF << i)))
                     deci('MD', True)
-                    si(v.MD, P(V=v.V + v.H1), P(V=v.V - v.H1))
-                    escribe(v.PC, v.V)
-                si(v.CX, toca)
-            por_franjas(muestra)
+                    v.T = v.W * i + v.PE if i else v.PE
+                    escribe(v.T, lee(v.T) + v.MD * v.H2 - v.H1)
+                si(v.CX, lambda: si(
+                    v.V // (VIS << i) % 2, lambda: None, toca))
+            por_franjas(lambda: si(v.V % NEG, lambda: (
+                filas(muestra), escribe(v.PC, v.V))))
 
         def limpieza():
-            def columna():
-                """Cuatro ceros sin vecinas van juntos"""
-                def racha():
-                    v.T = v.PC + v.CW2
-                    v.U = v.T + v.CW2
-                    v.X = lee(v.PC) + lee(v.T) + lee(v.U) + lee(v.U + v.CW2)
-                    si(v.X, lambda: None, juntos)
-
-                def juntos():
-                    v.CX = 17
-                    mq('MD')
-
-                    def alguna():
-                        v.CX = 18
-                        mq('K')
-                        v.CX = 18
-                        mq('MD')
-                        v.K = v.K * 2 + v.MD
-                        pon(PC=v.K * v.CW2 + v.PC, V=0)
-                        nace(False, 0)
-                        pon(K=v.K + 1, PC=v.PC + v.CW2)
-                    si(v.MD, alguna, P(K=4))
-                si(igual(v.KF, 4), racha)
-
-            def muestra():
-                v.CX = lee(v.V % 16384 + (self.TPA + 32768))
+            def muestra(i):
+                v.CX = lee(ventana(i) + v.TZ)
 
                 def toca():
                     v.CX = v.CX - 1
                     mq('MD')
-                    si(v.MD, lambda: nace(False, 0))
-                si(v.CX, toca, lambda: si(
-                    v.V // VIS % 2, lambda: escribe(v.PC, v.V - VIS)))
-            por_franjas(muestra, columna)
+                    si(v.MD, lambda: nace(i))
+                si(v.CX, lambda: si(
+                    v.V // (VIS << i) % 2, lambda: None, toca))
+
+            def resto():
+                filas(muestra)
+                escribe(v.PC, v.V % VIS)
+
+            def juntos():
+                """Cuatro ceros sin vecinas van juntos"""
+                v.CX = 17
+                mq('MD')
+
+                def alguna():
+                    v.CX = 18
+                    mq('K')
+                    v.CX = 18
+                    mq('MD')
+                    v.K = v.K * 2 + v.MD
+                    nace(None)
+                    # las de antes, como si ya estuvieran vistas
+                    v.V = v.V + (pot(v.K) - 1) * VIS
+                v.K = 4
+                si(v.MD, alguna)
+
+            def columna():
+                v.K = 0
+                si(igual(v.KF, 4) * igual(v.V, 0), juntos)
+                si(v.K < 4, resto)
+            por_franjas(columna)
             pon(I=v.ST // 32 % 2 * 4)
             mientras(v.I, lambda: (pon(CX=18), mq('MD'), pon(I=v.I - 1)))
 
@@ -1332,7 +1366,8 @@ class Jpx:
         def ebcot():
             """El bloque W x H, desde el plano BPL (+1), en BLO"""
             v.CW2 = v.W + 2
-            rellena(self.BLO, v.CW2 * (v.H + 2))
+            rellena(self.BLO, v.W * v.H)
+            rellena(self.FLG, ((v.H + 3) // 4 + 2) * v.CW2)
             reinicia()
             pon(TIP=2, PAZ=0, SI=self.SEG, CT=v.ST // 8 % 2)
 
@@ -1362,7 +1397,7 @@ class Jpx:
 
         def vuelca():
             """De BLO a su sitio en A: PC el primero, paso SS, filas SW"""
-            v.I = v.CW2 + self.BLO + 1
+            v.I = self.BLO
             v.J = v.H
 
             def fila():
@@ -1382,7 +1417,7 @@ class Jpx:
                     si(ex(MOD - 1) < v.V, hay)
                     pon(X=v.X - 1, PE=v.PE + v.SS, I=v.I + 1)
                 mientras(v.X, una)
-                pon(J=v.J - 1, PC=v.PC + v.SW, I=v.I + 2)
+                pon(J=v.J - 1, PC=v.PC + v.SW)
             mientras(v.J, fila)
 
         def ganancias():
@@ -1456,9 +1491,7 @@ class Jpx:
                 si(v.R, P(ESC=v.ESC * v.GXL // 65536 * v.GYL // 65536))
 
             def orienta():
-                v.X = igual(v.BN, 1) + igual(v.BN, 3) * 2
-                si(igual(v.X, v.TZ), lambda: None, lambda: (
-                    pon(TZ=v.X), self._tabla_bloque()))
+                v.TZ = (igual(v.BN, 1) + igual(v.BN, 3) * 2) * 512 + self.TZC
 
             def distrito():
                 v.T = v.QA + v.BI
@@ -1538,23 +1571,30 @@ class Jpx:
             mientras(v.PC < v.PE, una)
             si(igual(v.PC, v.PE), lambda: alza(k, v.LV * 2, signo))
 
-        def vertical(par, k, signo):
-            """Todas las filas de una paridad: PL la primera, filas SW"""
-            constantes(k)
-            v.UU = v.LO + (v.LO + par) % 2
+        def vertical(alzas):
+            """Todas las filas, PL la primera y a SW: la alza i va i filas por
+            detrás de la primera, así basta una pasada con unas pocas a mano"""
+            v.UU = v.LO // 2 * 2
 
-            def fila():
-                v.PC = (v.UU - v.LO) * v.SW + v.PL
-                si(v.UU + 1 < v.HI, P(PR=v.PC + v.SW), P(PR=v.PC - v.SW))
-                si(v.LO < v.UU, P(LV=v.PC - v.SW), P(LV=v.PC + v.SW))
-                v.N = v.O
+            def alza_fila(i, k, signo):
+                constantes(k)
+                v.X = v.UU - i
+                v.PC = (v.X - v.LO) * v.SW + v.PL
+                si(v.X + 1 < v.HI, P(PR=v.PC + v.SW), P(PR=v.PC - v.SW))
+                si(v.LO < v.X, P(LV=v.PC - v.SW), P(LV=v.PC + v.SW))
+                v.N = v.PC + v.O
 
                 def una():
                     alza(k, lee(v.LV) + lee(v.PR), signo)
-                    pon(PC=v.PC + v.SS, LV=v.LV + v.SS, PR=v.PR + v.SS, N=v.N - 1)
-                mientras(v.N, una)
+                    pon(PC=v.PC + v.SS, LV=v.LV + v.SS, PR=v.PR + v.SS)
+                mientras(v.PC < v.N, una)
+
+            def pareja():
+                for i, (_, k, signo) in enumerate(alzas):
+                    si((v.LO + i <= v.UU) * (v.UU < v.HI + i),
+                       lambda i=i, k=k, s=signo: alza_fila(i, k, s))
                 v.UU = v.UU + 2
-            mientras(v.UU < v.HI, fila)
+            mientras(v.UU < v.HI + (len(alzas) - 1), pareja)
 
         def solo_una(n):
             """Una muestra sola en su eje: si es impar vale la mitad"""
@@ -1589,13 +1629,13 @@ class Jpx:
                     mientras(v.J < v.Y1, fila)
 
                 def columnas():
-                    pon(LO=v.Y0, HI=v.Y1, O=v.X1 - v.X0, PL=v.HV)
+                    pon(LO=v.Y0, HI=v.Y1, O=(v.X1 - v.X0) * v.SS, PL=v.HV)
 
                     def pasa():
-                        si(v.IRR, lambda: [vertical(*a) for a in ALZAS],
-                           lambda: (vertical(0, 0, -1), vertical(1, 0, 1)))
+                        si(v.IRR, lambda: vertical(ALZAS),
+                           lambda: vertical(((0, 0, -1), (1, 0, 1))))
                     si(igual(v.LO + 1, v.HI), lambda: (
-                        pon(OE=v.SS), solo_una(v.O)), pasa)
+                        pon(OE=v.SS), solo_una(v.X1 - v.X0)), pasa)
                 si((v.X0 < v.X1) * (v.Y0 < v.Y1), lambda: (filas(), columnas()))
             mientras(v.R < v.RM, nivel)
 

@@ -28,6 +28,7 @@ CELDAS = ['HJ' + n for n in (
 CELDAS += ['HJRELLENO'] * (len(CELDAS) % 2)
 
 MAX_HIJOS = 1024
+HERMANAS = 1 << 14
 FICHA = 4
 
 
@@ -43,7 +44,8 @@ class Hojas:
     """`base`: celdas a cero, que `limpia` deja otra vez a cero."""
 
     def __init__(self, e, base, celdas, objetos, tipo, valor, nuevo,
-                 texto, numeros, sitios):
+                 texto, numeros, sitios, hermanas):
+        self.hermanas = hermanas
         self.e, self.NOD, self.objetos = e, base, objetos
         self.LIS = base + objetos
         self.tope = celdas - objetos - FICHA - MAX_HIJOS - 8
@@ -159,6 +161,18 @@ class Hojas:
     def _mayor(self, n):
         e = self.e
         e.si(e.HJMX < n, lambda: e.pon('HJMX', n))
+
+    # --- lo que valen los hijos por los que se pasa de largo ---
+    def sabe(self):
+        """HJX = lo apuntado del objeto HJN, 0 si nada"""
+        e = self.e
+        e.pon('HJQ', e.lee(e.HJN % HERMANAS + self.hermanas))
+        e.pon('HJX', e.HJQ // (1 << 32) * igual(e.HJQ % (1 << 32), e.HJN))
+
+    def aprende(self):
+        e = self.e
+        e.pon('HJQ', e.HJN % HERMANAS + self.hermanas)
+        e.si(e.HJX < 1 << 31, lambda: e.escribe(e.HJQ, e.HJX * (1 << 32) + e.HJN))
 
     def limpia(self):
         e = self.e

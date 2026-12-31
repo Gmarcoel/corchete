@@ -38,12 +38,14 @@ ARBOL = ORDENADOS + 288
 
 
 class Infla:
+    VENTANA = VENTANA
+
     def __init__(self, e, base, pdf, salida):
         """`base`, `pdf` y `salida` son índices de la arena."""
         self.e, self.pdf, self.salida = e, pdf, salida
         for nombre, n in (('LL', ARBOL), ('DD', ARBOL), ('LENS', 320),
                           ('SIG', 16), ('OFF', 16), ('POT', 64), ('ORD', 19),
-                          ('ELL', 288), ('ED', 32), ('VEN', VENTANA),
+                          ('ELL', 288), ('ED', 32), ('VEN', self.VENTANA),
                           ('SALVA', len(ESTADO))):
             setattr(self, nombre, base)
             base += n

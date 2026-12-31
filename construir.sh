@@ -80,7 +80,7 @@ make -s -C "$BUILD" -j"$JOBS" CC="$CC" CFLAGS="$CFLAGS" \
 
 log "compilando el host"
 # shellcheck disable=SC2086
-"$CC" $HOST_CFLAGS -o lector-fast host.c
+"$CC" $HOST_CFLAGS -pthread -o lector-fast host.c
 
 log "listo: ./lector-fast (host) y ./lector_fast (motor)"
 echo "prueba: ./lector-fast documento.pdf 1000 salida 1"

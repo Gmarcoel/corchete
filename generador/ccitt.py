@@ -107,6 +107,7 @@ CELDAS = ['FX' + n for n in (
     # lo que pone quien llama: entrada, octetos, ancho, filas, K = 0, K > 0,
     # /BlackIs1, /EncodedByteAlign, /EndOfLine y dónde dejarlo
     'IN', 'LE', 'CO', 'FI', 'K0', 'KP', 'NG', 'AL', 'EL', 'SA',
+    'MA',                       # lo que llevan de más los octetos de entrada
     'OT',                       # octetos que han salido, de filas enteras
     'AC', 'AV', 'FN', 'P', 'E', 'I', 'J', 'N', 'T', 'VA', 'UD', 'LA', 'LB',
     'A', 'ST', 'BT', 'NE', 'IB', 'X', 'M', 'R', 'K', 'WR', 'OB', 'NB')]
@@ -166,7 +167,7 @@ class Fax:
         def octeto():
             e.pon('FXAC', e.FXAC * 256)
             e.si(e.FXLE, lambda: (
-                e.pon('FXAC', e.FXAC + e.lee(e.FXIN + self.pdf) - 1),
+                e.pon('FXAC', e.FXAC + e.lee(e.FXIN + self.pdf) - e.FXMA),
                 e.pon('FXIN', e.FXIN + 1), e.pon('FXLE', e.FXLE - 1)),
                 lambda: e.pon('FXFN', e.FXFN + 8))
             e.pon('FXAV', e.FXAV + 8)

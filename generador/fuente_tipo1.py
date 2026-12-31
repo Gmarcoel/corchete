@@ -370,6 +370,8 @@ def emitir_preparar(e, xor_log, base_std_log):
                         escribe(e, p2, clave)
                     e.if_nonzero(f, dentro)
                 es(tok, b'put', put)
+                # tras su `def`, los `put` de los procedimientos ya no son suyos
+                es(tok, b'def', lambda: e.clear(en_enc))
             e.if_nonzero(en_enc, codificacion)
             _pon(e, L['TX30'], L['TX29'])
             e.clear(L['TX30'])
@@ -679,9 +681,9 @@ def _matriz(e, pos):
     e.if_nonzero(a, hay)
 
 
-def matriz_cff(e, ini):
+def matriz_cff(e, ini, mil=False):
     """Lo mismo con los operandos de un DICT de CFF: los pone en letra detrás
-    de la fuente, que ahí hay sitio, y los lee de ahí."""
+    de la fuente, que ahí hay sitio, y los lee de ahí.  Con `mil`, entre mil."""
     b, L = e.b, e.L
     pos, dst, ch, quedan, f, alto, bajo, t, esc = (L['TW%d' % i]
                                                    for i in range(35, 44))
@@ -728,6 +730,8 @@ def matriz_cff(e, ini):
                 alto, lambda: (e.sub(ch, 91), escribe(e, dst, ch),
                                e.add(dst, 1)))))))
         b.while_(esc, real)
+        for v in b'E-3' if mil else b'':
+            pon(v)
         pon(32)
     b.while_(quedan, operando)
     _pon(e, L['FF_LIBRE'], pos)

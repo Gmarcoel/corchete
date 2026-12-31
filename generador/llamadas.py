@@ -25,7 +25,7 @@ FIJAS = ('CORRE',   # 1: marcha normal
          'SALE',    # 1: saliendo de los bloques para que se atienda
          'PARADO',  # VUELVE o SALE
          'GUARDA', 'T', 'U', 'Z', 'AQUI', 'IBA', 'TURNO')
-MARCOS = 8         # el principal y los subprogramas
+MARCOS = 11        # el principal y los subprogramas
 CELDAS = 1 + MARCOS * (len(FIJAS) + MARCOS + 2 * HONDO)
 
 

@@ -16,6 +16,11 @@ guardaron al pintarlo (`apunta`).  Cualquier otra orden los olvida, salvo las
 que cambian un color RGB de relleno por otro: `rg`, y `/DeviceRGB cs` con su
 `sc` o `scn`, que dejan lo mismo.
 
+De las demás órdenes se leen aquí los operandos y se dejan apilados; si la orden
+es de dos letras, se salta la primera cuando no hace nada por sí sola.  Al bucle
+le queda la última letra.  Las cadenas se copian enteras a su sitio.  Dentro del
+array de un `TJ` se para en cada número y en cada cadena, que hay que atenderlos.
+
 Vive en el pintor.  Las cuentas de los puntos son las de geometria.py, con los
 mismos nombres detrás de un prefijo.
 """
@@ -34,6 +39,7 @@ DEL_TRAZO = ['TR', 'TG', 'TB', 'TA', 'REMATE', 'UNION', 'INGLETE', 'ANCHO',
 G = 'RG_'
 
 CELDAS = [P + n for n in PROPIAS] + [
+    'RO%d%s' % (i, c) for i in range(6) for c in 'SM'] + [
     G + n for n in COMUN + DEL_RELLENO + DEL_TRAZO] + [
     'RPP', 'RPQ',               # valen el último relleno y el último trazo
     'RPZ', 'RPY',               # toca pintar: 1 relleno, 2 trazo; ya se pintó
@@ -45,7 +51,19 @@ CELDAS = [P + n for n in PROPIAS] + [
     'RPI', 'RPC', 'RPD',        # cursor, octeto y el siguiente
     'FYN', 'FYO', 'FYD', 'FYL', 'FYQ',     # formularios ya en la cinta: ver `Abiertos`
     'RPV', 'RPO', 'RPK', 'RPH',  # sigue, operandos, orden, el número lleva cifras
+    'RPT',                      # dónde empieza lo que se está leyendo
+    'RPU',                      # entra: a media palabra, solo vale un blanco
+    'RPA', 'RPX',               # entra: en el array de un TJ, dentro de BT
+    'RPJ', 'RPM',               # entra: sitio de las cadenas y cuántas caben
+    'RPS', 'RPG',               # sale: octetos de la cadena + 1; hubo una orden
+    'RPB1', 'RPB2',             # sale: los dos octetos de antes
+    'RPE0', 'RPE1', 'RPE2',     # la orden, letra a letra
 ]
+
+BLANCOS = (0, 9, 10, 12, 13, 32)
+# órdenes cuya primera letra no hace nada hasta que llega la segunda
+DOBLES = ('Tm Td TD Tc Tw Tz TL Tr Ts Tf T* Tj TJ cm rg RG gs cs CS sc SC sh ET '
+          'Do').split()
 
 
 class _Renombra:
@@ -123,7 +141,103 @@ class Rapido:
         # sin cifras, con signo o punto pegados detrás, o de más
         for k in (43, 45, 46):
             e.si(igual(e.RPC, k), lambda: e.pon('RPH', 0))
-        e.si((1 - e.RPH) + (6 < e.RPO), self._para)
+        # al final de lo que hay puede faltarle un trozo
+        e.si(igual(e.RPC, 256), lambda: e.pon('RPH', 0))
+        e.si(1 - e.RPH, lambda: (self._quita(), self._para()),
+             lambda: e.si(e.RPA, lambda: (e.pon('RPT', e.RPI), self._para())))
+
+    def _es_blanco(self, c, d):
+        e = self.e
+        e.pon(d, 0)
+        for k in BLANCOS:
+            e.si(igual(getattr(e, c), k), lambda: e.pon(d, 1))
+
+    def _prefijo(self):
+        """Una orden de otros: se salta lo que no hace nada por sí solo"""
+        e = self.e
+
+        def mira():
+            for i in range(3):
+                e.pon('RPE%d' % i, e.lee(e.RPB + e.RPT + i))
+            self._es_blanco('RPE2', 'RPD')
+            e.pon('RPK', 0)
+            for a in dict.fromkeys(x[0] for x in DOBLES):
+                def con(a=a):
+                    for x in DOBLES:
+                        if x[0] == a:
+                            e.si(igual(e.RPE1, ord(x[1])),
+                                 lambda: e.pon('RPK', 1))
+                e.si(igual(e.RPE0, ord(a)), con)
+            e.si(e.RPD * e.RPK, lambda: (
+                e.pon('RPB1', e.RPE0), e.pon('RPT', e.RPT + 1),
+                e.pon('RPI', e.RPT)))
+        e.si(e.RPT + 2 < e.RPN, mira)
+
+    def _cadena(self):
+        """Entre paréntesis, tal cual; con algo raro la lee el otro"""
+        e = self.e
+        e.pon('RPD', 0)
+        e.pon('RPK', 1)
+        self._avanza()
+
+        def guarda():
+            e.si(e.RPD < e.RPM,
+                 lambda: (e.escribe(e.RPJ + e.RPD, e.RPC),
+                          e.pon('RPD', e.RPD + 1), self._avanza()),
+                 lambda: (e.pon('RPK', 0), e.pon('RPC', 0)))
+
+        def otro():
+            def barra():
+                self._avanza()
+                e.pon('RPK', igual(e.RPC, 40) + igual(e.RPC, 41)
+                      + igual(e.RPC, 92))
+                e.si(e.RPK, guarda)
+            e.si(igual(e.RPC, 92), barra, lambda: e.si(
+                igual(e.RPC, 40) + igual(e.RPC, 41) + igual(e.RPC, 256),
+                lambda: e.pon('RPK', 0), guarda))
+        e.mientras(e.RPK, otro)
+        self._cierra(41)
+
+    def _cifra_hexa(self):
+        """RPH = lo que vale el octeto, o 16"""
+        e = self.e
+        e.pon('RPH', 16)
+        e.si((47 < e.RPC) * (e.RPC < 58), lambda: e.pon('RPH', e.RPC - 48))
+        e.si((64 < e.RPC) * (e.RPC < 71), lambda: e.pon('RPH', e.RPC - 55))
+        e.si((96 < e.RPC) * (e.RPC < 103), lambda: e.pon('RPH', e.RPC - 87))
+
+    def _hexa(self):
+        e = self.e
+        e.pon('RPD', 0)
+        e.pon('RPK', 1)
+        self._avanza()
+
+        def par():
+            self._cifra_hexa()
+
+            def segunda():
+                e.pon('RPE0', e.RPH)
+                self._avanza()
+                self._cifra_hexa()
+                e.si((e.RPH < 16) * (e.RPD < e.RPM), lambda: (
+                    e.escribe(e.RPJ + e.RPD, e.RPE0 * 16 + e.RPH),
+                    e.pon('RPD', e.RPD + 1), self._avanza()),
+                    # un número impar de cifras, o un blanco en medio
+                    lambda: (e.pon('RPK', 0), e.pon('RPC', 0)))
+            e.si(e.RPH < 16, segunda, lambda: e.pon('RPK', 0))
+        e.mientras(e.RPK, par)
+        self._cierra(62)
+
+    def _cierra(self, k):
+        """La cadena vale si ha acabado con su cierre y algo la sigue"""
+        e = self.e
+        e.pon('RPK', igual(e.RPC, k))
+        e.si(e.RPK, self._avanza)
+        e.si(e.RPK * (e.RPC < 256),
+             lambda: (e.pon('RPS', e.RPD + 1),
+                      e.si(e.RPA, lambda: (e.pon('RPT', e.RPI),
+                                           self._para()))),
+             self._para)
 
     def _orden(self):
         """Una letra: RPK = la orden, si es de camino y está completa"""
@@ -196,8 +310,9 @@ class Rapido:
         e.si(e.RPK, mira)
 
         def hace():
-            e.pon('RPL', e.RPI)
+            e.pon('RPT', e.RPI)
             e.pon('RPO', 0)
+            e.pon('RPG', 1)
             e.si(9 < e.RPK, pinta_de, lambda: e.si(
                 7 < e.RPK, lambda: (e.pon('RPZ', e.RPK - 7), self._para()),
                 camino))
@@ -232,7 +347,8 @@ class Rapido:
             e.si(5 < e.RPK, dos)
             e.pon('OP', e.RPK)
             self.pin.orden()
-        e.si(e.RPK, hace, self._para)
+            e.si(e.VPIDE, self._para)
+        e.si(e.RPK, hace, lambda: (self._para(), self._prefijo()))
 
     def _copia(self, nombres, guarda):
         for n in nombres:
@@ -262,8 +378,10 @@ class Rapido:
 
     def corre(self):
         e = self.e
-        for n in ('RPI', 'RPL', 'RPO', 'RPY', 'RPW'):
+        for n in ('RPI', 'RPT', 'RPO', 'RPY', 'RPW', 'RPS', 'RPG'):
             e.pon(n, 0)
+        for n in ('RPB1', 'RPB2'):
+            e.pon(n, 32)
         e.pon('RPR', 1)
 
         def pasada():
@@ -273,7 +391,10 @@ class Rapido:
             e.si(e.RPZ, self._repite)
         e.mientras(e.RPR, pasada)
         # el que no se entendió también se salta: hasta ahí no se vuelve a probar
+        e.pon('RPL', e.RPT)
         e.pon('RPF', e.RPI + 1 - e.RPL)
+        e.si(e.RPA * (e.RPO + e.RPS), lambda: e.pon('RPF', 0))
+        e.pon('RPR', e.RPO)
         self._devuelve()
 
     def _lee(self):
@@ -281,7 +402,13 @@ class Rapido:
         e.pon('RPV', 1)
         self._octeto()
 
+        def entra():
+            self._es_blanco('RPC', 'RPV')
+            e.pon('RPU', 0)
+        e.si(e.RPU, entra)
+
         def reparte():
+            e.pon('RPT', e.RPI)
             e.pon('RPD', (47 < e.RPC) * (e.RPC < 58) + igual(e.RPC, 43)
                   + igual(e.RPC, 45) + igual(e.RPC, 46))
 
@@ -291,7 +418,13 @@ class Rapido:
                     e.si(igual(e.RPC, k), lambda: e.pon('RPD', 1))
 
                 def no_blanco():
-                    e.si(igual(e.RPC, 37), comentario, self._orden)
+                    e.si(igual(e.RPC, 40) * e.RPX, self._cadena,
+                         lambda: e.si(igual(e.RPC, 60) * e.RPX, self._hexa,
+                                      sin_cadena))
+
+                def sin_cadena():
+                    e.si(e.RPA, self._para, lambda: e.si(
+                        igual(e.RPC, 37), comentario, self._orden))
                 e.si(e.RPD, self._avanza, no_blanco)
 
             def comentario():
@@ -300,7 +433,8 @@ class Rapido:
                     self._avanza(),
                     e.pon('RPD', (e.RPC < 256) * (1 - igual(e.RPC, 10))
                           * (1 - igual(e.RPC, 13)))))
-            e.si(e.RPD, self._numero, otra_cosa)
+            e.si(e.RPD, lambda: e.si(e.RPO < 6, self._numero, self._para),
+                 otra_cosa)
             e.si(igual(e.RPC, 256), self._para)
         e.mientras(e.RPV, reparte)
 
@@ -309,13 +443,31 @@ class Rapido:
 
         # la pila, como estaba antes de los operandos que se van a releer: una
         # orden a la que le falte alguno usa los de la anterior
-        def quita():
-            for i in range(5):
-                for c in 'SM':
-                    self.g.e.pon('OP%d%s' % (i, c),
-                                 getattr(self.g.e, 'OP%d%s' % (i + 1, c)))
-            e.pon('RPO', e.RPO - 1)
-        e.mientras(e.RPO, quita)
+        for i in range(6):
+            for c in 'SM':
+                e.pon('RO%d%s' % (i, c), getattr(self.g.e, 'OP%d%s' % (i, c)))
+        e.mientras(e.RPO, self._quita)
+
+    def _quita(self):
+        e = self.e
+        for i in range(5):
+            for c in 'SM':
+                self.g.e.pon('OP%d%s' % (i, c),
+                             getattr(self.g.e, 'OP%d%s' % (i + 1, c)))
+        e.pon('RPO', e.RPO - 1)
+
+    def saca(self):
+        """El siguiente operando apilado, del más viejo al último: RPE0 y RPE1
+        son su signo y su magnitud; RPE2 y RPH, su parte entera y su centésima"""
+        e = self.e
+        e.pon('RPR', e.RPR - 1)
+        for i in range(6):
+            e.si(igual(e.RPR, i), lambda i=i: (
+                e.pon('RPE0', getattr(e, 'RO%dS' % i)),
+                e.pon('RPE1', getattr(e, 'RO%dM' % i))))
+        e.pon('RPE2', e.RPE1 // UNO)
+        e.pon('RPH', e.RPE1 // (UNO // 100) % 100)
+        e.si(9999999 < e.RPE2, lambda: e.pon('RPE2', 9999999))
 
 
 class Abiertos:

@@ -696,11 +696,7 @@ def empujar_ctm_defecto(b, ctm_strips):
         def guarda(k=k):
             _def_copia_tiras(b, DEF_STACK[k], DEF_CTM)
         _if(b, W_PA[60], guarda)
-    b.clear(W_PA[61]); b.add(W_PA[61], MAX_DEF_STACK)
-    _lt_u(b, d, W_PA[61], W_PA[62], W_PA[56:60])
-    def inc():
-        b.add(d, 1)
-    _if(b, W_PA[62], inc)
+    b.add(d, 1)         # los que no caben también cuentan
     _def_copia_tiras(b, DEF_CTM, ctm_strips)
 
 

@@ -89,6 +89,7 @@ normaliza el cero con `normalizar_signo`. `a_pixel` convierte la tira fija a
 píxel con el mismo muestreo central que `row_of_fixed` del lector actual.
 """
 
+import indice
 from decimal import Decimal, ROUND_HALF_UP
 
 BASE = 10
@@ -980,25 +981,23 @@ def _numero_a_tira_desde(b, num, dest, inicio, d, work):
     base = work + _W_BASE
     flag = work + _W_F0
     less = work + _W_F1
+    ceros = [work + k for k in range(_W_F2, _W_F9)]
+    for x in ceros:
+        b.clear(x)
+    b.clear(less)
     b.clear(t)
     _cp(b, num, t, work)
     for idx in range(inicio, d):
-        b.clear(q)
+        # q = t // 10 y t = el resto
         b.clear(flag)
-        b.set(flag, 1)
-
-        def paso():
-            b.clear(flag)
-            _lt(b, t, base, less, work)
-
-            def ge():
-                b.sub(t, 10)
-                b.add(q, 1)
-                b.set(flag, 1)
-
-            _if_zero(b, less, ge, work)
-
-        b.while_(flag, paso)
+        indice.div_u(b, b._ancla_arit({t, base, q, less, *ceros}, flag),
+                     t, base, q, ceros)
+        for _ in range(10):
+            _cp(b, q, less, work)
+        b.clear(work + _W_TMP)
+        b.clear(work + _W_SCR)
+        b.sub_cell(t, less, work + _W_TMP, work + _W_SCR)
+        b.clear(less)
         _cp(b, t, dest + 1 + idx, work)
         b.clear(t)
         _cp(b, q, t, work)

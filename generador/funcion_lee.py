@@ -31,7 +31,7 @@ TOTAL = CUPO_SOMBRA + lotes_bf.TOTAL    # y sus tiras
 (NUM, NOMBRE, PALABRA, CADENA, ABRE, CIERRA, ABRE_D, CIERRA_D, FIN,
  REF) = range(1, 11)
 (FUNCION, NUMEROS, HIJAS, LISTA, ESPACIO, CUENTA, VALORES, TABLA,
- DATOS) = range(1, 10)
+ DATOS, PERFIL) = range(1, 11)
 
 FAMILIAS = {
     fb.GRIS: ('DeviceGray', 'G'), fb.RGB: ('DeviceRGB', 'RGB'),
@@ -53,7 +53,8 @@ NOMBRES = fb.NOMBRES + (
     + ['FSLIS', 'FSESP', 'FSVA', 'FSUL', 'FSMO']
     + ['FSD%d' % i for i in range(6)]        # /Decode de los colores
     # imagen: espacio, componentes, valor máximo, muestras, índice y color
-    + ['FG' + s for s in 'ENMKIC'])
+    + ['FG' + s for s in 'ENMKIC']
+    + ['FNSM'])                             # el color no deja marca
 if len(NOMBRES) % 2:
     NOMBRES.append('FLPAR')
 
@@ -160,7 +161,8 @@ class Lectura(fb.Funciones):
                 e.pon(n, e.lee(e.FVL + i))
             e.pon('FLTAB', 0)
             e.pon('FVS', 0)
-            e.si(igual(e.FPC, DATOS), datos, self._lee_en(e.FPQ))
+            e.si(igual(e.FPC, DATOS), datos, lambda: e.si(
+                igual(e.FPC, PERFIL), self.perfil, self._lee_en(e.FPQ)))
 
             def tabla():
                 e.pon('FLTAB', 1)
@@ -204,7 +206,8 @@ class Lectura(fb.Funciones):
         e.pon('FVK', e.FLPI)
 
         def stream():
-            e.si(1 - e.FLTAB, self.cierra_datos)
+            e.si(igual(e.FLTAB, 0), self.cierra_datos)
+            e.si(igual(e.FLTAB, 2), self.cierra_perfil)
             self._sigue()
         e.si(igual(e.FVK, 1), self._byte, lambda: e.si(
             igual(e.FVK, 2),
@@ -212,7 +215,8 @@ class Lectura(fb.Funciones):
 
     def octeto_leido(self):
         e = self.e
-        e.si(e.FLTAB, self.tabla, self.octeto)
+        e.si(igual(e.FLTAB, 2), self.octeto_perfil,
+             lambda: e.si(e.FLTAB, self.tabla, self.octeto))
 
     # --- palabras ---
     # FTS: 0 entre palabras, 1 nombre, 2 número, 3 cadena, 4 `<`, 5 `>`,
@@ -509,7 +513,10 @@ class Lectura(fb.Funciones):
             self._nodo()
             e.escribe(e.FPA, e.FNND)
             # la última: la clase de función se sabe por sus claves
-            e.si(e.FPB, lambda: self._tarea(DATOS, e.FVP, e.FNND))
+            e.si(igual(e.FPB, 1), lambda: self._tarea(DATOS, e.FVP, e.FNND))
+            # el de un perfil lo pide luego `perfil`
+            e.si(igual(e.FPB, 2), lambda: e.escribe(
+                e.FNND + 2 * fb.DATOS, e.FVP))
             self._cada(clave, paso=2)
         e.si(igual(e.FVC, ABRE_D), haz)
 
@@ -604,12 +611,16 @@ class Lectura(fb.Funciones):
             self._tarea(TABLA, self._elem(3, 2), e.FPA, e.FTV)
 
         def tinta():
+            e.escribe(e.FPA + 3, igual(self._elem(1, 0), NOMBRE)
+                      * igual(self._elem(1, 1), resumen('None')))
             base(2)
             dicc(3, 1)
             e.si(1 - igual(self._elem(1, 0), NOMBRE), lambda: self._tarea(
                 CUENTA, self._elem(1, 2), e.FPA))
-        for k in (fb.ICC, fb.LAB, fb.CALRGB, fb.CALGRIS):
+        for k in (fb.LAB, fb.CALRGB, fb.CALGRIS):
             e.si(igual(e.FVK, k), lambda: dicc(1, 0))
+        e.si(igual(e.FVK, fb.ICC),
+             lambda: (self._tarea(PERFIL, 0, e.FPA), dicc(1, 2)))
         e.si(igual(e.FVK, fb.INDEXADO), indexado)
         e.si(igual(e.FVK, fb.TINTA), tinta)
         e.si(igual(e.FVK, fb.PATRON) * (ex(1) < e.FVN), lambda: base(1))
@@ -665,7 +676,9 @@ class Lectura(fb.Funciones):
 
     def color(self):
         """Las entradas en el espacio FNESP -> FKR, FKG, FKB"""
-        self.e.pon('FNLIS', 0)
+        e = self.e
+        e.pon('FNLIS', 0)
+        e.pon('FNSM', igual(e.lee(e.FNESP), fb.TINTA) * e.lee(e.FNESP + 3))
         self.resuelve()
 
     def sombra(self):

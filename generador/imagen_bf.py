@@ -11,6 +11,8 @@ rellena FUENTE y vuelve a ejecutar `corre` mientras IMPIDE valga 1.
 
 Todo es sin signo: lo que puede bajar de cero lleva un sesgo conocido.
 """
+import perfiles
+import tintas
 from puro import ex, igual
 
 MAX_FILA = 262_144          # muestras y octetos por fila
@@ -24,7 +26,15 @@ MAX_BLOQUES = 24            # bloques de un MCU
 S1, S2 = 1 << 21, 1 << 42   # carriles de verde y azul en las sumas
 P32, P48 = 1 << 32, 1 << 48
 N1, N2 = 1 << 11, 1 << 4    # los dos niveles de las tablas de Flate
-P17, P34 = 1 << 17, 1 << 34
+P17, P34, P36 = 1 << 17, 1 << 34, 1 << 36
+# Tabla de Huffman del JPEG: por los 12 bits que vienen, el código; por los mismos,
+# lo que ya se sabe que sale de ellos (0 = aún no se ha mirado, 1 = no cabe nada
+# entero); y por 16, los códigos más largos
+HUF12 = 4096
+PASO_HUF = 2 * HUF12 + 65536
+UNO_K = 1 << 32             # sesgo de un coeficiente antes de toparlo
+P31, P52 = 1 << 31, 1 << 52
+FIN_B = 128                 # avance de un fin de bloque
 CERO4 = 0x8000800080008000  # cuatro coeficientes a cero
 DEC_UNO = 10 ** 8           # el 1 de /Decode, y el sesgo de sus valores
 DEC_CERO = 1 << 40
@@ -32,6 +42,8 @@ UNO = 1 << 28               # lado de la imagen en las coordenadas inversas
 SESGO_U = 1 << 60
 PRED = 1 << 20              # sesgo del predictor DC
 CACHE = 65_521              # colores generales recordados: clave y color
+SITIO = ['%s%d' % (c, k) for c in 'XY' for k in range(3)]
+MUCHO = 16                  # muestras por píxel desde las que se hace la media justa
 COLORES = 1_000_000         # exactos; los demás, de cuatro en cuatro niveles
 
 CAJA = ('CX0', 'CY0', 'CX1', 'CY1')
@@ -52,7 +64,9 @@ ENTRADAS = [
     'IMCT',                                 # /ColorTransform + 1 (0 = no hay)
     'IMPASO',                               # 0 imagen, 1 su máscara
     'IMGEN',                                # el color lo da `funcion_lee`
+    'IMPF',                                 # tablas de su perfil (perfiles.py)
     'IMGC',                                 # y es este: R + S1 G + S2 B
+    'IMMAT', 'IMMR', 'IMMG', 'IMMAZ',       # hay /Matte, y su color
     'IMZ',                                  # máscara que se pinta con un patrón
     # lo que sale no es una imagen, sino un xref stream: anchos de los campos,
     # lo que ocupa una entrada, tramos de /Index y lo que se suma al tipo
@@ -76,8 +90,8 @@ INTERNAS = [
     'IMLN0', 'IMMAX', 'IMR', 'IMBIT', 'IMHL', 'IMHD',
     'IMPW', 'IMPREV', 'IMNEXT', 'IMEAR',
     'IMFX', 'IMFY', 'IMDW', 'IMDH', 'IMALM', 'IMMXV', 'IMRN', 'IMREPS', 'IMCNT',
-    'IMQP', 'IMD', 'IMNX', 'IMACU', 'IMOP', 'IMNN', 'IMYCC', 'IMFILY', 'IMID',
-    'IMCR', 'IMCG', 'IMCB', 'IMCK',
+    'IMQP', 'IMD', 'IMNX', 'IMACU', 'IMOP', 'IMNN', 'IMYCC', 'IMYK', 'IMFILY', 'IMID',
+    'IMCR', 'IMCG', 'IMCB', 'IMCK', *('IMTP%d' % k for k in range(6)),
     'IMPXU', 'IMPXV', 'IMEXU', 'IMEXV', 'IMESC',
     # almacenes: imagen y máscara
     'IMAW', 'IMAH', 'IMAB', 'IMAU', 'IMAV',
@@ -86,13 +100,22 @@ INTERNAS = [
     'IMX0', 'IMY0', 'IMX1', 'IMY1', 'IMX2', 'IMY2', 'IMDET', 'IMDS',
     'IMUX', 'IMUY', 'IMVX', 'IMVY', 'IMU0', 'IMVV0', 'IMUU', 'IMVV', 'IMYA',
     *('IMO%s%d' % (c, k) for c in 'UV' for k in range(4)),
+    *('IMO%s%d' % (c, k) for c in 'XY' for k in range(3)),
+    'IMCA', 'IMCU0', 'IMCU1', 'IMCV0', 'IMCV1', 'IMCX', 'IMCY', 'IMCP',
     'IMTU', 'IMTV', 'IMLIA', 'IMLIM', 'IMSUM', 'IMSM', 'IMLIB', 'IMA0',
     # JPEG
     'IJSOF', 'IJSC', 'IJPRO', 'IJNC', 'IJHM', 'IJVM', 'IJMX', 'IJMC', 'IJMF',
     'IJDRI', 'IJRST', 'IJV', 'IJS', 'IJE', 'IJPS', 'IJD', 'IJKK', 'IJNB', 'IJB',
     'IJDC', 'IJAC', 'IJQ', 'IJPP', 'IJST', 'IJCI', 'IJNAC', 'IJLIN', 'IJLINS',
     'IJCOE', 'IJEOB', 'IJSS', 'IJSE', 'IJAH', 'IJMY', 'IJX', 'IJY', 'IJBC',
-    'IJAL', 'IJADO', 'IJSIG', 'IJM', 'IJB8', 'IJPL', 'IJACC', 'IJTOP',
+    'IJAL', 'IJADO', 'IJSIG', 'IJM', 'IJB8', 'IJACC',
+    'IJPL',                                 # sus líneas van directas al almacén
+    'IJP0', 'IJP1', 'IJP2', 'IJP3',
+    # pintado recto: se puede, filas del almacén, columna guardada y extremos
+    'IMRA', 'IMRB', 'IMRC', 'IMRI', 'IMRX', 'IMRY', 'IMRZ', 'IMRW',
+    'IMRP0', 'IMRQ0', 'IMRP1', 'IMRQ1',
+    # sin giro: lo es, filas de la máscara, peso de la segunda fila, y si se ve
+    'IMREC', 'IMRM0', 'IMRM1', 'IMRF', 'IMVE', 'IMBOR',
     *('IJT%d' % k for k in range(64)),
     *('IJW%d' % k for k in range(8)),
     # color general: fase (1 fila, 2 tabla), índice, destino, si se espera el
@@ -123,8 +146,9 @@ class Imagen:
     """
 
     def __init__(self, pintor, base, tam, sec, tam_sec, alm, tam_alm, coe,
-                 tam_coe, xref=None):
+                 tam_coe, xref=None, vuelta=0):
         self.pin, self.e = pintor, pintor.e
+        self.vuelta = vuelta            # GA de perfiles.py
         c = base
 
         def zona(n):
@@ -142,10 +166,11 @@ class Imagen:
         self.CLO = zona(19)
         self.LZW = zona(4100)
         self.CT = zona(1024)
+        self.CTY = zona(3 * 768)        # YCCK: de cada tinta, desde -256
         self.QT = zona(256)
-        self.ZZ = zona(80)
-        self.COEF = zona(64)
+        self.COEF = zona(64 + 32)       # lo que se salga del bloque, detrás
         self.JC = zona(4 * 8)           # h v tq td ta plano ancho predictor
+        self.JE = zona(4 * 8)           # h, v y lado del bloque según se saca
         self.JX = zona(4 * 8)           # coeficientes, bloques por fila y cuántos
         #                                 hay a lo ancho y a lo alto, id, si va en
         #                                 el barrido, avance por MCU y por fila
@@ -165,8 +190,8 @@ class Imagen:
         self.AC = zona(MAX_ANCHO)
         self.AN = zona(MAX_ANCHO)
         self.TRAB = zona(N_TRAB)
-        self.HUF = self.TRAB            # 8 tablas de 16 bits
-        self.PLA = self.HUF + (8 << 16)
+        self.HUF = self.TRAB            # 8 tablas de PASO_HUF
+        self.PLA = self.HUF + 8 * PASO_HUF
         self.LINEA = self.TRAB + N_TRAB - MAX_FILA - 16
         assert c <= base + tam, 'poca arena'
         self.SEC, self.SECFIN = sec, sec + tam_sec
@@ -190,7 +215,8 @@ class Imagen:
     def empieza(self):
         """Antes de apuntar etapas"""
         e = self.e
-        for n in ('IMNET', 'IMERR', 'IMPIDE', 'IMDIR', 'IMCT', 'IMNK', 'IMGEN', 'IMXR'):
+        for n in ('IMNET', 'IMERR', 'IMPIDE', 'IMDIR', 'IMCT', 'IMNK', 'IMGEN', 'IMXR',
+                  'IMPF'):
             e.pon(n, 0)
 
     def sin_etapas(self):
@@ -227,12 +253,12 @@ class Imagen:
         self._tabla(self.LEXT, larg)
         self._tabla(self.DEXT, dist + [0, 0])
         self._tabla(self.CLO, _CL_ORDEN)
-        self._tabla(self.ZZ, ZIGZAG + [63] * 16)
         self._tabla(self.POT, [1 << k for k in range(17)])
         self._tabla(self.CAR, [1 << 16 * k for k in range(4)])
         e.pon('IMET', 0)
         e.pon('IMSP', self.SEC)
         e.pon('IMYCC', 0)
+        e.pon('IMYK', 0)
         self._coef_a_cero()
         for n in 'EWMFT':
             e.pon('IMG' + n, 0)
@@ -285,9 +311,10 @@ class Imagen:
                 e.pon('IMK', 0)
                 e.si(igual(e.IMNC, 1), lambda: (
                     e.pon('IMCG', e.IMCR), e.pon('IMCB', e.IMCR)))
+                e.si(igual(e.IMNC, 4), lambda: tintas.color(
+                    e, ('IMCR', 'IMCG', 'IMCB', 'IMCK'), ('IMCR', 'IMCG', 'IMCB'),
+                    ['IMTP%d' % k for k in range(6)]))
                 for c in ('IMCR', 'IMCG', 'IMCB'):
-                    e.si(igual(e.IMNC, 4), lambda c=c: e.pon(
-                        c, ((255 - getattr(e, c)) * (255 - e.IMCK) + 127) // 255))
                     e.escribe(e.IMJ, getattr(e, c))
                     e.pon('IMJ', e.IMJ + 1)
             e.si(igual(e.IMK, e.IMNC), color)
@@ -450,7 +477,8 @@ class Imagen:
             e.si(igual(e.IMDAR, 14), self._convierte)
             e.si(e.IMGF, self._acaba_fila)
             e.si(igual(e.IMDAR, 11), acaba)
-            e.si(igual(e.IMDAR, 12), self._linea_jpeg)
+            e.si(igual(e.IMDAR, 12), lambda: e.si(
+                e.IJPL, self._linea_directa, self._linea_jpeg))
             e.si(igual(e.IMDAR, 13), self._empieza_salida)
 
         def decide():
@@ -509,8 +537,9 @@ class Imagen:
                     e.pon('IMET', e.IMET + 1)
                     self._entra_etapa()
                     tope()
-                    # JBIG2 y JPX no van aquí: los recogen jbig2_rt y jpx_rt
-                    e.si(igual(e.IMCOD, 9) + igual(e.IMCOD, 10),
+                    # CCITT, JBIG2 y JPX no van aquí: los recogen los suyos
+                    e.si(igual(e.IMCOD, 7) + igual(e.IMCOD, 9)
+                         + igual(e.IMCOD, 10),
                          lambda: e.pon('IMSI', 0))
                 def ya():
                     # filas de un bloque a medias (datos cortados)
@@ -1055,6 +1084,7 @@ class Imagen:
         """Largo de fila, predictor, factores de reducción y tablas de color"""
         e = self.e
         e.pon('IMLISTO', 1)
+        e.pon('IJPL', 0)
 
         def intermedia():
             e.pon('IMCNT', e.IMSP)
@@ -1066,8 +1096,8 @@ class Imagen:
             e.pon('IMROWL', (e.IMCOLN * e.IMT + 7) // 8)
             e.si(ex(9) < e.IMPRE, lambda: e.pon('IMROWL', e.IMROWL + 1))
             e.si((ex(16) < e.IMBPP) + igual(e.IMBPP, 0)
-                 + igual(e.IMPRE, 2) * (1 - igual(e.IMBPN, 8))
-                 * (1 - igual(e.IMBPN, 16)),
+                 + igual(e.IMPRE, 2) * (e.IMBPN < 8) * (ex(8) < e.IMCLSN)
+                 + igual(e.IMBPN, 0),
                  lambda: e.pon('IMERR', 1))
             e.si(ex(MAX_FILA) < e.IMROWL, lambda: e.pon('IMERR', 1))
 
@@ -1120,10 +1150,14 @@ class Imagen:
              lambda: e.pon('IMERR', 1))
         for f, w, p in (('IMFX', 'IMW', 'IMPXU'), ('IMFY', 'IMH', 'IMPXV')):
             e.pon(f, getattr(e, w) // getattr(e, p))
+            # si se reduce mucho, dos grupos por píxel: con uno, que casi nunca
+            # cae justo, la imagen baila medio píxel
+            e.si(ex(3) < getattr(e, f), lambda f=f, w=w, p=p: e.pon(
+                f, getattr(e, w) // (getattr(e, p) * 2)))
             e.si(igual(getattr(e, f), 0), lambda f=f: e.pon(f, 1))
             e.si(ex(90) < getattr(e, f), lambda f=f: e.pon(f, 90))
-        # lados en 1/256 de muestra; a escala 1/8 ya los dejó la cabecera
-        e.si(e.IJSOF * igual(e.IJB8, 1), lambda: None, lambda: (
+        # lados en 1/256 de muestra; si se saca a menor escala ya los dejó la cabecera
+        e.si(e.IJSOF * (e.IJB8 < 8), lambda: None, lambda: (
             e.pon('IMEXU', e.IMW * 256), e.pon('IMEXV', e.IMH * 256)))
         # la máscara va primero y deja sitio a la imagen
         e.pon('IMALM', self.ALM)
@@ -1232,11 +1266,20 @@ class Imagen:
                 e.pon('IMI', e.IMI + 1)
             e.mientras(e.IMI < 256, uno)
         valor()
+        e.si(igual(e.IMNC, 4) * (1 - e.IMGEN), lambda: tintas.tablas(
+            e, self.CT, 'IMI', 'IMT'))
+        e.si(igual(e.IMNC, 4) * (1 - e.IMGEN) * e.IMYCC, self._tablas_ycck)
         # RGB de 8 bits sin tocar: se suma sin pasar por las tablas
         e.pon('IMID', igual(e.IMNC, 3) * igual(e.IMMXV, 255)
               * (1 - e.IMDEN))
+        e.pon('IJPL', 0)
+        e.si(e.IMULT * igual(e.IMCOD, 8) * igual(e.IMFX, 1) * igual(e.IMFY, 1)
+             * (1 - e.IMGEN) * (1 - (0 < e.IMNK)), self._mira_directa)
         # con luma y croma, /Decode va después de convertir
         e.si(e.IMYCC * igual(e.IMNC, 3), lambda: e.pon('IMID', 1))
+        # salvo que haya que mirar el color de cada píxel
+        e.pon('IMYK', e.IMYCC * igual(e.IMNC, 3) * (1 - e.IMGEN)
+              * (0 < e.IMNK))
 
     def _fila(self):
         """Consume la fila de IMRP: predictor, muestras y reducción"""
@@ -1271,6 +1314,7 @@ class Imagen:
                     e.pon('IMGJ', self.MUE)
                 e.si(e.IMGEN * (ex(1) < e.IMNC), general,
                      lambda: e.si(igual(e.IMNC, 4), self._cmyk))
+                e.si(e.IMYK, self._fila_rgb)
             e.pon('IMGF', 1 + e.IMK)
             e.si(e.IMK, lambda: None, nueva)
         e.si(e.IMULT * (1 - e.IMXR), a_imagen, lambda: (
@@ -1478,7 +1522,32 @@ class Imagen:
                     e.escribe(e.IMFA + e.IMI, e.IMT // 256 % 256)
                     e.escribe(e.IMFA + e.IMI + 1, e.IMT % 256)
                 self._bucle('IMI', e.IMNN, par, 2)
-            e.si(igual(e.IMBPN, 8), ocho, dieciseis)
+
+            def trozos(n):
+                """IMU: las muestras de un píxel, a 4 bits; IMNX, su peso"""
+                t = 1 << n
+
+                def octeto():
+                    e.pon('IMC', e.lee(e.IMQP + e.IMI))
+                    e.pon('IMB', 0)
+                    for k in range(8 // n - 1, -1, -1):
+                        v = e.IMC if k == 0 else e.IMC // (1 << n * k)
+                        e.pon('IMA', (v % t + e.IMU // e.IMNX) % t)
+                        e.pon('IMU', e.IMU % e.IMNX * 16 + e.IMA)
+                        e.pon('IMB', e.IMB * t + e.IMA)
+                    e.escribe(e.IMFA + e.IMI, e.IMB)
+                return lambda: self._bucle('IMI', e.IMNN, octeto)
+
+            def sueltos():
+                e.pon('IMU', 0)
+                e.pon('IMNX', 1)
+                e.pon('IMP', 1)
+                e.mientras(e.IMP < e.IMCLSN, lambda: (
+                    e.pon('IMNX', e.IMNX * 16), e.pon('IMP', e.IMP + 1)))
+                for n in (1, 2, 4):
+                    e.si(igual(e.IMBPN, n), trozos(n))
+            e.si(e.IMBPN < 8, sueltos, lambda: e.si(
+                igual(e.IMBPN, 8), ocho, dieciseis))
 
         def png():
             e.pon('IMFT', e.lee(e.IMQP))
@@ -1545,28 +1614,78 @@ class Imagen:
             e.si(igual(e.IMBPC, n), trozos(n))
         e.pon('IMQP', self.MUE)
 
+    def _tablas_ycck(self):
+        """Las de tintas para lo que sale de luma y croma: topado y al revés"""
+        e = self.e
+        for c in range(3):
+            self._bucle('IMI', 768, lambda c=c: (
+                e.pon('IMT', 255),
+                e.si(ex(255) < e.IMI, lambda: e.si(
+                    e.IMI < 512, lambda: e.pon('IMT', ex(511) - e.IMI),
+                    lambda: e.pon('IMT', 0))),
+                e.escribe(e.IMI + (self.CTY + 768 * c),
+                          e.lee(e.IMT + (self.CT + 256 * c)))))
+
+    def _tintas_o_igual(self):
+        """_tintas en IMK, salvo si es el color de antes, que está en IMP"""
+        e = self.e
+        e.pon('IMQ', ((e.IMCR * 256 + e.IMCG) * 256 + e.IMCB) * 256 + e.IMCK)
+        e.si(igual(e.IMQ, e.IMP), lambda: None, lambda: (
+            e.pon('IMP', e.IMQ), self._tintas('IMK')))
+
+    def _tintas(self, dst):
+        """IMCR IMCG IMCB IMCK, como están en la imagen, a 2^12 dst"""
+        e = self.e
+        cuatro = 'IMCR', 'IMCG', 'IMCB', 'IMCK'
+
+        def ycck():
+            e.pon('IMA', e.IMCR * 65536 + (32768 + 256 * 65536))
+            e.pon('IMT', e.IMCB)
+            e.pon('IMU', e.IMCG)
+            for k, v in enumerate((
+                    e.IMT * 91881 + e.IMA - 128 * 91881,
+                    e.IMA + 128 * (22554 + 46802) - e.IMU * 22554 - e.IMT * 46802,
+                    e.IMU * 116130 + e.IMA - 128 * 116130)):
+                e.pon(cuatro[k], e.lee(v // 65536 + (self.CTY + 768 * k)))
+        e.si(e.IMYCC, ycck, lambda: [
+            e.pon(c, e.lee(getattr(e, c) + (self.CT + 256 * k)))
+            for k, c in enumerate(cuatro[:3])])
+        e.pon('IMCK', e.lee(e.IMCK + (self.CT + 768)))
+        tintas.rapido(e, cuatro, dst, ['IMTP%d' % k for k in range(6)])
+
     def _cmyk(self):
         """Fila CMYK (o YCCK) a RGB en MUE"""
         e = self.e
         e.pon('IMI', 0)
         e.pon('IMJ', self.MUE)
+        e.pon('IMP', P32)
 
         def uno():
             for k, c in enumerate(('IMCR', 'IMCG', 'IMCB', 'IMCK')):
                 e.pon(c, e.lee(e.IMQP + k))
-
-            def ycck():
-                self._a_rgb()
-                for c in ('IMCR', 'IMCG', 'IMCB'):
-                    e.pon('IMT', 255 - getattr(e, c))
-                    e.pon(c, e.IMT)
-            e.si(e.IMYCC, ycck)
-            e.pon('IMT', 255 - e.lee(e.IMCK + (self.CT + 768)))
-            for k, c in enumerate(('IMCR', 'IMCG', 'IMCB')):
-                e.escribe(e.IMJ + k, (
-                    (255 - e.lee(getattr(e, c) + (self.CT + 256 * k)))
-                    * e.IMT + 127) // 255)
+            self._tintas_o_igual()
+            for k in range(3):
+                e.escribe(e.IMJ + k, e.IMK // (1 << 12 * k) % 4096)
             e.pon('IMQP', e.IMQP + 4)
+            e.pon('IMJ', e.IMJ + 3)
+            e.pon('IMI', e.IMI + 1)
+        e.mientras(e.IMI < e.IMW, uno)
+        e.pon('IMQP', self.MUE)
+
+    def _fila_rgb(self):
+        """Fila de luma y croma a RGB en MUE"""
+        e = self.e
+        e.pon('IMJ', self.MUE)
+        e.pon('IMI', 0)
+        tres = ('IMCR', 'IMCG', 'IMCB')
+
+        def uno():
+            for k, c in enumerate(tres):
+                e.pon(c, e.lee(e.IMQP + k))
+            self._a_rgb()
+            for k, c in enumerate(tres):
+                e.escribe(e.IMJ + k, getattr(e, c))
+            e.pon('IMQP', e.IMQP + 3)
             e.pon('IMJ', e.IMJ + 3)
             e.pon('IMI', e.IMI + 1)
         e.mientras(e.IMI < e.IMW, uno)
@@ -1711,7 +1830,11 @@ class Imagen:
                         self._decode(k, getattr(e, c), ex(255), 255),
                         e.si(ex(255) < e.IMDX, lambda: e.pon('IMDX', 255)),
                         e.pon(c, e.IMDX)))
-            e.si(e.IMYCC * igual(e.IMNC, 3) * (1 - e.IMGEN), ycc)
+            e.si(e.IMYCC * igual(e.IMNC, 3) * (1 - e.IMGEN) * (1 - e.IMYK),
+                 ycc)
+            tres = ('IMCR', 'IMCG', 'IMCB')
+            e.si(e.IMPF * igual(e.IMNC, 3), lambda: perfiles.aplica(
+                e, e.IMPF, self.vuelta, tres, tres, ('IMT', 'IMU', 'IMQ')))
             e.pon('IMA', 255)
 
             def clave():
@@ -1815,9 +1938,10 @@ class Imagen:
             """entrada = 2^largo + 2^17 * 2^bits + 2^34 * ceros"""
             def una():
                 e.pon('IMA', e.lee(e.IMLP))
-                e.pon('IMQ', (e.IMA // 16 % 2 * 4 + e.IMA % 4) * 65536 + self.HUF)
+                e.pon('IMQ', (e.IMA // 16 % 2 * 4 + e.IMA % 4) * PASO_HUF
+                      + self.HUF)
                 e.pon('IMJ', e.IMLP + 17)       # símbolos
-                e.pon('IMD', e.IMQ + 65536)
+                e.pon('IMD', 0)                 # código, a 16 bits
                 e.pon('IMP', 32768)
                 e.pon('IMU', 2)
 
@@ -1828,23 +1952,52 @@ class Imagen:
                         e.pon('IMT', e.lee(e.IMJ))
                         e.pon('IMT', e.lee(e.IMT % 16 + self.POT) * P17
                               + e.IMT // 16 * P34 + e.IMU)
-                        e.pon('IMR', e.IMP)
-                        e.mientras(e.IMR * (e.IMQ < e.IMD), lambda: (
-                            e.escribe(e.IMQ, e.IMT), e.pon('IMQ', e.IMQ + 1),
-                            e.pon('IMR', e.IMR - 1)))
+
+                        def corto():
+                            e.pon('IMC', e.IMD // 16 + e.IMQ)
+                            e.pon('IMR', e.IMP // 16)
+                            e.mientras(e.IMR, lambda: (
+                                e.escribe(e.IMC, e.IMT),
+                                e.pon('IMC', e.IMC + 1),
+                                e.pon('IMR', e.IMR - 1)))
+
+                        def largo_():
+                            e.escribe(e.IMD // 16 + e.IMQ, 0)
+                            e.pon('IMC', e.IMD + e.IMQ + 2 * HUF12)
+                            e.pon('IMR', e.IMP)
+                            e.mientras(e.IMR, lambda: (
+                                e.escribe(e.IMC, e.IMT),
+                                e.pon('IMC', e.IMC + 1),
+                                e.pon('IMR', e.IMR - 1)))
+                        # los que sobran, en un fichero roto, no van
+                        e.si(e.IMD < 65536, lambda: e.si(
+                            e.IMI < 12, corto, largo_))
+                        e.pon('IMD', e.IMD + e.IMP)
                         e.pon('IMJ', e.IMJ + 1)
                         e.pon('IMK', e.IMK - 1)
                     e.mientras(e.IMK, simbolo)
                     e.pon('IMP', e.IMP // 2)
                     e.pon('IMU', e.IMU * 2)
                 self._bucle('IMI', 16, largo)
-                e.mientras(e.IMQ < e.IMD, lambda: (
-                    e.escribe(e.IMQ, 0), e.pon('IMQ', e.IMQ + 1)))
+
+                def resto():
+                    e.pon('IMC', (e.IMD + 15) // 16)
+                    e.mientras(e.IMC < HUF12, lambda: (
+                        e.escribe(e.IMC + e.IMQ, 0), e.pon('IMC', e.IMC + 1)))
+                    e.mientras(e.IMD < 65536, lambda: (
+                        e.escribe(e.IMD + e.IMQ + 2 * HUF12, 0),
+                        e.pon('IMD', e.IMD + 1)))
+                e.si(e.IMD < 65536, resto)
                 e.pon('IMLP', e.IMJ)
+                self._olvida(e.IMQ)
+
             e.mientras(e.IMLP < e.IJSIG, una)
 
         def sof():
             e.pon('IJPRO', igual(e.IJM, 194))
+            # lo recordado depende de si es progresivo
+            self._bucle('IMI', 8, lambda: self._olvida(
+                e.IMI * PASO_HUF + self.HUF))
             e.pon('IMA', e.lee(e.IMLP))
             e.pon('IMH', self._dos(1))
             e.pon('IMW', self._dos(3))
@@ -1900,26 +2053,48 @@ class Imagen:
                 self._bucle('IMI', e.IJNC, coeficientes)
                 # sin sitio para ellos, del progresivo solo se ve el primer DC
                 # y si una fila de MCU no cabe entera, lo mismo
+                # a la mitad o a un cuarto se saca directamente así
+                for k in (2, 4):
+                    e.si((e.IMPXU * k <= e.IMW) * (e.IMPXV * k <= e.IMH),
+                         lambda k=k: e.pon('IJB8', 8 // k))
                 e.si(e.IJPRO * (ex(self.COEFIN) < e.IJBC)
-                     + (ex(self.LINEA - self.PLA) < e.IMP)
+                     + (ex((self.LINEA - self.PLA) * 64) < e.IMP * e.IJB8
+                        * e.IJB8 * (1 + (e.IJB8 < 8)))
                      + (e.IMPXU * 8 <= e.IMW) * (e.IMPXV * 8 <= e.IMH),
                      lambda: e.pon('IJB8', 1))
                 e.pon('IMP', self.PLA)
 
                 def plano():
                     e.pon('IMQ', e.IMI * 8 + self.JC)
+                    e.pon('IMJ', e.IMI * 8 + self.JE)
+                    for k in range(2):
+                        e.escribe(e.IMJ + k, e.lee(e.IMQ + k))
+                    e.pon('IMK', e.IJB8)
+
+                    def doble():
+                        # la que viene a media resolución, al doble
+                        e.pon('IMK', e.IJB8 * 2)
+                        for k in range(2):
+                            e.escribe(e.IMJ + k, e.lee(e.IMQ + k) * 2)
+                    e.si((ex(1) < e.IJB8) * (e.IJB8 < 8)
+                         * (e.lee(e.IMQ) * 2 <= e.IJHM)
+                         * (e.lee(e.IMQ + 1) * 2 <= e.IJVM), doble)
+                    e.escribe(e.IMJ + 2, e.IMK)
                     e.escribe(e.IMQ + 5, e.IMP)
-                    e.pon('IMT', e.IJMX * e.lee(e.IMQ) * e.IJB8)
+                    e.pon('IMT', e.IJMX * e.lee(e.IMQ) * e.IMK)
                     e.escribe(e.IMQ + 7, e.IMT)
-                    e.pon('IMP', e.IMT * e.lee(e.IMQ + 1) * e.IJB8 + e.IMP)
+                    e.pon('IMP', e.IMT * e.lee(e.IMQ + 1) * e.IMK + e.IMP)
                 self._bucle('IMI', e.IJNC, plano)
                 e.si(ex(self.LINEA) < e.IMP, mal)
                 # las componentes no son las del espacio de color
                 e.si(e.IMGEN * (1 - igual(e.IMNC, e.IJNC)), mal)
                 # con la escala, la imagen que se ve es la de los DC
-                e.si(igual(e.IJB8, 1), lambda: (
-                    e.pon('IMEXU', e.IMW * 32), e.pon('IMEXV', e.IMH * 32),
-                    e.pon('IMW', (e.IMW + 7) // 8), e.pon('IMH', (e.IMH + 7) // 8)))
+                def encoge():
+                    e.pon('IMEXU', e.IMW * 32 * e.IJB8)
+                    e.pon('IMEXV', e.IMH * 32 * e.IJB8)
+                    e.pon('IMW', (e.IMW * e.IJB8 + 7) // 8)
+                    e.pon('IMH', (e.IMH * e.IJB8 + 7) // 8)
+                e.si(e.IJB8 < 8, encoge)
                 e.pon('IMNC', e.IJNC)
                 e.pon('IMBPC', 8)
                 e.si(igual(e.IJNC, 3), lambda: e.pon('IMCS', 2))
@@ -1945,8 +2120,8 @@ class Imagen:
                         e.pon('IMT', e.lee(e.IMT + 1))
                         e.pon('IMQ', e.IMI * 8 + self.JC)
                         e.escribe(e.IMJ + 5, 1)
-                        e.escribe(e.IMQ + 3, e.IMT // 16 % 4 * 65536 + self.HUF)
-                        e.escribe(e.IMQ + 4, (e.IMT % 4 + 4) * 65536 + self.HUF)
+                        e.escribe(e.IMQ + 3, e.IMT // 16 % 4 * PASO_HUF + self.HUF)
+                        e.escribe(e.IMQ + 4, (e.IMT % 4 + 4) * PASO_HUF + self.HUF)
                         e.pon('IMB', e.IMB + 1)
                         e.pon('IMK', 4)
                     e.si(igual(e.lee(e.IMT), e.lee(e.IMJ + 4)), suya)
@@ -2028,9 +2203,10 @@ class Imagen:
                     e.pon('IMT', e.IJNB * 4 + self.BL)
                     e.escribe(e.IMT, e.IMQ)
                     e.escribe(e.IMT + 1, (
-                        e.IMJ * e.lee(e.IMQ + 7) + e.IMK) * e.IJB8
-                        + e.lee(e.IMQ + 5))
-                    e.escribe(e.IMT + 2, e.lee(e.IMQ) * e.IJB8)
+                        e.IMJ * e.lee(e.IMQ + 7) + e.IMK)
+                        * e.lee(e.IMI * 8 + self.JE + 2) + e.lee(e.IMQ + 5))
+                    e.escribe(e.IMT + 2, e.lee(e.IMQ)
+                              * e.lee(e.IMI * 8 + self.JE + 2))
                     e.escribe(e.IMT + 3, (
                         e.IMJ * e.lee(e.IMP + 1) + e.IMK) * 16 + e.lee(e.IMP))
                     e.pon('IJNB', e.IJNB + 1)
@@ -2046,18 +2222,38 @@ class Imagen:
                 pone()
         self._bucle('IMI', e.IJNC, bloques)
 
+    def _olvida(self, tabla):
+        """Nada mirado todavía en la tabla"""
+        e = self.e
+        self._bucle('IMK', HUF12, lambda: e.escribe(tabla + HUF12 + e.IMK, 0))
+
     def _reinicia_entropia(self):
         e = self.e
         e.pon('IJV', 0)
-        e.pon('IJS', P48)
+        e.pon('IJS', 1 << 63)
         for c in range(4):
             e.escribe(self.JC + c * 8 + 6, PRED)
         e.pon('IJRST', e.IJDRI)
         e.pon('IJEOB', 0)
 
+    # Los bits que vienen están arriba del todo en IJV, y gastar n es multiplicar
+    # por 2^n: los gastados se salen de la celda.  IJS = 2^(63 - los que hay).
     def _llena_msb(self):
-        """Deja al menos 41 bits arriba en IJV (48 bits); IJS = 2^(48-bits)"""
+        """Que haya al menos 32 bits"""
         e = self.e
+
+        def cuatro():
+            for k in range(4):
+                e.pon('IJP%d' % k, e.lee(e.IMLP + k))
+            e.pon('IMC', (e.IJP0 < 255) * (e.IJP1 < 255) * (e.IJP2 < 255)
+                  * (e.IJP3 < 255))
+
+            def van():
+                e.pon('IMLP', e.IMLP + 4)
+                e.pon('IJS', e.IJS // P32)
+                e.pon('IJV', (((e.IJP0 * 256 + e.IJP1) * 256 + e.IJP2) * 256
+                              + e.IJP3) * (e.IJS * 2) + e.IJV)
+            e.si(e.IMC, van, lambda: e.mientras(ex(P31) < e.IJS, octeto))
 
         def octeto():
             e.pon('IMC', e.lee(e.IMLP))
@@ -2068,29 +2264,136 @@ class Imagen:
                      lambda: e.pon('IMLP', e.IMLP + 2),
                      lambda: e.pon('IMC', 0))   # marcador: ceros
             e.si(igual(e.IMC, 255), ff, lambda: e.pon('IMLP', e.IMLP + 1))
-            e.pon('IJV', e.IMC * e.IJS + e.IJV)
-        e.mientras(ex(255) < e.IJS, octeto)
+            e.pon('IJV', e.IMC * (e.IJS * 2) + e.IJV)
+        e.si(ex(P31) < e.IJS, cuatro)
 
     def _simbolo_msb(self, tabla, ceros, valor):
         """Lee un código; ceros() antes si lleva; valor() con IJD/IJPS leídos"""
         e = self.e
+        # con 32 ya hay para el código y lo que lleve detrás
         self._llena_msb()
-        e.pon('IJE', e.lee(e.IJV // P32 + tabla))
+        e.pon('IJE', e.lee(e.IJV // P52 + tabla))
+        e.si(igual(e.IJE, 0), lambda: e.pon(
+            'IJE', e.lee(e.IJV // P48 + tabla + 2 * HUF12)))
         e.pon('IMP', e.IJE % P17)
         e.pon('IJE', e.IJE // P17)
         e.pon('IJPS', e.IJE % P17)
         e.si(igual(e.IMP, 0), lambda: (
             e.pon('IMP', 65536), e.pon('IJPS', 1)))     # código inexistente
-        e.pon('IJV', e.IJV * e.IMP % P48)
-        e.pon('IJS', e.IJS * e.IMP)
+        self._gasta(e.IMP)
+        ceros(lambda: e.si(ex(1) < e.IJPS, lambda: (
+            self._bits_msb('IJD', e.IJPS), valor())))
 
-        def con():
-            e.pon('IMT', e.IJV * e.IJPS)
-            e.pon('IJD', e.IMT // P48)
-            e.pon('IJV', e.IMT % P48)
-            e.pon('IJS', e.IJS * e.IJPS)
-            valor()
-        ceros(lambda: e.si(ex(1) < e.IJPS, con))
+    def _gasta(self, p):
+        e = self.e
+        e.pon('IJV', e.IJV * p)
+        e.pon('IJS', e.IJS * p)
+
+    def _bits_msb(self, d, p):
+        """d = los log2(p) bits siguientes; hace falta tenerlos cargados"""
+        e = self.e
+        e.pon(d, e.IJV // P32 * p // P32)
+        self._gasta(p)
+
+    def _mirado(self, tabla, mira, cabe, lento):
+        """Lo que haya apuntado para los 12 bits que vienen, en IJE; si nada,
+        mira() lo deja en IMT con esos bits en IMI, y a la otra vuelta"""
+        e = self.e
+        e.pon('IJE', e.lee(e.IJV // P52 + tabla + HUF12))
+
+        def nuevo():
+            e.pon('IMI', e.IJV // P52)
+            e.pon('IMT', 1)
+            mira()
+            e.escribe(e.IMI + tabla + HUF12, e.IMT)
+        e.si(e.IJE < 2, lambda: e.si(e.IJE, lento, nuevo), cabe)
+
+    def _mira_uno(self, tabla, i, van, sesgo, hay, nada):
+        """El código que empieza en los 12 bits `i`, de los que ya van log2(van):
+        si cabe con lo suyo, hay() con el total en IMJ, los ceros en IMR y el
+        valor en IMC, o nada() si no trae valor"""
+        e = self.e
+        e.pon('IMP', e.lee(i + tabla))
+        e.pon('IMU', e.IMP % P17)
+        e.pon('IMR', e.IMP // P34)
+        e.pon('IMP', e.IMP // P17 % P17)
+        e.pon('IMJ', e.IMU * e.IMP * van)
+
+        def valor():
+            e.pon('IMC', i * e.IMU % HUF12 * e.IMP // HUF12)
+            e.si(e.IMC * 2 < e.IMP,
+                 lambda: e.pon('IMC', e.IMC + (sesgo + 1) - e.IMP),
+                 lambda: e.pon('IMC', e.IMC + sesgo))
+            hay()
+        e.si((0 < e.IMU) * (e.IMJ <= HUF12),
+             lambda: e.si(ex(1) < e.IMP, valor, nada))
+
+    def _rapido_msb(self, guarda, lento):
+        """Un coeficiente de los que caben en la tabla: suma a IJKK los ceros y
+        llama a guarda() con IJE = valor + 2^15; si no cabe, lento()"""
+        e = self.e
+        self._llena_msb()
+
+        def cabe():
+            e.pon('IMP', e.IJE % 65536)
+            self._gasta(e.IMP)
+            e.pon('IJKK', e.IJE // 65536 % 256 + e.IJKK)
+            e.pon('IJE', e.IJE // (1 << 24))
+            guarda()
+            e.pon('IJKK', e.IJKK + 1)
+        self._mirado(e.IJAC, lambda: self._mira_uno(
+            e.IJAC, e.IMI, 1, 32768,
+            lambda: e.pon('IMT', e.IMC * (1 << 24) + e.IMR * 65536 + e.IMJ),
+            lambda: None), cabe, lento)
+
+    # Lo apuntado para los coeficientes de un bloque, que salen de dos en dos:
+    # 2^bits + 2^16 y 2^24 · dónde van + 2^32 · avance + 2^40 y 2^52 · (valor + 2^11)
+    # Si falta alguno, un cero: su sitio está por escribir, o fuera del bloque.
+    def _mira_pareja(self):
+        e = self.e
+
+        def junta(uno, dos):
+            e.pon('IMT', (e.IMD * 256 + e.IMQ) * (1 << 24) + e.IMA * 65536 + e.IMK
+                  + uno * (1 << 40) + dos * P52)
+
+        def fin():
+            """detrás, a lo mejor, el fin del bloque"""
+            e.pon('IMB', e.IMC)
+            self._mira_uno(e.IJAC, e.IMI * e.IMK % HUF12, e.IMK, 2048,
+                           lambda: None, lambda: e.si(
+                1 - igual(e.IMR, 15), lambda: (
+                    e.pon('IMK', e.IMJ), e.pon('IMD', e.IMD + FIN_B))))
+
+        def primero():
+            e.pon('IMK', e.IMJ)
+            e.pon('IMA', e.IMR)
+            e.pon('IMN', e.IMC)
+            e.pon('IMB', 2048)
+            e.pon('IMD', e.IMR + 1)
+            e.pon('IMQ', e.IMR + 1)
+
+            def otro():
+                e.pon('IMK', e.IMJ)
+                e.pon('IMQ', e.IMQ + e.IMR)
+                e.pon('IMD', e.IMQ + 1)
+                fin()
+
+            def ninguno():
+                e.pon('IMK', e.IMJ)
+                e.si(igual(e.IMR, 15), lambda: e.pon('IMD', e.IMD + 16),
+                     lambda: e.pon('IMD', e.IMD + FIN_B))
+            self._mira_uno(e.IJAC, e.IMI * e.IMK % HUF12, e.IMK, 2048,
+                           otro, ninguno)
+            junta(e.IMN, e.IMB)
+
+        def vacio():
+            e.pon('IMK', e.IMJ)
+            e.pon('IMA', 0)
+            e.pon('IMQ', 1)
+            e.si(igual(e.IMR, 15), lambda: e.pon('IMD', 16),
+                 lambda: e.pon('IMD', FIN_B))
+            junta(ex(2048), ex(2048))
+        self._mira_uno(e.IJAC, e.IMI, 1, 2048, primero, vacio)
 
     def _reinicio(self):
         """Marcador de reinicio: a cero, y a por el siguiente"""
@@ -2110,14 +2413,6 @@ class Imagen:
         e.mientras(e.IMA * (e.IMLP < e.IMTOPE), busca)
 
     # --- JPEG en varios barridos ---
-    def _bits_msb(self, d, p):
-        """d = los log2(p) bits siguientes; hace falta tenerlos cargados"""
-        e = self.e
-        e.pon('IMT', e.IJV * p)
-        e.pon(d, e.IMT // P48)
-        e.pon('IJV', e.IMT % P48)
-        e.pon('IJS', e.IJS * p)
-
     def _coef(self, k):
         """IMU: celda del coeficiente `k` (en zigzag); IMP: su carril"""
         e = self.e
@@ -2200,7 +2495,15 @@ class Imagen:
                     e.si(e.IJKK <= e.IJSE, guarda)
                     e.pon('IJKK', e.IJKK + 1)
                 self._simbolo_msb(e.IJAC, ceros, valor)
-            e.mientras(igual(e.IJEOB, 0) * (e.IJKK <= e.IJSE), uno)
+
+            def guarda():
+                def pone():
+                    self._coef(e.IJKK)
+                    self._pon_coef(e.IJE * e.IJAL + (1 << 40) + 32768
+                                   - e.IJAL * 32768)
+                e.si(e.IJKK <= e.IJSE, pone)
+            e.mientras(igual(e.IJEOB, 0) * (e.IJKK <= e.IJSE),
+                       lambda: self._rapido_msb(guarda, uno))
             e.si(e.IJEOB, lambda: e.pon('IJEOB', e.IJEOB - 1))
 
         def recorre():
@@ -2301,7 +2604,7 @@ class Imagen:
 
                 def algo():
                     e.pon('IMK', e.lee(e.IJQ + e.IJKK))
-                    e.pon('IMJ', e.lee(e.IJKK + self.ZZ) + self.COEF)
+                    e.pon('IMJ', e.IJKK + self.COEF)
 
                     def topa(m):
                         e.pon('IMR', m * e.IMK)
@@ -2310,7 +2613,7 @@ class Imagen:
                         topa(32768 - e.IMT), e.escribe(e.IMJ, COTA - e.IMR)),
                         lambda: (topa(e.IMT - 32768),
                                  e.escribe(e.IMJ, e.IMR + COTA)))
-                    e.pon('IJNAC', 1)
+                    e.pon('IJNAC', e.IJKK)
                 e.si((1 - igual(e.IMT, 32768)) * e.IJKK, algo)
                 e.pon('IJKK', e.IJKK + 1)
             e.si(igual(e.IMC, CERO4), lambda: e.pon('IJKK', e.IJKK + 4),
@@ -2338,10 +2641,28 @@ class Imagen:
 
         def codificado():
             e.pon('IJACC', e.lee(e.IJCI + 6))
-            self._simbolo_msb(e.IJDC, lambda f: f(), lambda: e.si(
-                e.IJD * 2 < e.IJPS,
-                lambda: e.pon('IJACC', e.IJACC + e.IJD + 1 - e.IJPS),
-                lambda: e.pon('IJACC', e.IJACC + e.IJD)))
+            self._llena_msb()
+            e.pon('IMA', 1)
+
+            def mira():
+                # 2^bits + 2^16 · (diferencia + 2^15)
+                self._mira_uno(e.IJDC, e.IMI, 1, 32768, lambda: e.pon(
+                    'IMT', e.IMC * 65536 + e.IMJ), lambda: e.pon(
+                    'IMT', ex(32768 * 65536) + e.IMJ))
+
+            def cabe():
+                e.pon('IMP', e.IJE % 65536)
+                self._gasta(e.IMP)
+                e.pon('IJACC', e.IJACC + e.IJE // 65536 - 32768)
+                e.pon('IMA', 0)
+
+            def lento():
+                self._simbolo_msb(e.IJDC, lambda f: f(), lambda: e.si(
+                    e.IJD * 2 < e.IJPS,
+                    lambda: e.pon('IJACC', e.IJACC + e.IJD + 1 - e.IJPS),
+                    lambda: e.pon('IJACC', e.IJACC + e.IJD)))
+                e.pon('IMA', 0)
+            e.mientras(e.IMA, lambda: self._mirado(e.IJDC, mira, cabe, lento))
             # datos rotos: que no se salga del sesgo
             e.si((e.IJACC < PRED - 65536) + (ex(PRED + 65536) < e.IJACC),
                  lambda: e.pon('IJACC', PRED))
@@ -2351,6 +2672,10 @@ class Imagen:
         def ac():
             e.pon('IJKK', 1)
 
+            def topa(m):
+                e.pon('IMU', m * e.IMT)
+                e.si(ex(COTA) < e.IMU, lambda: e.pon('IMU', COTA))
+
             def uno():
                 def ceros(sigue):
                     e.pon('IMR', e.IJE // P17)
@@ -2358,29 +2683,62 @@ class Imagen:
                     def nada():
                         # ZRL salta 16; lo demás es fin de bloque
                         e.si(igual(e.IMR, 15), lambda: e.pon('IJKK', e.IJKK + 16),
-                             lambda: e.pon('IJKK', 64))
+                             lambda: e.pon('IJKK', e.IJKK + FIN_B))
                     sigue()
                     e.si(e.IJPS < 2, nada)
 
                 def valor():
                     e.pon('IJKK', e.IJKK + e.IMR)
-
-                    def guarda():
-                        e.pon('IMT', e.lee(e.IJQ + e.IJKK))
-                        e.pon('IMJ', e.lee(e.IJKK + self.ZZ) + self.COEF)
-
-                        def topa(m):
-                            e.pon('IMU', m * e.IMT)
-                            e.si(ex(COTA) < e.IMU, lambda: e.pon('IMU', COTA))
-                        e.si(e.IJD * 2 < e.IJPS, lambda: (
-                            topa(e.IJPS - 1 - e.IJD),
-                            e.escribe(e.IMJ, COTA - e.IMU)), lambda: (
-                            topa(e.IJD), e.escribe(e.IMJ, e.IMU + COTA)))
-                        e.pon('IJNAC', 1)
-                    e.si((e.IJKK < 64) * (1 - igual(e.IJB8, 1)), guarda)
+                    e.pon('IMT', e.lee(e.IJQ + e.IJKK))
+                    e.pon('IMJ', e.IJKK + self.COEF)
+                    e.si(e.IJD * 2 < e.IJPS, lambda: (
+                        topa(e.IJPS - 1 - e.IJD),
+                        e.escribe(e.IMJ, COTA - e.IMU)), lambda: (
+                        topa(e.IJD), e.escribe(e.IMJ, e.IMU + COTA)))
                     e.pon('IJKK', e.IJKK + 1)
                 self._simbolo_msb(e.IJAC, ceros, valor)
-            e.mientras(e.IJKK < 64, uno)
+
+            def pone(donde, v):
+                # el valor va con sesgo UNO_K hasta que se topa
+                e.pon('IMJ', donde % 256 + e.IJKK)
+                e.pon('IMT', e.lee(e.IJQ + e.IMJ))
+                e.pon('IMU', v * e.IMT + UNO_K - e.IMT * 2048)
+                e.si(e.IMU < UNO_K - COTA, lambda: e.pon('IMU', UNO_K - COTA))
+                e.si(ex(UNO_K + COTA) < e.IMU,
+                     lambda: e.pon('IMU', UNO_K + COTA))
+                e.escribe(e.IMJ + self.COEF, e.IMU - (UNO_K - COTA))
+
+            def cabe(escribe):
+                def f():
+                    e.pon('IMP', e.IJE % 65536)
+                    self._gasta(e.IMP)
+                    if escribe:
+                        pone(e.IJE // 65536, e.IJE // (1 << 40) % 4096)
+                        pone(e.IJE // (1 << 24), e.IJE // P52)
+                    e.pon('IJKK', e.IJE // P32 % 256 + e.IJKK)
+                return f
+
+            def todos(escribe):
+                # si con eso se llega al final del bloque, de uno en uno: lo de
+                # detrás del último ya no es suyo
+                def f(si_no=None):
+                    e.si(e.IJE // P32 % FIN_B + e.IJKK < 64, cabe(escribe), si_no)
+
+                def vuelta():
+                    self._llena_msb()
+                    self._mirado(e.IJAC, self._mira_pareja, lambda: f(uno), uno)
+
+                    def otra():
+                        # con los 32 bits de antes hay para dos
+                        e.pon('IJE', e.lee(e.IJV // P52 + e.IJAC + HUF12))
+                        e.si(ex(1) < e.IJE, f)
+                    e.si((e.IJKK < 64) * (e.IJS <= 1 << 51), otra)
+                return lambda: e.mientras(e.IJKK < 64, vuelta)
+            # con la media basta: los demás, solo pasarlos
+            e.si(igual(e.IJB8, 1), todos(False), todos(True))
+            # el último que no es cero: si acaba con un fin, el de antes
+            e.si(e.IJKK < FIN_B, lambda: e.pon('IJNAC', 63),
+                 lambda: e.pon('IJNAC', e.IJKK - (FIN_B + 1)))
 
         def media():
             """IJD = media del bloque, 0..255"""
@@ -2398,10 +2756,20 @@ class Imagen:
         def liso():
             media()
             e.pon('IJST', e.lee(e.IJCI + 7))
-            for y in range(8):
-                for x in range(8):
-                    e.escribe(e.IJPP + x, e.IJD)
-                e.pon('IJPP', e.IJPP + e.IJST)
+
+            def llano(n):
+                def f():
+                    for y in range(n):
+                        for x in range(n):
+                            e.escribe(e.IJPP + x, e.IJD)
+                        e.pon('IJPP', e.IJPP + e.IJST)
+                return f
+            tamano(llano)
+
+        def tamano(cual):
+            e.pon('IMK', e.lee(e.IJCI - self.JC + self.JE + 2))
+            e.si(igual(e.IMK, 8), cual(8), lambda: e.si(
+                igual(e.IMK, 4), cual(4), cual(2)))
 
         def entero():
             e.pon('IMT', e.lee(e.IJQ))
@@ -2412,7 +2780,13 @@ class Imagen:
             e.si(ex(2 * COTA) < e.IMT, lambda: e.pon('IMT', 2 * COTA))
             e.escribe(self.COEF, e.IMT)
             e.pon('IJST', e.lee(e.IJCI + 7))
-            self._idct()
+            tamano(lambda n: lambda: corta(n, CORTES))
+
+        def corta(n, cortes):
+            # según hasta dónde llegan en zigzag, faltan diagonales enteras
+            e.si(e.IJNAC <= cortes[0], lambda: self._idct(n, cortes[0]),
+                 lambda: corta(n, cortes[1:]) if cortes[2:]
+                 else self._idct(n, cortes[1]))
 
         def mcu():
             e.pon('IJB', 0)
@@ -2437,86 +2811,122 @@ class Imagen:
         e.si(igual(e.IJMF, 0) * (e.IJLINS <= e.IJLIN),
              lambda: e.pon('IMFIN', 1))
 
-    def _idct(self):
-        """Transformada inversa de COEF (con sesgo COTA) al plano en IJPP
+    def _idct(self, n, corte):
+        """Transformada inversa de COEF (en zigzag, con sesgo COTA) al plano en
+        IJPP, a `n` muestras de lado; pasado el coeficiente `corte` todos son cero
 
-        Suma directa par/impar con los cosenos en 1/2048 y sin redondeos por
-        el camino.  Cada valor lleva un sesgo que se conoce al emitir.
+        Suma directa con los cosenos en 1/2048 y sin redondeos por el camino,
+        sacando factor común donde los signos se repiten.  Cada valor lleva un
+        sesgo que se conoce al emitir.  Las columnas van de dos en dos, cada una
+        en media celda.  Con menos de 8 muestras, cada una es la media exacta de
+        las que le tocan.
+
+        Un valor es (celda, sesgos, magnitudes), con un sesgo y una magnitud
+        por carril.
         """
         import math
         e = self.e
-        c = [round(2048 * math.sqrt(2) * math.cos(k * math.pi / 16)) / 1
-             for k in range(8)]
-        c = [int(v) for v in c]
-        c[4] = 2048
+        j = 8 // n
+        peso = [[2048 if not u else round(2048 * math.sqrt(2) / j * sum(
+            math.cos((2 * x + 1) * u * math.pi / 16)
+            for x in range(j * X, j * X + j))) for u in range(8)]
+            for X in range(n // 2)]
+        usa = [u for u in range(8) if any(p[u] for p in peso)]
+        hay = {z: k for k, z in enumerate(ZIGZAG[:corte + 1])}
 
         def combina(dst, terminos):
-            """dst = suma de k*v + sesgo; devuelve (celda, sesgo, magnitud)"""
+            """dst = suma de k*v + sesgo, sin bajar de cero en ningún carril"""
+            terminos = [(k, v) for k, v in terminos if any(v[2])]
             pos = [(k, v) for k, v in terminos if k > 0]
             neg = [(-k, v) for k, v in terminos if k < 0]
-            bajo = sum(k * (v[1] - v[2]) for k, v in pos)
-            alto = sum(k * (v[1] + v[2]) for k, v in neg)
-            extra = max(0, alto - bajo)
-            x = ex(extra)
+            car = range(max([len(v[1]) for _, v in terminos] or [1]))
+            extra = [max(0, sum(k * (v[1][c] + v[2][c]) for k, v in neg)
+                         - sum(k * (v[1][c] - v[2][c]) for k, v in pos))
+                     for c in car]
+            ses = [extra[c] + sum(k * v[1][c] for k, v in pos)
+                   - sum(k * v[1][c] for k, v in neg) for c in car]
+            mag = [sum(abs(k) * v[2][c] for k, v in terminos) for c in car]
+            for c in car:
+                tope = extra[c] + sum(k * (v[1][c] + v[2][c]) for k, v in pos)
+                assert ses[c] >= mag[c] and tope < (P32 if len(car) > 1 else 1 << 63)
+            x = ex(sum(v << 32 * c for c, v in enumerate(extra)))
             for k, v in pos:
                 x = v[0] * k + x if k != 1 else v[0] + x
             for k, v in neg:
                 x = x - v[0] * k if k != 1 else x - v[0]
             e.pon(dst, x)
-            return (getattr(e, dst),
-                    extra + sum(k * v[1] for k, v in pos)
-                    - sum(k * v[1] for k, v in neg),
-                    sum(abs(k) * v[2] for k, v in terminos))
+            return getattr(e, dst), ses, mag
 
         def una(x, salida):
-            """x: 8 valores; salida(n, a, b, signo) recibe parte par e impar"""
-            t0 = combina('IJW0', [(c[4], x[0]), (c[4], x[4]),
-                                  (c[2], x[2]), (c[6], x[6])])
-            t1 = combina('IJW1', [(c[4], x[0]), (-c[4], x[4]),
-                                  (c[6], x[2]), (-c[2], x[6])])
-            t2 = combina('IJW2', [(c[4], x[0]), (-c[4], x[4]),
-                                  (-c[6], x[2]), (c[2], x[6])])
-            t3 = combina('IJW3', [(c[4], x[0]), (c[4], x[4]),
-                                  (-c[2], x[2]), (-c[6], x[6])])
-            u0 = combina('IJW4', [(c[1], x[1]), (c[3], x[3]),
-                                  (c[5], x[5]), (c[7], x[7])])
-            u1 = combina('IJW5', [(c[3], x[1]), (-c[7], x[3]),
-                                  (-c[1], x[5]), (-c[5], x[7])])
-            u2 = combina('IJW6', [(c[5], x[1]), (-c[1], x[3]),
-                                  (c[7], x[5]), (c[3], x[7])])
-            u3 = combina('IJW7', [(c[7], x[1]), (-c[5], x[3]),
-                                  (c[3], x[5]), (-c[1], x[7])])
-            for n, (t, u) in enumerate(((t0, u0), (t1, u1), (t2, u2), (t3, u3))):
-                salida(n, t, u, 1)
-                salida(7 - n, t, u, -1)
+            """x: coeficientes; salida(n, a, b, signo) recibe parte par e impar"""
+            def parte(nombre, X, cuales):
+                return combina(nombre, [(peso[X][k], x[k]) for k in cuales
+                                        if k in x and peso[X][k]])
+            m = n // 2
+            u = [parte('IJW%d' % (4 + X), X, (1, 3, 5, 7)) for X in range(m)]
+            if m == 1:
+                t = [parte('IJW0', 0, (0, 2, 4, 6))]
+            else:
+                # la par, otra vez en dos
+                t = [None] * m
+                for X in range(m // 2):
+                    a = parte('IMT', X, (0, 4))
+                    if 2 not in x and 6 not in x:
+                        t[X] = t[m - 1 - X] = combina('IJW%d' % X, [(1, a)])
+                        continue
+                    b = parte('IMU', X, (2, 6))
+                    t[X] = combina('IJW%d' % X, [(1, a), (1, b)])
+                    t[m - 1 - X] = combina('IJW%d' % (m - 1 - X),
+                                           [(1, a), (-1, b)])
+            for X in range(m):
+                salida(X, t[X], u[X], 1)
+                salida(n - 1 - X, t[X], u[X], -1)
         medio = {}
         # columnas
-        for x in range(8):
-            ent = []
-            for k in range(8):
-                e.pon('IJT%d' % (k * 8 + x), e.lee(self.COEF + k * 8 + x))
-                e.escribe(self.COEF + k * 8 + x, COTA)
-                ent.append((getattr(e, 'IJT%d' % (k * 8 + x)), COTA, COTA))
+        for x in range(0, 8, 2):
+            ent = {}
+            for k in usa:
+                d = [c for c in (0, 1) if x + c in usa and k * 8 + x + c in hay]
+                if d:
+                    v = [e.lee(self.COEF + hay[k * 8 + x + c]) * (P32 if c else 1)
+                         for c in d]
+                    e.pon('IJT%d' % (k * 8 + x), v[0] + v[1] if v[1:] else v[0])
+                    s = [COTA if c in d else 0 for c in (0, 1)]
+                    ent[k] = getattr(e, 'IJT%d' % (k * 8 + x)), s, s
+            if not ent:
+                continue
+            van = [c for c in (0, 1) if any(v[1][c] for v in ent.values())]
 
-            def sal(n, t, u, s, x=x):
-                medio[n * 8 + x] = combina('IJT%d' % (n * 8 + x),
-                                           [(1, t), (s, u)])
+            def sal(y, t, u, s, x=x, van=van):
+                v = combina('IMT', [(1, t), (s, u)])
+                if van == [0]:
+                    e.pon('IJT%d' % (y * 8 + x), v[0])
+                elif van == [1]:
+                    e.pon('IJT%d' % (y * 8 + x + 1), v[0] // P32)
+                else:
+                    e.pon('IJT%d' % (y * 8 + x), v[0] % P32)
+                    e.pon('IJT%d' % (y * 8 + x + 1), v[0] // P32)
+                for c in van:
+                    medio[y * 8 + x + c] = (getattr(e, 'IJT%d' % (y * 8 + x + c)),
+                                            [v[1][c]], [v[2][c]])
             una(ent, sal)
+        for k in range(corte + 1):
+            e.escribe(self.COEF + k, COTA)
         # filas
-        for y in range(8):
-            def sal(n, t, u, s):
+        for y in range(n):
+            def sal(x, t, u, s):
                 v = combina('IMT', [(1, t), (s, u)])
                 # escala total 2^22 * 8; +128 y redondeo
                 esc = 1 << 25
-                sesgo = -(-v[1] // esc) * esc
-                suma = sesgo - v[1] + 128 * esc + esc // 2
+                sesgo = -(-v[1][0] // esc) * esc
+                suma = sesgo - v[1][0] + 128 * esc + esc // 2
                 e.pon('IMT', (v[0] + suma) // esc)
                 o = sesgo // esc
                 e.si(e.IMT < o, lambda: e.pon('IMT', 0),
                      lambda: e.pon('IMT', e.IMT - o))
                 e.si(ex(255) < e.IMT, lambda: e.pon('IMT', 255))
-                e.escribe(e.IJPP + n, e.IMT)
-            una([medio[y * 8 + k] for k in range(8)], sal)
+                e.escribe(e.IJPP + x, e.IMT)
+            una({k: medio[y * 8 + k] for k in usa if y * 8 + k in medio}, sal)
             e.pon('IJPP', e.IJPP + e.IJST)
 
     def _linea_jpeg(self):
@@ -2525,8 +2935,9 @@ class Imagen:
 
         def comp():
             e.pon('IMQ', e.IMI * 8 + self.JC)
-            e.pon('IMB', e.lee(e.IMQ))
-            e.pon('IMP', e.IJLIN * e.lee(e.IMQ + 1) // e.IJVM
+            e.pon('IMU', e.IMI * 8 + self.JE)
+            e.pon('IMB', e.lee(e.IMU))
+            e.pon('IMP', e.IJLIN * e.lee(e.IMU + 1) // e.IJVM
                   * e.lee(e.IMQ + 7) + e.lee(e.IMQ + 5))
             e.pon('IMJ', e.IMI + self.LINEA)
             e.pon('IMK', e.IMW)
@@ -2552,6 +2963,117 @@ class Imagen:
         e.pon('IJLIN', e.IJLIN + 1)
         e.pon('IMRP', self.LINEA)
         e.pon('IMVP', e.IMROWL + self.LINEA)
+
+    # --- del JPEG al almacén, sin filas de por medio ---
+    # Lo normal al sacarlo a su escala: a cada muestra le toca una celda.  Vale con
+    # gris, luma y croma (enteras o con la croma a la mitad de ancho) y tintas.
+    def _mira_directa(self):
+        """IJPL = 1 si se puede, con sus tablas hechas; 2, croma a la mitad"""
+        e = self.e
+
+        def ancho(k):
+            return e.lee(self.JE + 8 * k)
+        lleno = igual(ancho(0), e.IJHM)
+
+        def gris():
+            # el color de cada valor, ya como va en el almacén
+            e.pon('IJPL', 1)
+            self._bucle('IMI', 256, lambda: (
+                e.pon('IMT', e.lee(e.IMI + self.CT)),
+                e.escribe(e.IMI + (self.CT + 256), (
+                    (e.IMT // S2 + 255 * 4096) * 4096 + e.IMT // S1 % S1) * 4096
+                    + e.IMT % S1)))
+
+        def limites():
+            self._bucle('IMI', 768, lambda: (
+                e.si(e.IMI < 256, lambda: e.pon('IMT', 0), lambda: e.si(
+                    e.IMI < 512, lambda: e.pon('IMT', e.IMI - 256),
+                    lambda: e.pon('IMT', 255))),
+                e.escribe(e.IMI + self.CT, e.IMT)))
+
+        def color():
+            e.pon('IJPL', lleno * igual(ancho(1), ancho(2))
+                  * (igual(ancho(1), e.IJHM)
+                     + igual(ancho(1) * 2, e.IJHM) * 2))
+            e.si(e.IJPL, limites)
+
+        def cuatro():
+            e.pon('IJPL', lleno * igual(ancho(1), e.IJHM)
+                  * igual(ancho(2), e.IJHM) * igual(ancho(3), e.IJHM))
+        e.si(igual(e.IMNC, 1), gris)
+        e.si(igual(e.IMNC, 3) * e.IMYCC * (1 - (0 < e.IMDEN))
+             * (1 - (0 < e.IMPF)), color)
+        e.si(igual(e.IMNC, 4), cuatro)
+
+    def _linea_directa(self):
+        e = self.e
+        for k in range(4):
+            q, u = self.JC + 8 * k, self.JE + 8 * k
+            e.si(ex(k) < e.IJNC, lambda k=k, q=q, u=u: e.pon(
+                'IJP%d' % k, e.IJLIN * e.lee(ex(u + 1)) // e.IJVM
+                * e.lee(ex(q + 7)) + e.lee(ex(q + 5))))
+        e.pon('IMK', e.IMW)
+
+        def gris():
+            e.mientras(e.IMK, lambda: (
+                e.escribe(e.IMOP, e.lee(e.lee(e.IJP0) + (self.CT + 256))),
+                e.pon('IJP0', e.IJP0 + 1), e.pon('IMOP', e.IMOP + 1),
+                e.pon('IMK', e.IMK - 1)))
+
+        def croma():
+            """Lo que suma a la luma cada canal, con el centro de la tabla"""
+            e.pon('IMU', e.lee(e.IJP1))
+            e.pon('IMT', e.lee(e.IJP2))
+            c0 = 256 * 65536 + 32768
+            e.pon('IMCR', (e.IMT * 91881 + (c0 - 128 * 91881)) // 65536 + self.CT)
+            e.pon('IMCG', (ex(c0 + 128 * (22554 + 46802)) - e.IMU * 22554
+                           - e.IMT * 46802) // 65536 + self.CT)
+            e.pon('IMCB', (e.IMU * 116130 + (c0 - 128 * 116130)) // 65536
+                  + self.CT)
+            e.pon('IJP1', e.IJP1 + 1)
+            e.pon('IJP2', e.IJP2 + 1)
+
+        def pixel(k):
+            e.pon('IMT', e.lee(e.IJP0 + k))
+            e.escribe(e.IMOP + k, (
+                (e.lee(e.IMT + e.IMCB) + 255 * 4096) * 4096
+                + e.lee(e.IMT + e.IMCG)) * 4096 + e.lee(e.IMT + e.IMCR))
+
+        def avanza(n):
+            e.pon('IJP0', e.IJP0 + n)
+            e.pon('IMOP', e.IMOP + n)
+            e.pon('IMK', e.IMK - n)
+
+        def entera():
+            e.mientras(e.IMK, lambda: (croma(), pixel(0), avanza(1)))
+
+        def mitad():
+            e.mientras(ex(1) < e.IMK, lambda: (
+                croma(), pixel(0), pixel(1), avanza(2)))
+            entera()
+
+        def cuatro():
+            def uno():
+                for k, c in enumerate(('IMCR', 'IMCG', 'IMCB', 'IMCK')):
+                    e.pon(c, e.lee(getattr(e, 'IJP%d' % k)))
+                    e.pon('IJP%d' % k, getattr(e, 'IJP%d' % k) + 1)
+                self._tintas_o_igual()
+                e.escribe(e.IMOP, e.IMK + 255 * P36)
+                e.pon('IMOP', e.IMOP + 1)
+                e.pon('IMI', e.IMI - 1)
+            e.pon('IMI', e.IMW)
+            e.pon('IMP', P32)
+            e.mientras(e.IMI, uno)
+        e.si(igual(e.IJNC, 1), gris)
+        e.si(igual(e.IJNC, 3), lambda: e.si(ex(1) < e.IJPL, mitad, entera))
+        e.si(igual(e.IJNC, 4), cuatro)
+        e.pon('IJLIN', e.IJLIN + 1)
+        e.pon('IMFILY', e.IMFILY + 1)
+        e.si(e.IMH <= e.IMFILY, lambda: (
+            e.pon('IMFIN', 1), e.pon('IJLINS', 0), e.pon('IMN', 0)))
+        # no queda ninguna fila por consumir
+        e.pon('IMRP', self.LINEA)
+        e.pon('IMVP', self.LINEA)
 
     def _coef_a_cero(self):
         """COEF en su sesgo, como lo deja cada transformada"""
@@ -2581,6 +3103,9 @@ class Imagen:
             e.pon('IMT', getattr(e, c0))
             e.pon(c0, getattr(e, c2))
             e.pon(c2, e.IMT)
+
+        for n in SITIO:             # tal cual, para `_sin_redondeo`
+            e.pon('IMO' + n, getattr(e, 'IM' + n))
 
         def redondea(a, b, c):
             """Cantos rectos a píxeles enteros: las tiras contiguas no dejan
@@ -2628,6 +3153,12 @@ class Imagen:
         """
         e, B = self.e, self.pin.B
         self.pin.vuelca()
+        self.pin._cambia()
+        # muy reducida, cada píxel es la media justa de lo que cae en él, y los
+        # cantos van donde tocan
+        e.pon('IMCA', (1 - e.IMSOLO) * (e.IMPXU * MUCHO < e.IMW)
+              * (e.IMPXV * MUCHO < e.IMH))
+        e.si(e.IMCA, lambda: [e.pon('IM' + n, getattr(e, 'IMO' + n)) for n in SITIO])
         e.si(1 - e.IMSOLO, lambda: e.pon('IMZ', 0))
         e.pon('IMZN', 0)
         # columnas de la matriz: dx1 dy1 (u) y dx2 dy2 (v), signo y magnitud
@@ -2685,9 +3216,190 @@ class Imagen:
                     a = x // 4 if k % 2 else SESGO_U // 2 - x // 4
                     b = y // 4 if k // 2 else SESGO_U // 2 - y // 4
                     e.pon('IMO%s%d' % (c, k), a + b)
-            self._contorno()
-            self._pasa()
+            # el recorte del lector puede ser mayor que el lienzo
+            self.pin._min('CX1', e.CX1, e.W)
+            self.pin._min('CY1', e.CY1, e.H)
+            e.pon('IMRA', (1 - (0 < e.IMZ)) * (1 - e.IMSOLO) * (1 - e.IMHAYM)
+                  * (1 - (0 < e.MSK)) * (1 - (e.ALFA < 255))
+                  * (1 - (0 < e.MODO))
+                  * igual(e.IMUY, SESGO_U) * igual(e.IMVX, SESGO_U)
+                  * igual(e.IMX0 % 256, 0) * igual(e.IMX1 % 256, 0)
+                  * igual(e.IMY0 % 256, 0) * igual(e.IMY2 % 256, 0)
+                  * (1 - e.IMCA))
+            e.si(e.IMRA, self._pasa_recta)
+            e.si(1 - e.IMRA, lambda: (self._contorno(), self._pasa()))
         e.si(e.IMDET, hay)
+
+    def _a_su_fila(self):
+        """IMUU, IMVV: u y v en el píxel (X, Y)"""
+        e = self.e
+        e.pon('IMYA', e.Y)
+        for d, o, px, py in (('IMUU', 'IMU0', 'IMUX', 'IMUY'),
+                             ('IMVV', 'IMVV0', 'IMVX', 'IMVY')):
+            e.pon(d, getattr(e, o))
+            for p, n in ((px, 'X'), (py, 'Y')):
+                self._signo('IMU', 'IMB', getattr(e, p), ex(SESGO_U))
+                e.pon('IMB', e.IMB * getattr(e, n))
+                e.si(ex(SESGO_U >> 3) < e.IMB,
+                     lambda: e.pon('IMB', SESGO_U >> 3))
+                e.si(e.IMU, lambda d=d: e.pon(d, getattr(e, d) - e.IMB),
+                     lambda d=d: e.pon(d, getattr(e, d) + e.IMB))
+
+    def _topa(self, d, s):
+        e = self.e
+        v = getattr(e, d)
+        e.si(v < s, lambda: e.pon(d, 0), lambda: e.pon(d, v - s))
+        e.si(ex(UNO - 1) < v, lambda: e.pon(d, UNO - 1))
+
+    def _vecinos(self, t, a, n, i, f):
+        """i, f = la muestra de antes de `t` y lo que pesa la siguiente, de 64"""
+        e = self.e
+        ff = getattr(e, f)
+        e.pon(f, getattr(e, t) * getattr(e, a) // (UNO * 4))
+        e.si(ff < 32, lambda: e.pon(f, 0), lambda: e.pon(f, ff - 32))
+        e.pon(i, ff // 64)
+        e.pon(f, ff % 64)
+        e.si(getattr(e, n) < getattr(e, i) + 2, lambda: (
+            e.pon(f, 0), e.pon(i, getattr(e, n) - 1)))
+
+    def _fila_ampliada(self):
+        """IMRC, IMRB: las filas de arriba y de abajo; IMRF lo que pesa esta"""
+        e = self.e
+        e.pon('IMTV', e.IMVV)
+        self._topa('IMTV', SESGO_U)
+        self._vecinos('IMTV', 'IMAV', 'IMAH', 'IMJ', 'IMRF')
+        e.pon('IMRC', e.IMJ * e.IMAW + e.IMAB)
+        e.pon('IMRB', e.IMRC)
+        e.si(e.IMRF, lambda: e.pon('IMRB', e.IMRC + e.IMAW))
+        e.pon('IMRI', e.IMAW)       # ninguna columna guardada
+
+    def _columna(self, k, i):
+        """La columna `i`, ya mezcladas sus dos filas: R B y G A"""
+        e = self.e
+        e.pon('IMQ', e.lee(e.IMRC + i))
+        e.pon('IMU', e.lee(e.IMRB + i))
+        for d, x in (('IMRP%d', 1), ('IMRQ%d', 4096)):
+            a, b = (v if x == 1 else v // x for v in (e.IMQ, e.IMU))
+            a, b = (v // (1 << 24) % 4096 * (1 << 24) + v % 4096
+                    for v in (a, b))
+            e.pon(d % k, a * (64 - e.IMRF) + b * e.IMRF)
+
+    def _columnas(self):
+        """Las dos del píxel, en IMRP y IMRQ, y en IMK lo que pesa la segunda"""
+        e = self.e
+        e.pon('IMTU', e.IMUU)
+        self._topa('IMTU', SESGO_U)
+        self._vecinos('IMTU', 'IMAU', 'IMAW', 'IMI', 'IMK')
+
+        def nueva():
+            # al avanzar una, la segunda pasa a ser la primera
+            e.si(igual(e.IMI, e.IMRI + 1), lambda: (
+                e.pon('IMRP0', e.IMRP1), e.pon('IMRQ0', e.IMRQ1)),
+                lambda: self._columna(0, e.IMI))
+            e.pon('IMRI', e.IMI)
+            e.si(e.IMI + 1 < e.IMAW, lambda: self._columna(1, e.IMI + 1))
+        e.si(1 - igual(e.IMI, e.IMRI), nueva)
+
+    def _pasa_recta(self):
+        """Imagen opaca de lados rectos y en píxeles enteros: por filas, sin
+        coberturas.  Da lo mismo que `_pasa`.  Si sale algo que no era opaco, deja
+        IMRA a 0 y se repite por allí: lo pintado ya era definitivo."""
+        e, pin, B = self.e, self.pin, self.pin.B
+        for a, z, p, q, c0, c1 in (('IMRX', 'IMRZ', 'IMX0', 'IMX1', 'CX0', 'CX1'),
+                                   ('IMRY', 'IMRW', 'IMY0', 'IMY2', 'CY0', 'CY1')):
+            pin._min(a, getattr(e, p) // 256, getattr(e, q) // 256)
+            pin._max(z, getattr(e, p) // 256, getattr(e, q) // 256)
+            pin._max(a, getattr(e, a), getattr(e, c0) + B // 256)
+            pin._min(z, getattr(e, z), getattr(e, c1) + B // 256)
+            e.pon(a, getattr(e, a) - B // 256)
+            e.si(getattr(e, z) < getattr(e, a) + B // 256,
+                 lambda a=a, z=z: e.pon(z, getattr(e, a) + B // 256))
+            e.pon(z, getattr(e, z) - B // 256)
+        e.pon('IMLIA', (e.IMAW < e.IMPXU + 1) * (e.IMAH < e.IMPXV + 1))
+
+        # con recorte se mezcla en los bordes, y eso no se puede repetir: antes
+        # hay que saber que es opaca
+        def opaca():
+            e.pon('BCL', (e.CLN - 1) * e.NPX + pin.CL)
+            e.pon('IMT', 0)
+            self._bucle('IMI', e.IMAW * e.IMAH, lambda: e.pon(
+                'IMT', e.lee(e.IMI + e.IMAB) // P36 + e.IMT))
+            e.pon('IMRA', igual(e.IMT, e.IMAW * e.IMAH * 255))
+        e.si(e.CLN, opaca)
+
+        topa = self._topa
+
+        def escribe():
+            """El color COLOR en el píxel I"""
+            def recortado():
+                e.pon('A', e.lee(e.BCL + e.I))
+                e.si(ex(254) < e.A, lambda: e.escribe(e.I + pin.LZ, e.COLOR),
+                     lambda: e.si(e.A, borde))
+
+            def borde():
+                e.pon('A', 255)
+                e.pon('CR', e.COLOR % 256)
+                e.pon('CG', e.COLOR // 256 % 256)
+                e.pon('CB', e.COLOR // 65536)
+                pin.compone()
+            e.si(e.CLN, recortado, lambda: e.escribe(e.I + pin.LZ, e.COLOR))
+
+        def reducida():
+            # las dos filas de muestras de cada píxel
+            for k, r in ((0, 'IMRP0'), (2, 'IMRP1')):
+                e.pon('IMTV', e.IMVV + getattr(e, 'IMOV%d' % k))
+                topa('IMTV', SESGO_U + SESGO_U // 2)
+                e.pon(r, e.IMTV * e.IMAV // (UNO * 256) * e.IMAW + e.IMAB)
+
+            def pixel():
+                for k, d in ((0, 'IMTU'), (1, 'IMTV')):
+                    e.pon(d, e.IMUU + getattr(e, 'IMOU%d' % k))
+                    topa(d, SESGO_U + SESGO_U // 2)
+                    e.pon(d, getattr(e, d) * e.IMAU // (UNO * 256))
+                e.pon('IMSUM', e.lee(e.IMRP0 + e.IMTU) + e.lee(e.IMRP0 + e.IMTV)
+                      + e.lee(e.IMRP1 + e.IMTU) + e.lee(e.IMRP1 + e.IMTV)
+                      + 2 * (1 + (1 << 12) + (1 << 24)))
+
+                def pinta():
+                    e.pon('COLOR', e.IMSUM // (1 << 26) % 256 * 65536
+                          + e.IMSUM // (1 << 14) % 256 * 256
+                          + e.IMSUM // 4 % 256)
+                    escribe()
+                    e.pon('IMUU', e.IMUU + e.IMUX - SESGO_U)
+                    e.pon('I', e.I + 1)
+                    e.pon('X', e.X + 1)
+                e.si(e.IMSUM < 1020 * P36, lambda: (
+                    e.pon('IMRA', 0), e.pon('X', e.IMRZ)), pinta)
+            e.mientras(e.X < e.IMRZ, pixel)
+
+        def ampliada():
+            self._fila_ampliada()
+
+            def pixel():
+                self._columnas()
+                med = 2560 * (1 + (1 << 24))
+                e.pon('IMA', e.IMRP0 * (64 - e.IMK) + e.IMRP1 * e.IMK + med)
+                e.pon('IMB', e.IMRQ0 * (64 - e.IMK) + e.IMRQ1 * e.IMK + med)
+
+                def pinta():
+                    e.pon('COLOR', e.IMA // (1 << 36) % 256 * 65536
+                          + e.IMB // 4096 % 256 * 256 + e.IMA // 4096 % 256)
+                    escribe()
+                    e.pon('IMUU', e.IMUU + e.IMUX - SESGO_U)
+                    e.pon('I', e.I + 1)
+                    e.pon('X', e.X + 1)
+                e.si(e.IMB // (1 << 24) < 255 * 4096 + 2560, lambda: (
+                    e.pon('IMRA', 0), e.pon('X', e.IMRZ)), pinta)
+            e.mientras(e.X < e.IMRZ, pixel)
+        e.pon('Y', e.IMRY)
+
+        def fila():
+            e.pon('X', e.IMRX)
+            e.pon('I', e.Y * e.W + e.X)
+            self._a_su_fila()
+            e.si(e.IMLIA, ampliada, reducida)
+            e.pon('Y', e.Y + 1)
+        e.mientras((e.Y < e.IMRW) * e.IMRA, fila)
 
     def _contorno(self):
         """Aristas del paralelogramo en el acumulador del pintor"""
@@ -2713,6 +3425,9 @@ class Imagen:
         # al ampliar se interpola entre muestras; al reducir se promedia
         e.pon('IMLIA', (e.IMAW < e.IMPXU + 1) * (e.IMAH < e.IMPXV + 1))
         e.pon('IMLIM', (e.IMMW < e.IMPXU + 1) * (e.IMMH < e.IMPXV + 1) * e.IMHAYM)
+        # sin giro, la v es la misma en toda la fila
+        e.pon('IMREC', igual(e.IMUY, SESGO_U) * igual(e.IMVX, SESGO_U))
+        e.pon('IMCA', e.IMCA * e.IMREC * (1 - e.IMLIA))
 
         def nivel():
             """Como `recorta`, pero la cobertura la da la máscara"""
@@ -2724,29 +3439,25 @@ class Imagen:
             pin._max('IMZN', e.NIVEL, e.CLN + 1)
             e.si(e.NPL - e.USO < e.IMZN, lambda: (
                 e.pon('IMZN', 0), e.pon('CX1', e.CX0)))
-            e.si(e.IMZN, lambda: e.pon(
-                'BCLN', (e.IMZN - 1) * e.NPX + pin.CL))
+            e.si(e.IMZN, lambda: (
+                e.pon('BCLN', (e.IMZN - 1) * e.NPX + pin.CL),
+                pin._nivel_nuevo(e.IMZN)))
             for n in CAJA:
                 e.pon('IMZ' + n, getattr(e, n))
         e.si(e.IMZ, nivel)
 
         def pixel():
-            def fila():
-                # u y v en el primer píxel visible de la fila
-                e.pon('IMYA', e.Y)
-                for d, o, px, py in (('IMUU', 'IMU0', 'IMUX', 'IMUY'),
-                                     ('IMVV', 'IMVV0', 'IMVX', 'IMVY')):
-                    e.pon(d, getattr(e, o))
-                    for p, n in ((px, 'X'), (py, 'Y')):
-                        self._signo('IMU', 'IMB', getattr(e, p), ex(SESGO_U))
-                        e.pon('IMB', e.IMB * getattr(e, n))
-                        e.si(ex(SESGO_U >> 3) < e.IMB,
-                             lambda: e.pon('IMB', SESGO_U >> 3))
-                        e.si(e.IMU, lambda d=d: e.pon(d, getattr(e, d) - e.IMB),
-                             lambda d=d: e.pon(d, getattr(e, d) + e.IMB))
-            e.si(1 - igual(e.IMYA, e.Y), fila)
+            # u y v en el primer píxel visible de la fila
+            e.si(1 - igual(e.IMYA, e.Y), lambda: (
+                self._a_su_fila(), e.si(e.IMREC, prepara_fila)))
             e.si(e.IMZN, lambda: e.escribe(e.BCLN + e.I, 0))
-            e.si(e.A, cubierto)
+            # donde no se va a ver no hace falta el color
+            e.pon('IMVE', e.A)
+            e.si(e.CLN * e.A, lambda: e.pon('IMVE', e.lee(e.BCL + e.I)))
+            e.pon('IMBOR', (e.IMVE < 255) + (e.A < 255))
+            e.si(e.MSK * (1 - e.KNO) * (1 - (0 < e.IMZ)), lambda: e.pon(
+                'IMVE', e.lee(pin._plano(e.MSK) + e.I) * e.IMVE))
+            e.si(e.IMVE, cubierto)
             e.pon('IMUU', e.IMUU + e.IMUX - SESGO_U)
             e.pon('IMVV', e.IMVV + e.IMVX - SESGO_U)
 
@@ -2763,6 +3474,105 @@ class Imagen:
                 e.si(tt < s, lambda t=t: e.pon(t, 0),
                      lambda t=t, tt=tt, s=s: e.pon(t, tt - s))
                 e.si(ex(UNO - 1) < tt, lambda t=t: e.pon(t, UNO - 1))
+
+        def prepara_fila():
+            for k, a, m in ((0, 'IMRP0', 'IMRM0'), (2, 'IMRP1', 'IMRM1')):
+                e.pon('IMTV', e.IMVV + getattr(e, 'IMOV%d' % k))
+                self._topa('IMTV', SESGO_U + SESGO_U // 2)
+                e.si(1 - e.IMLIA, lambda: e.pon(
+                    a, e.IMTV * e.IMAV // (UNO * 256) * e.IMAW + e.IMAB))
+                e.si(e.IMHAYM, lambda: e.pon(
+                    m, e.IMTV * e.IMMV // (UNO * 256) * e.IMMW + e.IMMB))
+            e.si(e.IMLIA, self._fila_ampliada)
+            e.si(e.IMCA, lambda: tramo('V', e.IMVV, e.IMVY, e.IMAV, e.IMAH))
+
+        def tramo(d, o, paso, a, n):
+            """IMC`d`0..1: lo que ocupa el píxel, en 1/256 de grupo"""
+            self._signo('IMT', 'IMU', paso, ex(SESGO_U))
+            for k in (0, 1):
+                t = 'IMC%s%d' % (d, k)
+                e.pon(t, o + e.IMU // 2 if k else o - e.IMU // 2)
+                self._topa(t, SESGO_U)
+                e.pon(t, getattr(e, t) * a // UNO)
+
+        def reparto(d, i, w, n, cuerpo):
+            """cuerpo() con cada grupo del tramo en `i` y su peso en `w`"""
+            a, z = getattr(e, 'IMC%s0' % d), getattr(e, 'IMC%s1' % d)
+            e.pon(i, a // 256)
+
+            def uno():
+                ii = getattr(e, i)
+                e.pon(w, 256)
+                e.si(ii * 256 < a, lambda: e.pon(w, ii * 256 + 256 - a))
+                e.si(z < ii * 256 + 256, lambda: e.pon(
+                    w, getattr(e, w) + z - (ii * 256 + 256)))
+                e.si(ii < n, cuerpo)
+                e.pon(i, ii + 1)
+            e.mientras(getattr(e, i) * 256 < z, uno)
+
+        def en_caja():
+            tramo('U', e.IMUU, e.IMUX, e.IMAU, e.IMAW)
+            for c in ('IMA', 'IMB', 'IMCP'):
+                e.pon(c, 0)
+
+            def fila_():
+                def grupo():
+                    e.pon('IMU', e.IMCX * e.IMCY)
+                    q = e.IMQ
+                    e.pon('IMQ', e.lee(e.IMJ * e.IMAW + e.IMI + e.IMAB))
+                    e.pon('IMA', (q // (1 << 24) % 4096 * P32 + q % 4096)
+                          * e.IMU + e.IMA)
+                    e.pon('IMB', (q // P36 * P32 + q // 4096 % 4096)
+                          * e.IMU + e.IMB)
+                    e.pon('IMCP', e.IMCP + e.IMU)
+                reparto('U', 'IMI', 'IMCX', e.IMAW, grupo)
+            reparto('V', 'IMJ', 'IMCY', e.IMAH, fila_)
+
+            def media():
+                def campo(v):
+                    return (v * 4 + e.IMCP // 2) // e.IMCP
+                e.pon('IMSUM', campo(e.IMB // P32) * P36
+                      + campo(e.IMA // P32) * (1 << 24)
+                      + campo(e.IMB % P32) * 4096 + campo(e.IMA % P32))
+            e.si(e.IMCP, media, lambda: muestras(
+                'IMSUM', e.IMAU, e.IMRP0, e.IMRP1, False))
+
+        def muestras(d, ancho, f0, f1, solo):
+            for k, c in ((0, 'IMI'), (1, 'IMK')):
+                e.pon('IMTU', e.IMUU + getattr(e, 'IMOU%d' % k))
+                self._topa('IMTU', SESGO_U + SESGO_U // 2)
+                e.pon(c, e.IMTU * ancho // (UNO * 256))
+            leidas = [e.lee(f + c) for f in (f0, f1) for c in (e.IMI, e.IMK)]
+            if solo:
+                leidas = [v % 4096 for v in leidas]
+            e.pon(d, leidas[0] + leidas[1] + leidas[2] + leidas[3])
+
+        def recto():
+            """Lo mismo que lo de abajo, con las filas ya sabidas, y la máscara
+            primero: si es cero no hay más que hacer"""
+            e.si(e.IMHAYM, lambda: e.si(
+                e.IMLIM, lambda: (situa(None), lineal('IMSM', 'M')),
+                lambda: muestras('IMSM', e.IMMU, e.IMRM0, e.IMRM1, True)))
+
+            def ampliado():
+                self._columnas()
+                med = 512 * (1 + (1 << 24))
+                e.pon('IMA', e.IMRP0 * (64 - e.IMK) + e.IMRP1 * e.IMK + med)
+                e.pon('IMB', e.IMRQ0 * (64 - e.IMK) + e.IMRQ1 * e.IMK + med)
+                junta('IMSUM')
+            e.si(e.IMSM + (1 - e.IMHAYM), lambda: e.si(
+                e.IMLIA, ampliado,
+                lambda: e.si(e.IMCA, en_caja, lambda: muestras(
+                    'IMSUM', e.IMAU, e.IMRP0, e.IMRP1, False))))
+
+        def girado():
+            e.si(1 - e.IMLIA * (e.IMLIM + 1 - e.IMHAYM), cuatro)
+            e.si(e.IMLIA + e.IMLIM, centro)
+
+        def junta(d):
+            e.pon(d, e.IMB // (1 << 34) * 4096 + e.IMA // (1 << 34))
+            e.pon(d, getattr(e, d) * 4096 + e.IMB % (1 << 24) // 1024)
+            e.pon(d, getattr(e, d) * 4096 + e.IMA % (1 << 24) // 1024)
 
         def cuatro():
             for k in range(4):
@@ -2814,9 +3624,7 @@ class Imagen:
             if l == 'M':
                 e.pon(d, e.IMA % (1 << 24) // 1024)
                 return
-            e.pon(d, e.IMB // (1 << 34) * 4096 + e.IMA // (1 << 34))
-            e.pon(d, getattr(e, d) * 4096 + e.IMB % (1 << 24) // 1024)
-            e.pon(d, getattr(e, d) * 4096 + e.IMA % (1 << 24) // 1024)
+            junta(d)
 
         def centro():
             situa(None)
@@ -2826,14 +3634,17 @@ class Imagen:
         def cubierto():
             e.pon('IMSUM', 0)
             e.pon('IMSM', 0)
-            e.si(1 - e.IMLIA * (e.IMLIM + 1 - e.IMHAYM), cuatro)
-            e.si(e.IMLIA + e.IMLIM, centro)
+            e.si(e.IMREC, recto, girado)
+            e.si(e.IMSM + (1 - e.IMHAYM), con_color)
+
+        def con_color():
             e.pon('IMA0', e.A)
             e.pon('IMT', e.IMSUM // (1 << 36))
 
             def tinta():
                 # IMSUM % 4096: cuánta tinta
                 e.pon('A', (e.IMSUM % 4096 * e.A + 510) // 1020)
+                e.si(ex(255) < e.RR, lambda: e.pon('A', 0))
                 for c, r in (('CR', 'RR'), ('CG', 'RG'), ('CB', 'RB')):
                     e.pon(c, getattr(e, r))
 
@@ -2858,13 +3669,36 @@ class Imagen:
                 e.si(igual(e.IMT, 1020), llena,
                      lambda: e.si(e.IMT, parcial, lambda: e.pon('A', 0)))
             e.si(e.IMSOLO, tinta, color)
+
+            def sin_matte():
+                """El color venía ya multiplicado por la opacidad"""
+                for c, m in (('CR', e.IMMR), ('CG', e.IMMG), ('CB', e.IMMAZ)):
+                    v = getattr(e, c)
+
+                    def menos(c=c, m=m, v=v):
+                        e.pon('IMT', (m - v) * 1020 // e.IMSM)
+                        e.si(m < e.IMT, lambda: e.pon('IMT', m))
+                        e.pon(c, m - e.IMT)
+
+                    def mas(c=c, m=m, v=v):
+                        e.pon('IMT', (v - m) * 1020 // e.IMSM + m)
+                        e.si(ex(255) < e.IMT, lambda: e.pon('IMT', 255))
+                        e.pon(c, e.IMT)
+                    e.si(v < m, menos, mas)
+            e.si(e.IMMAT * e.IMHAYM * (1 - e.IMSOLO) * (0 < e.IMSM), sin_matte)
             e.si(e.IMHAYM, lambda: e.pon('A', (e.IMSM * e.A + 510) // 1020))
             e.pon('COLOR', (e.CB * 256 + e.CG) * 256 + e.CR)
 
             def figura():
                 e.si(e.CLN, lambda: pin._por(e.lee(e.BCL + e.I)))
                 e.escribe(e.BCLN + e.I, e.A)
-            e.si(e.IMZN, figura, lambda: e.si(e.A, pin.compone))
+
+            def compone():
+                e.pon('IMT', e.BORDES)
+                pin.compone()
+                # lo transparente de la foto no es un borde
+                e.si(1 - (0 < e.IMBOR), lambda: e.pon('BORDES', e.IMT))
+            e.si(e.IMZN, figura, lambda: e.si(e.A, compone))
             e.pon('A', e.IMA0)
 
         pin._barre(pixel)
@@ -2872,3 +3706,4 @@ class Imagen:
 
 
 COTA = 1 << 15              # sesgo y magnitud máxima de un coeficiente
+CORTES = 2, 9, 20, 35, 63   # últimos de una diagonal del zigzag

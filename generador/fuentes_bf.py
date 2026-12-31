@@ -189,7 +189,7 @@ def _nombres_escalares():
     nombres += ['CFF_FM', 'CFF_FMI', 'CFF_FMT', 'MT_HAY']
     nombres += ['MT_%s%s' % (v, c) for v in 'BCD' for c in 'MN']
     # avances de la fuente en uso (fuentes_contornos_runtime)
-    nombres += ['WA_SELLO'] + ['WA_%s' % c for c in 'INVFA']
+    nombres += ['FF_EPOCA', 'WA_BANCO', 'WA_ULTIMO', 'WA_SELLO'] + ['WA_%s' % c for c in 'INVFA']
     # filtros del stream de la fuente
     nombres += ['FL_%s' % x for x in ('POS', 'COD', 'OK', 'K1', 'K2', 'N',
                                       'SIG', 'ARR', 'ASC', 'ACC', 'CNT',
@@ -200,6 +200,10 @@ def _nombres_escalares():
     nombres += ['W%d' % i for i in range(48)]
     nombres += ['H%d' % i for i in range(160)]
     nombres += ['CS_LLAM']
+    # subrutinas que solo mueven el punto: ver _sm_mira
+    nombres += ['CT_SOLO'] + ['SM_' + n for n in (
+        'ACT', 'OK', 'MOV', 'PROF', 'CL', 'CLA', 'I', 'Q', 'F', 'XM', 'XN', 'YM', 'YN',
+        'AM', 'AN', 'BM', 'BN', 'G', 'H', 'P', 'S', 'V')]
     if len(set(nombres)) != len(nombres):
         raise AssertionError('nombres escalares duplicados')
     return tuple(nombres)
@@ -208,6 +212,7 @@ def _nombres_escalares():
 _ESCALARES = _nombres_escalares()
 
 
+BITS_SM = 6             # subrutinas que solo mueven que se recuerdan
 MAX_LLAMADAS = 2000     # subrutinas que puede llamar el programa de una letra
 MAX_COMPUESTOS = 6      # compuestos dentro de compuestos
 CP_MARCO = 16           # celdas de cada uno en CP_PILA
@@ -223,6 +228,7 @@ def _arrays(max_puntos, max_pila, max_sub):
         ('TT_FLAGS', max_puntos),
         ('CP_PILA', MAX_COMPUESTOS * CP_MARCO),
         ('FILAS_ARR', 8),
+        *(('SMT_' + n, 1 << BITS_SM) for n in ('CL', 'XM', 'XN', 'YM', 'YN')),
     )
 
 
@@ -1796,6 +1802,7 @@ def _t2_paridad(e, n, out):
 
 def _t2_append_punto(e):
     L = e.L
+    e.clear(L['CT_SOLO'])
     flag = L['H84']
     idx = L['H85']
     cmax = L['H86']
@@ -1857,8 +1864,15 @@ def _t2_mover(e, dxm, dxn, dym, dyn):
 
     # dentro de un flex de Type 1 solo se mueve el punto
     def empieza():
-        e.if_nonzero(L['GID_I'], lambda: _t2_finalizar_contorno(e))
-        _t2_iniciar_contorno(e)
+        # detrás de otro movimiento, el contorno de un punto que dejó aquel no
+        # es nada: sigue siendo el mismo, en otro sitio
+        def nuevo():
+            e.if_nonzero(L['GID_I'], lambda: _t2_finalizar_contorno(e))
+            _t2_iniciar_contorno(e)
+        e.set(L['SM_V'], 1)
+        e.if_nonzero(L['CT_SOLO'], lambda: (e.sub(L['N_PUNTOS'], 1),
+                                            e.clear(L['SM_V'])))
+        e.b.if_(L['SM_V'], nuevo)
     e.if_zero(L['T1_FLEX'], empieza)
     sadd(e, L['XACT_M'], L['XACT_N'], dxm, dxn, tm, tn)
     _pon(e, tm, L['XACT_M'])
@@ -1866,9 +1880,104 @@ def _t2_mover(e, dxm, dxn, dym, dyn):
     sadd(e, L['YACT_M'], L['YACT_N'], dym, dyn, tm, tn)
     _pon(e, tm, L['YACT_M'])
     _pon(e, tn, L['YACT_N'])
-    e.if_zero(L['T1_FLEX'], lambda: _t2_append_punto(e))
+
+    def pone():
+        _pon(e, L['N_PUNTOS'], tm)
+        _t2_append_punto(e)
+        e.lt(tm, L['N_PUNTOS'], L['CT_SOLO'])
+    e.if_zero(L['T1_FLEX'], pone)
     e.clear(tm)
     e.clear(tn)
+
+
+# --- subrutinas que solo mueven el punto ---
+# Un programa puede llamar miles de veces a una subrutina larga que no hace más
+# que moverse.  La primera vez que se ejecuta una se mira si es así, y si lo es se
+# apunta cuánto se mueve; las siguientes son un movimiento.
+
+def _sm_olvida(e):
+    L = e.L
+    e.clear(L['SM_ACT'])
+    e.clear(L['SM_CL'])
+    e.set(L['SM_I'], 1 << BITS_SM)
+
+    def una():
+        e.sub(L['SM_I'], 1)
+        escribir_arr(e, 'SMT_CL', L['SM_I'], L['SM_CL'])
+    e.b.while_(L['SM_I'], una)
+
+
+def _sm_mira(e):
+    """Se acaba de entrar en una subrutina, de CS_POS a CS_END"""
+    L = e.L
+    f = L['SM_F']
+
+    def larga():
+        _pon(e, L['CS_POS'], L['SM_CL'])
+        e.add_cell(L['SM_CL'], L['FB_BASE'])
+        e.add(L['SM_CL'], 1)
+        e.partir(L['SM_CL'], BITS_SM, L['SM_Q'], L['SM_I'])
+        leer_arr(e, 'SMT_CL', L['SM_I'], L['SM_Q'])
+        e.igual_celda(L['SM_Q'], L['SM_CL'], L['SM_H'])
+        e.set(f, 1)
+        for n in ('SM_H', 'SM_ACT'):
+            e.if_nonzero(L[n], lambda: e.clear(f))
+        e.b.if_(f, apunta)
+        e.b.if_(L['SM_H'], sabida)
+
+    def sabida():
+        for n in ('XM', 'XN', 'YM', 'YN'):
+            leer_arr(e, 'SMT_' + n, L['SM_I'], L['SM_' + n])
+        _t2_width_consume(e, 0)
+        _t2_mover(e, *(L['SM_' + n] for n in ('XM', 'XN', 'YM', 'YN')))
+        _t2_reset_stack(e)
+        e.set(L['SM_MOV'], 1)
+        _t2_pop_frame(e)
+
+    def apunta():
+        e.set(L['SM_ACT'], 1)
+        e.set(L['SM_OK'], 1)
+        e.clear(L['SM_MOV'])
+        _pon(e, L['CS_FR_DEPTH'], L['SM_PROF'])
+        for a, d in (('SM_AM', 'XACT_M'), ('SM_AN', 'XACT_N'),
+                     ('SM_BM', 'YACT_M'), ('SM_BN', 'YACT_N')):
+            _pon(e, L[d], L[a])
+        _pon(e, L['SM_CL'], L['SM_CLA'])
+
+    # celdas propias en vez de un `si` dentro de otro, que aquí ya hay muchos
+    _pon(e, L['CS_POS'], L['SM_Q'])
+    e.add(L['SM_Q'], 64)
+    e.lt(L['SM_Q'], L['CS_END'], L['SM_G'])
+    for n in ('ES_T1', 'STK_N'):
+        e.if_nonzero(L[n], lambda: e.clear(L['SM_G']))
+    e.b.if_(L['SM_G'], larga)
+
+
+def _sm_acaba(e):
+    """Se va a salir de una subrutina"""
+    L = e.L
+
+    def esta():
+        e.clear(L['SM_ACT'])
+        e.set(L['SM_S'], 1)
+        e.if_nonzero(L['STK_N'], lambda: e.clear(L['SM_S']))
+        for n in ('SM_OK', 'SM_MOV'):
+            e.if_zero(L[n], lambda: e.clear(L['SM_S']))
+        e.b.if_(L['SM_S'], guarda)
+
+    def guarda():
+        e.partir(L['SM_CLA'], BITS_SM, L['SM_Q'], L['SM_I'])
+        ssub(e, L['XACT_M'], L['XACT_N'], L['SM_AM'], L['SM_AN'],
+             L['SM_XM'], L['SM_XN'])
+        ssub(e, L['YACT_M'], L['YACT_N'], L['SM_BM'], L['SM_BN'],
+             L['SM_YM'], L['SM_YN'])
+        for n in ('XM', 'XN', 'YM', 'YN'):
+            escribir_arr(e, 'SMT_' + n, L['SM_I'], L['SM_' + n])
+        escribir_arr(e, 'SMT_CL', L['SM_I'], L['SM_CLA'])
+
+    e.igual_celda(L['CS_FR_DEPTH'], L['SM_PROF'], L['SM_P'])
+    e.if_zero(L['SM_ACT'], lambda: e.clear(L['SM_P']))
+    e.b.if_(L['SM_P'], esta)
 
 
 def _t2_abre_si_falta(e):
@@ -1934,6 +2043,7 @@ def _t2_width_consume(e, even_odd):
 def _t2_pop_frame(e):
     L = e.L
     idx = L['CS_IDX2']
+    _sm_acaba(e)
     e.sub(L['CS_FR_DEPTH'], 1)
     _pon(e, L['CS_FR_DEPTH'], idx)
     leer_arr(e, 'SUB_POS', idx, L['CS_POS'])
@@ -2290,7 +2400,9 @@ def _t2_preparar_subr(e, pref, vm, vn):
                     e.if_nonzero(L['ES_T1'], lambda: fuente_tipo1.entrada_subr(
                         e, idxm, L['CS_POS'], L['CS_END']))
                 e.clear(idxf)
+                _sm_mira(e)
 
+            e.if_zero(L['H21'], lambda: e.clear(L['SM_OK']))
             e.if_nonzero(L['H21'], meter)
 
         e.if_nonzero(L['H19'], si_valido)
@@ -2353,6 +2465,10 @@ def _seac(e, primero):
     if 'FF_ARENA' in L:
         e.if_zero(L['SE_HECHO'], hace)
     e.clear(L['CS_LOOP'])
+
+
+# abs, add, sub, neg, drop, mul, dup, exch
+T2_CUENTAS = (9, 10, 11, 14, 18, 24, 27, 28)
 
 
 def _t1_escape(e, cod):
@@ -2430,7 +2546,35 @@ def _t1_escape(e, cod):
         _t2_leer_arg(e, n, bm, bn)
         sadd(e, am, an, L['SE_XM'], L['SE_XN'], L['XACT_M'], L['XACT_N'])
         sadd(e, bm, bn, L['SE_YM'], L['SE_YN'], L['YACT_M'], L['YACT_N'])
-    if cod == 6:
+    def cuenta():
+        # con uno (abs, neg, dup, drop) o con dos (add, sub, mul, exch)
+        cima(1, bm, bn)
+        e.sub(L['STK_N'], 1)
+        if cod in (10, 11, 24, 28):
+            cima(1, am, an)
+            e.sub(L['STK_N'], 1)
+        rm, rn = L['TW10'], L['TW11']
+        if cod == 9:
+            e.clear(bn)
+        elif cod == 10:
+            sadd(e, am, an, bm, bn, rm, rn)
+        elif cod == 11:
+            ssub(e, am, an, bm, bn, rm, rn)
+        elif cod == 14:
+            sneg(e, bm, bn, rm, rn)
+        elif cod == 24:
+            smul(e, am, an, bm, bn, rm, rn)
+        if cod in (9, 27, 28):
+            _t2_push(e, bm, bn)
+        if cod == 27:
+            _t2_push(e, bm, bn)
+        elif cod == 28:
+            _t2_push(e, am, an)
+        elif cod in (10, 11, 14, 24):
+            _t2_push(e, rm, rn)
+    if cod in T2_CUENTAS:
+        al_menos(2 if cod in (10, 11, 24, 28) else 1, cuenta)
+    elif cod == 6:
         al_menos(5, lambda: _seac(e, 1))
     elif cod == 7:
         margen()
@@ -2478,7 +2622,14 @@ def _t2_operadores(e):
         e.if_nonzero(L['CV_R'], lambda: e.set(L['CS_K'], n))
         e.sub(L['CS_K'], n)
 
+    def justo(n):
+        # ¿sin nada de más en la pila?
+        e.set(L['SM_MOV'], 1)
+        e.igual_const(L['STK_N'], n, L['CV_F'])
+        e.if_zero(L['CV_F'], lambda: e.clear(L['SM_OK']))
+
     def rmoveto():
+        justo(2)
         _t2_width_consume(e, 0)
         ultimos(2)
         _t2_leer_arg(e, L['CS_K'], L['CS_DX_M'], L['CS_DX_N'])
@@ -2488,6 +2639,7 @@ def _t2_operadores(e):
         _t2_reset_stack(e)
 
     def hmoveto():
+        justo(1)
         _t2_width_consume(e, 1)
         ultimos(1)
         _t2_leer_arg(e, L['CS_K'], L['CS_DX_M'], L['CS_DX_N'])
@@ -2496,6 +2648,7 @@ def _t2_operadores(e):
         _t2_reset_stack(e)
 
     def vmoveto():
+        justo(1)
         _t2_width_consume(e, 1)
         ultimos(1)
         _t2_leer_arg(e, L['CS_K'], L['CS_DY_M'], L['CS_DY_N'])
@@ -2622,10 +2775,10 @@ def _t2_operadores(e):
         def otras():
             # las que dejan algo en la pila, y las que la vacían
             e.set(L['CV_ACT'], 1)
-            for cod in (12, 16, 17, 6, 7):
+            for cod in (12, 16, 17, 6, 7) + T2_CUENTAS:
                 def es(cod=cod):
                     _t1_escape(e, cod)
-                    if cod in (12, 16, 17):
+                    if cod not in (6, 7):
                         e.clear(L['CV_ACT'])
                 e.igual_const(L['CS_B1'], cod, L['CV_F'])
                 e.if_nonzero(L['CV_F'], es)
@@ -2648,22 +2801,25 @@ def _t2_operadores(e):
         _t2_reset_stack(e)
 
     e.clear(L['CV_OP'])
-    eq_accion(1, stems_consumir)
-    eq_accion(3, stems_consumir)
-    eq_accion(18, stems_consumir)
-    eq_accion(23, stems_consumir)
-    eq_accion(19, hintmask)
-    eq_accion(20, hintmask)
+
+    def otra(val, accion):
+        eq_accion(val, lambda: (e.clear(L['SM_OK']), accion()))
+    otra(1, stems_consumir)
+    otra(3, stems_consumir)
+    otra(18, stems_consumir)
+    otra(23, stems_consumir)
+    otra(19, hintmask)
+    otra(20, hintmask)
     eq_accion(21, rmoveto)
     eq_accion(22, hmoveto)
     eq_accion(4, vmoveto)
-    eq_accion(5, rlineto)
-    eq_accion(6, hlineto)
-    eq_accion(7, vlineto)
-    eq_accion(14, endchar)
-    eq_accion(12, escape)
-    eq_accion(9, cierra)
-    eq_accion(13, margen)
+    otra(5, rlineto)
+    otra(6, hlineto)
+    otra(7, vlineto)
+    otra(14, endchar)
+    otra(12, escape)
+    otra(9, cierra)
+    otra(13, margen)
     eq_accion(10, lambda: _t2_call_subr(e, True))
     eq_accion(29, lambda: _t2_call_subr(e, False))
     def retorno():
@@ -2672,11 +2828,11 @@ def _t2_operadores(e):
         e.clear(L['CS_FLAG4'])
     eq_accion(11, retorno)
     for code in (8, 24, 25, 26, 27, 30, 31):
-        eq_accion(code, lambda: _pon(e, L['CS_B0'], L['CV_OP']))
+        otra(code, lambda: _pon(e, L['CS_B0'], L['CV_OP']))
     e.if_nonzero(L['CV_OP'], lambda: _t2_curvas(e))
     # desconocidos: se limpia la pila
     for code in (0, 2, 15, 16, 17):
-        eq_accion(code, lambda: _t2_reset_stack(e))
+        otra(code, lambda: _t2_reset_stack(e))
 
 
 def emitir_type2_gid(e, gid):
@@ -2763,7 +2919,7 @@ def _un_programa(e, gid):
                  ('SE_YM', 'YACT_M'), ('SE_YN', 'YACT_N')):
         _pon(e, L[a], L[d])
     for n in ('T1_FLEX', 'STK_N', 'STK_OFF', 'CS_FR_DEPTH', 'CS_STEMS',
-              'CS_TERM', 'CS_LLAM'):
+              'CS_TERM', 'CS_LLAM', 'CT_SOLO', 'SM_ACT'):
         e.clear(L[n])
     # Type 1 no trae la anchura en la pila
     _pon(e, L['ES_T1'], L['CS_WIDTH_SET'])
@@ -2913,15 +3069,36 @@ def emitir_parsear_cff(e):
     _pon(e, L['IDX_DATA'], L['CFF_CS_DATA'])
     _pon(e, L['IDX_OSZ'], L['CFF_CS_OSZ'])
     _pon(e, L['IDX_N'], L['NUM_GID'])
+    _sm_olvida(e)
     # el Private (con varios en las fuentes CID) se lee al pedir un glifo
     e.clear(L['CFF_FD_ACT'])
 
 
-def _cff_matriz(e):
+def _cff_matriz(e, mil=False):
     """UPM y MT_* del /FontMatrix cuyos operandos empiezan en CFF_FM."""
     if 'FF_ARENA' in e.L:
         import fuente_tipo1
-        fuente_tipo1.matriz_cff(e, e.L['CFF_FM'])
+        fuente_tipo1.matriz_cff(e, e.L['CFF_FM'], mil)
+
+
+def _cff_matriz_doble(e):
+    """La del Font DICT (CFF_FM) por la de la fuente (CFF_FMT).  Si las dos
+    son la entera, sale una escala disparatada y vale una."""
+    L = e.L
+    upm, hay, q, r = (L['W%d' % i] for i in range(12, 16))
+    _cff_matriz(e, True)
+    _pon(e, L['UPM'], upm)
+    _pon(e, L['MT_HAY'], hay)
+
+    def derecha():
+        _pon(e, L['CFF_FMT'], L['CFF_FM'])
+        _cff_matriz(e)
+        e.mul_celda(L['UPM'], upm, q)
+        e.add(q, 500)
+        e.set(r, 1000)
+        e.div_mod(q, r, upm, L['UPM'])
+        _pon(e, upm, L['UPM'])
+    e.if_zero(hay, derecha)
 
 
 def _cff_fd_del_gid(e, gid):
@@ -3004,6 +3181,8 @@ def _cff_private(e, gid):
                     e.clear(L['MT_HAY'])
                     e.if_nonzero(L['CFF_FM'], lambda: _cff_matriz(e))
                 e.if_zero(L['CFF_FMT'], suya)
+                e.if_nonzero(L['CFF_FMT'], lambda: e.if_nonzero(
+                    L['CFF_FM'], lambda: _cff_matriz_doble(e)))
             e.if_nonzero(W[8], fda)
 
         def con_fda():
@@ -3046,10 +3225,25 @@ def emitir_parsear_sfnt(e):
     e.set(L['UPM'], 1000)
     e.set(L['LOCA_FMT'], 1)
     W = [L['W%d' % i] for i in range(32)]
-    # numTables en byte 4; pos = 12
-    e.set(W[0], 4)
+    # numTables en byte 4; pos = 12.  En una colección (`ttcf`), la primera
+    e.clear(W[2])
+    leer_byte(e, W[2], W[1])
+    e.igual_const(W[1], ord('t'), W[3])
+
+    def coleccion():
+        e.set(W[0], 2)
+        leer_byte(e, W[0], W[1])
+        e.igual_const(W[1], ord('c'), W[3])
+
+        def desplazada():
+            e.set(W[0], 12)
+            leer_u32(e, W[0], W[2])
+        e.if_nonzero(W[3], desplazada)
+    e.if_nonzero(W[3], coleccion)
+    _pon(e, W[2], W[0])
+    e.add(W[0], 4)
     leer_u16(e, W[0], W[1])  # W1 = numTables (contador)
-    e.set(W[2], 12)          # W2 = pos
+    e.add(W[2], 12)          # W2 = pos
     # bucle por entrada de tabla
     def cuerpo_tabla():
         # tag en 4 bytes W4..W7
@@ -3279,13 +3473,14 @@ def _decodificar_eje_tt(e, bit_short, bit_same, arr_m, arr_n, es_y):
     e.clear(NEG)
 
 
-def emitir_preparar_glyph_tt(e, gid):
+def emitir_preparar_glyph_tt(e, gid, coloca=None):
     """Contorno de un glifo TrueType, simple o compuesto, en XM/XN/YM/YN,
     TT_FLAGS e INI_CONT/FIN_CONT; deja N_PUNTOS, N_CONT y GID_I=0.
 
     Los compuestos se recorren con una pila en CP_PILA (hasta MAX_COMPUESTOS
     uno dentro de otro): cada componente se añade detrás de los anteriores y se
-    transforma al terminarlo.
+    transforma al terminarlo.  `coloca` ejecuta el programa del compuesto, que
+    está en CP_POS, sobre los puntos que van desde CP_C0.
     """
     L = e.L
     b = e.b
@@ -3314,7 +3509,7 @@ def emitir_preparar_glyph_tt(e, gid):
     def termina():
         e.igual_const(L['CP_N'], 0, H[1])
         e.if_nonzero(H[1], lambda: e.clear(est))
-        e.if_zero(H[1], lambda: _tt_acaba_componente(e))
+        e.if_zero(H[1], lambda: _tt_acaba_componente(e, coloca))
 
     def paso():
         _pon(e, est, H[0])
@@ -3410,7 +3605,7 @@ def _tt_lee_componente(e):
     e.set(L['CP_EST'], 1)
 
 
-def _tt_acaba_componente(e):
+def _tt_acaba_componente(e, coloca=None):
     """Coloca los puntos del componente que acaba de terminar."""
     L = e.L
     b = e.b
@@ -3487,6 +3682,9 @@ def _tt_acaba_componente(e):
     e.if_nonzero(L['H104'], lambda: e.set(L['CP_EST'], 3))
 
     def sube():
+        if coloca is not None:
+            bit_de(e, L['CP_FLG'], 8, L['H105'])
+            e.if_nonzero(L['H105'], coloca)
         e.sub(L['CP_N'], 1)
         e.set(L['CP_EST'], 2)
     e.if_zero(L['H104'], sube)
@@ -4487,7 +4685,8 @@ def emitir_fuente_cff_bf(b, datos=None, layout=None, *, cap_buf=4096,
 
 
 def emitir_glyph_bf(b, layout, gid=None, *, gid_cell=None, filas=None,
-                    destino=None, rasterizar=True, con_ancho=True):
+                    destino=None, rasterizar=True, con_ancho=True,
+                    coloca=None):
     """Emite BF para preparar (y rasterizar) el glifo `gid`.
 
     - `gid` (int) escribe la constante en `layout['GID']`; alternativa
@@ -4514,7 +4713,7 @@ def emitir_glyph_bf(b, layout, gid=None, *, gid_cell=None, filas=None,
     e.igual_const(L['ES_CFF'], 0, h150)  # 1 si TrueType/glyf
 
     def camino_tt():
-        emitir_preparar_glyph_tt(e, L['GID'])
+        emitir_preparar_glyph_tt(e, L['GID'], coloca)
         if con_ancho:
             emitir_ancho_gid_bf(e, L['GID'], L['CS_ARG'], L['CS_ARG2'])
             _pon(e, L['CS_ARG'], L['ANCHO_FUENTE_M'])
