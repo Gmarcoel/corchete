@@ -18,7 +18,7 @@ LADO_PARCHE = 24        # subdivisiones como mucho por lado de un parche
 # El flujo llega por trozos: ver `trozo`.
 MAX_DATOS = 3_000_000
 VENTANA = 32_768        # lo que el descompresor puede volver a mirar
-MAX_ELEMENTO = 256      # octetos de un vértice o un parche, y de sobra
+MAX_ELEMENTO = 512      # octetos de un vértice o un parche, y de sobra
 MAX_FILA = 400_000      # celdas para la fila anterior de vértices
 MAX_PIXELES = 1_000_000
 
@@ -32,7 +32,10 @@ ENTRADAS = [
     *(n + s for n in ('MLAX', 'MLUX', 'MLVX', 'MLAY', 'MLUY', 'MLVY')
       for s in 'SM'),
     *('MLD%d' % i for i in range(8)),   # /Decode de cada componente, 0..65280
+    # el color lo da quien llama, vértice a vértice: si es así, y el que da
+    'MLAN', 'MLKR', 'MLKG', 'MLKB',
 ]
+SALIDAS = ['MLPIDE']        # falta un color: sus componentes, en las entradas
 _VERT = ('X', 'Y', 'R', 'G', 'B')
 VERTICES = ['ML%s%s' % (v, k) for v in ('N', 'A', 'I', 'U', 'L', 'P', 'Q', 'S')
             for k in _VERT]
@@ -45,8 +48,10 @@ INTERNAS = [
     'MLEX', 'MLER', 'MLEG', 'MLEB', 'MLFX', 'MLFR', 'MLFG', 'MLFB',
     'MLCR', 'MLCG', 'MLCB', 'MLPU', 'MLPV', 'MLLADO', 'MLQ', 'MLW', 'MLREST',
     'MLTOPE',
+    # colores del elemento ya sabidos, los que lleva, y por cuál se va
+    'MLKN', 'MLKT', 'MLKI',
 ]
-CELDAS = ENTRADAS + VERTICES + INTERNAS
+CELDAS = ENTRADAS + SALIDAS + VERTICES + INTERNAS
 
 # (fila, columna) de cada punto de control en el orden en que viene en el flujo
 ORDEN = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 3), (2, 3), (3, 3), (3, 2),
@@ -67,6 +72,8 @@ def _interior(i, j):
 class Malla:
     """Métodos que se emiten con el emisor `e`; `base` es el índice de la arena."""
 
+    entradas = 0            # VE de funcion_bf.py, para el emisor `e`
+
     def __init__(self, e, base, ancho='W', alto='H'):
         self.e = e
         self.W, self.H = getattr(e, ancho), getattr(e, alto)
@@ -76,7 +83,8 @@ class Malla:
         self.PY = self.PX + 16
         self.PC = self.PY + 16          # 4 colores x 3
         self.VIEJO = self.PC + 12       # copia del parche anterior
-        self.PIX = self.VIEJO + 44
+        self.SUYOS = self.VIEJO + 44    # los 4 colores que da quien llama
+        self.PIX = self.SUYOS + 12
         self.FIN = self.PIX + MAX_PIXELES
 
     def _v(self, v, k):
@@ -159,6 +167,63 @@ class Malla:
 
     def _lee_color(self):
         """MLNR, MLNG, MLNB = siguiente color (0..65280), o MLNR = t (0..65535)"""
+        self.e.si(self.e.MLAN, self._color_suyo, self._color_leido)
+
+    def _color_suyo(self):
+        """El que dio quien llama; los bits se saltan"""
+        e = self.e
+        self._salta_bits(e.MLNC * e.MLBK)
+        for i, k in enumerate('RGB'):
+            e.pon('MLN' + k, e.lee(e.MLKI * 3 + (self.SUYOS + i)))
+        e.pon('MLKI', e.MLKI + 1)
+
+    def _salta_bits(self, n):
+        e = self.e
+        e.pon('MLCNT', n)
+
+        def salta():
+            e.pon('MLT', e.MLCNT)
+            e.si(ex(32) < e.MLT, lambda: e.pon('MLT', 32))
+            e.pon('MLI', e.MLCNT - e.MLT)
+            self._lee(e.MLT)
+            e.pon('MLCNT', e.MLI)
+        e.mientras(e.MLCNT, salta)
+
+    def _falta_color(self):
+        """MLPIDE = 1 si aún no se sabe algún color del elemento que empieza en
+        MLPOS.  Lo lee y vuelve al principio."""
+        e = self.e
+        e.pon('MLKI', 0)
+        e.pon('MLPV', e.MLPOS)
+        e.pon('MLPU', 2)                # números de los puntos
+        e.pon('MLKT', 1)
+        e.pon('MLFLAG', 0)
+        e.si(1 - igual(e.MLTIPO, 5), lambda: (
+            self._lee(e.MLBF), e.pon('MLFLAG', e.MLVAL % 4)))
+
+        def parche():
+            e.pon('MLKT', 4)
+            e.pon('MLPU', igual(e.MLTIPO, 7) * 8 + 24)
+            e.si(e.MLFLAG, lambda: (e.pon('MLKT', 2),
+                                    e.pon('MLPU', e.MLPU - 8)))
+        e.si(ex(5) < e.MLTIPO, parche)
+
+        def lee():
+            self._salta_bits(e.MLPU * e.MLBC + e.MLKN * (e.MLNC * e.MLBK))
+            self._potencia(e.MLBK)
+            e.pon('MLK', 0)
+
+            def una():
+                self._lee(e.MLBK)
+                e.escribe(e.MLK + self.entradas, e.MLVAL * (1 << 32) // e.MLMAX)
+                e.pon('MLK', e.MLK + 1)
+            e.mientras(e.MLK < e.MLNC, una)
+            e.pon('MLPIDE', 1 - e.MLEOF)
+        e.si(e.MLKN < e.MLKT, lee)
+        e.pon('MLPOS', e.MLPV)
+        e.pon('MLQUE', 0)
+
+    def _color_leido(self):
         e = self.e
         self._potencia(e.MLBK)
         for i in range(4):
@@ -409,7 +474,7 @@ class Malla:
         e.pon('MLI', self.W * self.H)
         e.mientras(e.MLI, lambda: (e.pon('MLI', e.MLI - 1),
                                    e.escribe(e.MLI + self.PIX, 0)))
-        for n in ('MLPOS', 'MLQUE', 'MLEOF', 'MLNV', 'MLACAB'):
+        for n in ('MLPOS', 'MLQUE', 'MLEOF', 'MLNV', 'MLACAB', 'MLPIDE', 'MLKN'):
             e.pon(n, 0)
 
     def trozo(self):
@@ -417,8 +482,17 @@ class Malla:
 
         Si no son los últimos (MLACAB = 0) deja para luego lo que no llegue a un
         elemento, pasa al principio los VENTANA finales y pone MLFIN = VENTANA.
+        Con MLPIDE = 1 hay que volver a llamar, con el color en MLKR, MLKG y MLKB.
         """
         e = self.e
+
+        def dado():
+            for i, k in enumerate('RGB'):
+                e.escribe(e.MLKN * 3 + (self.SUYOS + i),
+                          getattr(e, 'MLK' + k) * 256)
+            e.pon('MLKN', e.MLKN + 1)
+            e.pon('MLPIDE', 0)
+        e.si(e.MLPIDE, dado)
 
         def suelto():
             e.pon('MLFLAG', 0)
@@ -450,8 +524,14 @@ class Malla:
 
         e.pon('MLTOPE', e.MLFIN)
         e.si(1 - e.MLACAB, lambda: e.pon('MLTOPE', e.MLFIN - MAX_ELEMENTO))
-        e.mientras((e.MLPOS < e.MLTOPE) * (1 - e.MLEOF),
-                   lambda: e.si(e.MLTIPO < 6, suelto, self._parche))
+
+        def elemento():
+            e.si(e.MLAN, self._falta_color)
+            e.si(1 - e.MLPIDE, lambda: (
+                e.pon('MLKN', 0), e.pon('MLKI', 0),
+                e.si(e.MLTIPO < 6, suelto, self._parche)))
+        e.mientras((e.MLPOS < e.MLTOPE) * (1 - e.MLEOF) * (1 - e.MLPIDE),
+                   elemento)
 
         def corre():
             e.pon('MLT', e.MLFIN - VENTANA)
@@ -462,4 +542,4 @@ class Malla:
                           e.lee(e.MLI + e.MLT + self.DATOS)),
                 e.pon('MLI', e.MLI + 1)))
             e.pon('MLFIN', VENTANA)
-        e.si(1 - e.MLACAB, corre)
+        e.si((1 - e.MLACAB) * (1 - e.MLPIDE), corre)

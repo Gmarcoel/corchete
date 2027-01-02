@@ -14,6 +14,7 @@ from puro import Emisor, ex, igual
 
 UNO = 10 ** 8
 TOPE = 10 ** 17         # mil millones: nada que se vea llega ahí
+DIMINUTA = 2 * 10 ** 4   # dos píxeles por em: ver `glifo`
 LEJOS = 1 << 28         # un millón de píxeles
 FORMA = 1 << 22
 IB = 840 << 20          # como en mosaico.py
@@ -55,6 +56,7 @@ class Geometria:
                'RAIZ',                  # raíz del |determinante|, en 1/10^8
                'BYTE',                  # un operando de color: ver `a_byte`
                'FORA', 'FORB',          # deformación de la matriz: ver `forma`
+               'GLZ',
                'OPC',                   # orden para el pintor
                'CUXS', 'CUXM', 'CUYS', 'CUYM']  # último punto, sin transformar
             + PUNTOS                    # resultado en 1/256 px
@@ -70,9 +72,10 @@ class Geometria:
             # patrón del trazo, del relleno y sombreado que hay preparado: resumen
             # y largo del nombre y recursos donde buscarlo.  TPI: 0 sin mirar,
             # 1 sombreado, 2 no vale, desde 17 mosaico
+            # TPD, FPD y SPD: el formulario en que se eligió, del que es su /Matrix
             + ['TPH', 'TPL', 'TPR', 'TPI', 'FPH', 'FPL', 'FPR', 'SPH', 'SPR',
-               'SPA', 'SPT', 'SPQ']
-            + ['QP%d' % i for i in range(7 * NIVELES_Q)]        # y su pila q/Q
+               'SPA', 'SPT', 'SPQ', 'TPD', 'FPD', 'SPD']
+            + ['QP%d' % i for i in range(9 * NIVELES_Q)]        # y su pila q/Q
             # mosaico que se ejecuta baldosa a baldosa: 1 pedido, 2 en marcha;
             # objeto, índices con el SESGO de mosaico.IB, pasos en 1/65536,
             # recorte de la figura y nivel de formulario al que vuelve
@@ -267,7 +270,8 @@ class Geometria:
         """BYTE = el sombreado preparado es el del patrón p ('T' o 'F')"""
         e = self.e
         e.pon('BYTE', igual(e.SPH, getattr(e, p + 'PH'))
-              * igual(e.SPR, getattr(e, p + 'PR')))
+              * igual(e.SPR, getattr(e, p + 'PR'))
+              * igual(e.SPD, getattr(e, p + 'PD')))
 
     def patron_falta(self):
         """BYTE = hay que buscar el patrón del trazo o rehacer su sombreado"""
@@ -867,12 +871,18 @@ class Geometria:
                 self._cero()
                 self._mas(d, 'NW%d' % i)
                 self._deja('NW%d' % i)
+        # una letra diminuta, 256 veces más fina: GLZ (ver letras.py)
+        e.pon('GLZ', 1)
+        for i in range(4):
+            e.si(ex(DIMINUTA) * (e.PTH if i % 2 else e.PTW) < getattr(e, 'NW%dM' % i)
+                 * (e.PXH if i % 2 else e.PXW), lambda: e.pon('GLZ', 0))
         for i in range(6):
             m, sg = 'NW%dM' % i, 'NW%dS' % i
             px, pt = ((e.PXH, e.PTH) if i % 2 else (e.PXW, e.PTW))
             e.si(ex(UNO * 100000) < getattr(e, m),
                  lambda: e.pon(m, UNO * 100000))
-            e.pon('T', (getattr(e, m) * px * 256 + pt * 5000) // (pt * 10000))
+            fino = e.GLZ * 255 + 1 if i < 4 else 1
+            e.pon('T', (getattr(e, m) * px * 256 * fino + pt * 5000) // (pt * 10000))
             e.si(ex(LEJOS) < e.T, lambda: e.pon('T', LEJOS))
             if i == 5:
                 self._cero()

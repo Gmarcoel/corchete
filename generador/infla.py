@@ -23,9 +23,12 @@ CELDAS = ['ZL' + n for n in (
     'IN', 'WR', 'IR', 'SA', 'CA', 'OT', 'OM', 'US', 'FA',
     'AC', 'AV', 'FN', 'RE', 'Q', 'TO', 'VA', 'PA',
     'BF', 'LE', 'SR', 'W', 'K', 'BY', 'E', 'X', 'P', 'D', 'L', 'IX', 'R', 'C',
-    'T', 'N', 'LB', 'EN', 'I', 'J', 'V', 'HL', 'HD', 'HC', 'PV')]
+    'T', 'N', 'LB', 'EN', 'I', 'J', 'V', 'HL', 'HD', 'HC', 'PV',
+    # ver `Contenido`
+    'SK', 'S0', 'SN', 'SB', 'SC', 'SX', 'SL', 'PD', 'PN', 'VP')]
 ESTADO = list(CELDAS)
 CELDAS.append('ZLBA')           # dónde empieza la salida: ver `corre_en`
+CELDAS += ['ZQ' + n for n in ('IN', 'WR', 'IR', 'US', 'N', 'FA')]   # `Previa`
 CELDAS += ['ZLRELLENO'] * (len(CELDAS) % 2)
 
 LITERAL, LARGO, FIN_BLOQUE, MAL = range(4)
@@ -67,7 +70,7 @@ class Infla:
     def inicia(self):
         """Empieza otro flujo"""
         e = self.e
-        for n in ('AC', 'AV', 'FN', 'LE', 'W', 'BF', 'SR'):
+        for n in ('AC', 'AV', 'FN', 'LE', 'W', 'BF', 'SR', 'PD', 'PN', 'VP'):
             e.pon('ZL' + n, 0)
         e.pon('ZLFA', CABECERA)
         e.pon('ZLI', 0)
@@ -428,3 +431,249 @@ class Infla:
         e.mientras(e.ZLPA, vuelta)
         # `corre` mira la fase con ZLPA: que no case con las que quedan
         e.pon('ZLPA', FIN)
+
+
+NADA, ENTRE, COMENTARIO, TIRA = range(4)
+
+
+class Contenido(Infla):
+    """El del contenido de las páginas, que se puede saltar lo que no dice nada.
+
+    Con ZLSK = ENTRE (quien lee está entre dos símbolos) o COMENTARIO, los blancos
+    y comentarios del principio se quedan en un octeto que vale por todos; con
+    TIRA se pierde todo.  En cuanto sale otra cosa, ZLSK = NADA y lo demás va a la
+    salida.  ZLSN cuenta lo que no se ha dado, hasta ZLSB; ZLS0 es como empezó; y
+    ZLSC = 1 si no todo eran blancos.
+
+    Lo que se salta pasa igual por la ventana.  Pero si toda ella se repite cada
+    ZLPD octetos y se ha mirado ya más de una vuelta, otra copia desde esa misma
+    distancia no trae nada nuevo ni cambia lo que se ve hacia atrás: se apunta en
+    ZLVP y, al salir de ahí, solo se copia lo que no llegue a una vuelta.
+    """
+    def corre(self):
+        e = self.e
+        super().corre()
+
+        def acaba():
+            self._al_dia()
+            e.si(e.ZLSK < TIRA, self._cierra)
+        e.si(igual(e.ZLFA, FIN) * (0 < e.ZLSK), acaba)
+
+    def _crudo(self):
+        e = self.e
+
+        def uno():
+            e.pon('ZLBY', e.ZLAC % 256)
+            self._gasta(8)
+            e.pon('ZLPN', 0)
+            e.si(e.ZLFN <= e.ZLAV, lambda: (self._a_la_ventana(), self._pasa()))
+            e.pon('ZLLE', e.ZLLE - 1)
+            e.si(e.ZLLE < 1, self._fin_de_bloque)
+        e.si(e.ZLSK, lambda: (self._al_dia(), uno()), lambda: Infla._crudo(self))
+
+    def _simbolos(self):
+        self.e.si(self.e.ZLSK, self._salta, lambda: Infla._simbolos(self))
+
+    def _a_la_ventana(self):
+        e = self.e
+        e.escribe(e.ZLW + self.VEN, e.ZLBY)
+        e.pon('ZLW', (e.ZLW + 1) % VENTANA)
+
+    def _cierra(self):
+        """Lo que haga falta para que quien lee siga donde toca"""
+        e = self.e
+
+        def pon():
+            e.pon('ZLSX', 10)
+            e.si(igual(e.ZLSK, COMENTARIO), lambda: e.pon(
+                'ZLSX', 37 - 5 * igual(e.ZLS0, COMENTARIO)))
+            e.escribe(e.ZLSA + self.salida, e.ZLSX)
+            e.pon('ZLSA', e.ZLSA + 1)
+            e.pon('ZLSN', e.ZLSN - 1)
+        e.si(e.ZLSN, pon)
+        e.pon('ZLSK', NADA)
+
+    def _pasa(self):
+        """ZLBY, que ya está en la ventana"""
+        e = self.e
+        e.pon('ZLSN', e.ZLSN + 1)
+
+        def entre():
+            e.pon('ZLSX', igual(e.ZLBY, 32))
+
+            def otro():
+                for k in (0, 9, 10, 12, 13):
+                    e.si(igual(e.ZLBY, k), lambda: e.pon('ZLSX', 1))
+                e.si(igual(e.ZLBY, 37), lambda: (
+                    e.pon('ZLSX', 1), e.pon('ZLSC', 1),
+                    e.pon('ZLSK', COMENTARIO)))
+
+            def algo():
+                e.pon('ZLSN', e.ZLSN - 1)
+                self._cierra()
+                e.escribe(e.ZLSA + self.salida, e.ZLBY)
+                e.pon('ZLSA', e.ZLSA + 1)
+            e.si(1 - e.ZLSX, otro)
+            e.si(1 - e.ZLSX, algo)
+
+        def comentario():
+            e.si(igual(e.ZLBY, 10) + igual(e.ZLBY, 13),
+                 lambda: e.pon('ZLSK', ENTRE))
+
+        def tope():
+            # lo que se tira se acaba ahí; lo demás sigue como siempre
+            e.si(igual(e.ZLSK, TIRA), lambda: (
+                e.pon('ZLTO', e.ZLSA), e.pon('ZLSK', NADA)), self._cierra)
+        e.pon('ZLSX', e.ZLSK)
+        e.si(igual(e.ZLSX, COMENTARIO), comentario)
+        e.si(igual(e.ZLSX, ENTRE), entre)
+        e.si((0 < e.ZLSK) * (e.ZLSB <= e.ZLSN), tope)
+
+    def _copia_y_pasa(self):
+        """De lo que queda por copiar, lo que se pueda de una vez"""
+        e = self.e
+        e.pon('ZLK', e.ZLLE)
+        for v in (VENTANA - e.ZLSR, VENTANA - e.ZLW):
+            e.pon('ZLX', v)
+            e.si(e.ZLX < e.ZLK, lambda: e.pon('ZLK', e.ZLX))
+
+        def uno():
+            e.pon('ZLBY', e.lee(e.ZLSR + self.VEN))
+            e.escribe(e.ZLW + self.VEN, e.ZLBY)
+            for n in ('SR', 'W', 'PN'):
+                e.pon('ZL' + n, getattr(e, 'ZL' + n) + 1)
+            e.pon('ZLLE', e.ZLLE - 1)
+            e.pon('ZLK', e.ZLK - 1)
+            self._pasa()
+        e.mientras(e.ZLK * (0 < e.ZLSK), uno)
+        e.pon('ZLSR', e.ZLSR % VENTANA)
+        e.pon('ZLW', e.ZLW % VENTANA)
+
+    def _al_dia(self):
+        """Lo apuntado en ZLVP, menos las vueltas enteras"""
+        e = self.e
+
+        def copia():
+            e.pon('ZLSL', e.ZLLE)
+            e.pon('ZLLE', e.ZLVP % e.ZLPD)
+            e.pon('ZLVP', 0)
+            e.pon('ZLSN', e.ZLSN - e.ZLLE)
+            e.pon('ZLSR', (e.ZLW + VENTANA - e.ZLPD) % VENTANA)
+            e.mientras(e.ZLLE, self._copia_y_pasa)
+            e.pon('ZLLE', e.ZLSL)
+        e.si(e.ZLVP, copia)
+
+    def _salta(self):
+        """`_simbolos` mientras no salga nada que dar"""
+        e = self.e
+
+        def para():
+            e.pon('ZLPA', 0)
+
+        def acaba(fase):
+            e.pon('ZLLE', 0)
+            e.pon('ZLFA', fase)
+            para()
+
+        def extra(d):
+            e.pon('ZLX', e.ZLE // 64 % 16)
+            e.pon(d, e.ZLE // 1024 + e.ZLAC % e.lee(e.ZLX + self.POT))
+            self._gasta_var(e.ZLX)
+
+        def largo():
+            extra('ZLLE')
+            self._simbolo(self.DD)
+
+            def distancia():
+                extra('ZLD')
+                e.pon('ZLSX', igual(e.ZLD, e.ZLPD) * (e.ZLD * 2 <= e.ZLPN)
+                      * (VENTANA <= e.ZLPN + e.ZLD)
+                      * (e.ZLSN + e.ZLLE < e.ZLSB))
+
+                def apunta():
+                    e.pon('ZLVP', e.ZLVP + e.ZLLE)
+                    e.pon('ZLSN', e.ZLSN + e.ZLLE)
+                    e.pon('ZLLE', 0)
+
+                def copia():
+                    self._al_dia()
+                    e.si(1 - igual(e.ZLD, e.ZLPD), lambda: (
+                        e.pon('ZLPD', e.ZLD), e.pon('ZLPN', 0)))
+                    e.pon('ZLSR', (e.ZLW + VENTANA - e.ZLD) % VENTANA)
+                e.si(e.ZLSX, apunta, copia)
+            e.si(igual(e.ZLE // 16 % 4, LARGO), distancia, lambda: acaba(FIN))
+            e.si(e.ZLAV < e.ZLFN, lambda: acaba(FIN))
+
+        def otro():
+            self._simbolo(self.LL)
+            e.pon('ZLV', e.ZLE // 16 % 4)
+            e.si(e.ZLAV < e.ZLFN, lambda: e.pon('ZLV', MAL))
+
+            def raro():
+                e.si(igual(e.ZLV, LARGO), largo)
+                e.si(igual(e.ZLV, FIN_BLOQUE), lambda: (
+                    self._fin_de_bloque(), para()))
+                e.si(igual(e.ZLV, MAL), lambda: acaba(FIN))
+
+            def literal():
+                self._al_dia()
+                e.pon('ZLBY', e.ZLE // 1024)
+                e.pon('ZLPN', 0)
+                self._a_la_ventana()
+                self._pasa()
+            e.si(e.ZLV, raro, literal)
+
+        def vuelta():
+            def lee():
+                self._llena()
+                e.si(e.ZLAV < 49, para, otro)
+            e.si(e.ZLLE, self._copia_y_pasa, lee)
+            e.si(e.ZLSK < 1, para)
+        e.pon('ZLPA', 1)
+        e.mientras(e.ZLPA, vuelta)
+        e.pon('ZLPA', FIN)
+
+
+class Previa(Infla):
+    """El primero de dos Flate encadenados, a tandas: lo que saca queda en
+    `salida`, con 1 de más en cada octeto, como los del fichero"""
+    TANDA = 16_384
+
+    def __init__(self, e, base, pdf):
+        super().__init__(e, base, pdf, 0)
+        self.MIO = self.FIN
+        self.salida = self.MIO + len(ESTADO)
+        self.FIN = self.salida + self.TANDA
+
+    def _mio(self, guarda):
+        for k, n in enumerate(ESTADO):
+            if guarda:
+                self.e.escribe(self.MIO + k, getattr(self.e, n))
+            else:
+                self.e.pon(n, self.e.lee(self.MIO + k))
+
+    def empieza(self):
+        self.guarda()
+        self.inicia()
+        self._mio(True)
+        self.repone()
+
+    def sigue(self):
+        """De ZQIN, con ZQWR en la ventana y ZQIR en total: deja ZQUS gastados,
+        ZQN sacados y ZQFA = 1 si ya no hay más"""
+        e = self.e
+        self.guarda()
+        self._mio(False)
+        for a, v in (('IN', e.ZQIN), ('WR', e.ZQWR), ('IR', e.ZQIR), ('SA', 0),
+                     ('CA', self.TANDA), ('OT', 0), ('OM', 1 << 40)):
+            e.pon('ZL' + a, v)
+        self.corre()
+        e.pon('ZQUS', e.ZLUS)
+        e.pon('ZQN', e.ZLSA)
+        e.pon('ZQFA', igual(e.ZLFA, FIN))
+        self._mio(True)
+        e.pon('ZLI', e.ZQN)
+        e.mientras(e.ZLI, lambda: (
+            e.pon('ZLI', e.ZLI - 1),
+            e.escribe(e.ZLI + self.salida, e.lee(e.ZLI + self.salida) + 1)))
+        self.repone()

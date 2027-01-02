@@ -15,6 +15,7 @@ from puro import ex, igual
 CELDAS_DE_VUELTAS = [
     'VMU',                  # se están contando
     'VBA', 'VAN', 'VW', 'VJ', 'VJ1', 'VX', 'VPA', 'VV0', 'VCU', 'VSW', 'VMA',
+    'VSOS',                 # tanta figura en su caja que quizá se pise
     'VDI', 'VDES',          # alguna muestra ha dado más vueltas de las que caben
     'VME', 'VC', 'VK2', 'VAC', 'VCO', 'VQ', *['VW%d' % s for s in range(4)],
     # ver _si_se_anulan: área del subcamino, y por giros áreas y cuántos
@@ -26,6 +27,7 @@ GIRO = 1 << 62              # el cero de VGA
 FILAS, COLS, POR = 4, 32, 4
 LUGAR = 1 << 15
 QUIETO = sum((LUGAR // 2) * LUGAR ** k for k in range(POR))
+LLENO = 256 * 512         # como en pintor.py
 CERO = 1 << 30              # el cero de las sumas de vueltas
 
 
@@ -98,14 +100,60 @@ class Vueltas:
                      lambda n=n, v=v, mas=mas: e.pon(n, (v + mas - B) // 256))
                 e.pon('VH' + d + k, getattr(e, 'C' + d + k))
 
-        def cuenta():
+        def cine():
             for d in 'XY':
                 self._max('C%s0' % d, getattr(e, 'C%s0' % d), getattr(e, 'VG%s0' % d))
                 self._min('C%s1' % d, getattr(e, 'C%s1' % d), getattr(e, 'VG%s1' % d))
             self._region()
+
+        def cuenta():
+            cine()
             self._empieza_vueltas()
+
+        def quiza():
+            # el doble de las áreas, entre 256, contra un cuarto de la caja
+            e.pon('VSOS', (0 < e.VGX1 - e.VGX0) * (0 < e.VGY1 - e.VGY0) * (
+                (e.VGX1 - e.VGX0) * (e.VGY1 - e.VGY0) * (2 * 256 // 4)
+                < e.VGP + e.VGN))
+            e.si(e.VSOS, cine)
         e.si((15 < e.VGKP) * (15 < e.VGKN) * (e.VGP < e.VGN * 3)
-             * (e.VGN < e.VGP * 3), cuenta)
+             * (e.VGN < e.VGP * 3), cuenta,
+             lambda: e.si(31 < e.VGKP + e.VGKN, quiza))
+
+    def _cuenta_si_se_pisa(self):
+        """Las aristas ya están en el acumulador.  Muchas piezas del mismo giro que se
+        pisan a medias dejan píxeles con más área de la que cabe: si son bastantes,
+        se pasa otra vez el camino por las muestras."""
+        e = self.e
+        e.pon('VCU', 0)
+        e.pon('VSW', 0)
+        e.pon('Y', e.MINY)
+
+        def fila():
+            e.pon('P', 0)
+            e.pon('N', 0)
+            e.pon('X', e.MINX)
+            e.pon('FILA', (e.Y * (e.W + 1) + e.X) * 2 + self.ACC)
+
+            def col():
+                e.pon('P', e.P + e.lee(e.FILA))
+                e.pon('N', e.N + e.lee(e.FILA + 1))
+                e.si(e.P < e.N, lambda: e.pon('M', e.N - e.P),
+                     lambda: e.pon('M', e.P - e.N))
+                e.pon('VCU', e.VCU + (0 < e.M))
+                e.pon('VSW', e.VSW + (ex(LLENO + LLENO // 8) < e.M))
+                e.pon('FILA', e.FILA + 2)
+                e.pon('X', e.X + 1)
+            e.mientras(e.X < e.MAXX, col)
+            e.pon('Y', e.Y + 1)
+        e.mientras(e.Y < e.MAXY, fila)
+
+        def otra():
+            e.pon('IS', 0)
+            e.mientras(e.IS < e.NS, lambda: (
+                self._carga(e.IS), self._cruza(), e.pon('IS', e.IS + 1)))
+        e.si(e.VCU < e.VSW * 16, lambda: (
+            self._empieza_vueltas(), e.si(e.VMU, otra)))
 
     def _caja_de_antes(self):
         for n in ('X0', 'X1', 'Y0', 'Y1'):

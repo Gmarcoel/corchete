@@ -20,16 +20,31 @@ FORMA_DATOS = (
     + ['MAT%s%d' % (c, i) for c in 'SMV' for i in range(6)]
     + ['BBOX_%s%d' % (c, i) for c in 'SMV' for i in range(4)])
 FICHA = len(FORMA_CLAVE) + len(FORMA_DATOS)
-CELDAS += ['MF%d' % i for i in range(FICHA)]
+# y de un /ExtGState, por lo mismo; detrás, sus guiones como los deja el pintor
+ESTADOS = 64
+ESTADO_CLAVE = ('RT_RES', 'RT_NHASH', 'RT_NLEN')
+ESTADO_DATOS = (
+    ['RT_' + n for n in ('VALIDO', 'CA', 'CA2', 'BM', 'SM')]
+    + ['RT_%s_SET' % n for n in (
+        'CA', 'CA2', 'BM', 'SM', 'LW', 'LC', 'LJ', 'ML', 'RI', 'OP', 'OPF', 'OPM',
+        'AIS', 'TK', 'FL', 'SA', 'D', 'FONT')]
+    + ['RT_' + n for n in (
+        'SM_DESC', 'SMT', 'SM_OBJ', 'MR', 'MG', 'MB', 'SM_TR', 'SM_NC', 'LW_M',
+        'LW_8', 'LC_V', 'LJ_V', 'ML_M', 'RI_V', 'OP_V', 'OPF_V', 'OPM_V', 'AIS_V',
+        'TK_V', 'FL_M', 'SA_V', 'FONT_OBJ', 'FONT_SS', 'FONT_SM')])
+ESTADO_N = len(ESTADO_CLAVE) + len(ESTADO_DATOS)
+CELDAS += ['MF%d' % i for i in range(max(FICHA, ESTADO_N))] + ['MMG']
 # tipos de clave
 CAPA, CAPA_DIRECTA, EXPRESION, BLANCOS = range(1, 5)
 
 
 class Memo:
-    def __init__(self, e, base, trozo):
+    def __init__(self, e, base, trozo, guiones=0):
         self.e, self.tabla, self.trozo = e, base, trozo
         self.formas = base + 2 * (ENTRADAS + PRUEBAS)
-        self.FIN = self.formas + FORMAS * FICHA
+        self.estados = self.formas + FORMAS * FICHA
+        self.estado_n = ESTADO_N + guiones
+        self.FIN = self.estados + ESTADOS * self.estado_n
 
     def _sitio(self):
         """MMI = la entrada de (MMT, MMCL), o la libre donde iría; MMQ = 0: ni eso"""
@@ -79,6 +94,21 @@ class Memo:
         self._forma()
         for k in range(FICHA):
             self.e.escribe(self.e.MMI + k, getattr(self.e, 'MF%d' % k))
+
+    def estado_busca(self):
+        """Como `forma_busca`; MMG = su sitio"""
+        e = self.e
+        e.pon('MMG', ((e.MF0 * PRIMO + e.MF1) * PRIMO + e.MF2) * PRIMO)
+        e.pon('MMG', e.MMG // (1 << 40) % ESTADOS * self.estado_n + self.estados)
+        e.pon('MMV', 0 < e.MF0)
+        for k in range(len(ESTADO_CLAVE)):
+            e.pon('MMV', e.MMV * igual(e.lee(e.MMG + k), getattr(e, 'MF%d' % k)))
+        e.si(e.MMV, lambda: [e.pon('MF%d' % k, e.lee(e.MMG + k))
+                             for k in range(len(ESTADO_CLAVE), ESTADO_N)] and None)
+
+    def estado_apunta(self):
+        for k in range(ESTADO_N):
+            self.e.escribe(self.e.MMG + k, getattr(self.e, 'MF%d' % k))
 
     def blancos(self):
         """MMA pasa al primer octeto del trozo que no es un blanco, o a MMZ"""

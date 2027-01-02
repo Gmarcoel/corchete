@@ -7,16 +7,19 @@ no guardados, así que el dibujo no depende de lo que hubiera.
 
 Con cada una va si se ve: la que en total tapa menos de 1/512 de píxel no puede
 cambiar ningún color, por muchas veces que se pinte.
+
+Las de cuerpo diminuto sí, si son muchas: las junta polvo.py.  A esas se les mide el
+área con la matriz 256 veces más fina (LETZ), y va también con ellas.
 """
 from hojas import HERMANAS
 from puro import ex, igual
 
 ENTRADAS = 1 << 13
-CAMPOS = 8              # GID y fuente, objeto y UPM, matriz x4, sitio, y
-                        # tramos * 2 + no se ve
+CAMPOS = 9              # GID y fuente, objeto y UPM, matriz x4, sitio,
+                        # tramos * 2 + no se ve, y área si es diminuta
 RESERVA = 1 << 20       # dos celdas por tramo
 PRIMO = 0x9E3779B97F4A7C15
-DE_LETRAS = ['LETE', 'LETG', 'LETF', 'LETO', 'LETH', 'LETI', 'LETK', 'LETN', 'LETL', 'LETHAY',
+DE_LETRAS = ['LETZ', 'LETU', 'LETE', 'LETG', 'LETF', 'LETO', 'LETH', 'LETI', 'LETK', 'LETN', 'LETL', 'LETHAY',
              'LETC', 'LETQ', 'LETV', 'LETW',
              'LETS', 'LETNO', 'LETA', 'LETT', 'LETX0', 'LETX1', 'LETY0', 'LETY1']
 LADO = 1 << 30
@@ -31,7 +34,7 @@ class Letras:
 
     def _clave_de_letra(self):
         e = self.e
-        return [(e.LETE * (1 << 16) + e.LETG) * (1 << 32) + e.LETF + 1, e.LETO * (1 << 24) + e.UPM] + [
+        return [(e.LETE * (1 << 16) + e.LETG) * (1 << 32) + e.LETF + 1, (e.LETO * 2 + e.LETZ) * (1 << 24) + e.UPM] + [
             getattr(e, 'T%dM' % k) * 2 + getattr(e, 'T%dS' % k) for k in range(4)]
 
     def letra_busca(self):
@@ -46,6 +49,7 @@ class Letras:
         """
         e = self.e
         clave = self._clave_de_letra()
+        e.pon('PVLA', 0)
         e.pon('LETH', 0)
         for v in clave:
             e.pon('LETH', (e.LETH + v) * PRIMO)
@@ -74,6 +78,7 @@ class Letras:
 
         def saca():
             self._aparta()
+            e.pon('PVLA', e.lee(e.LETI + 8))
             e.pon('LETK', e.lee(e.LETI + 6) + self.LTB)
             e.pon('LETQ', e.lee(e.LETI + 7) // 2 * 2 + e.LETK)
 
@@ -140,7 +145,8 @@ class Letras:
             e.si((ex(RESERVA) < e.NS * 2 + e.LETL)
                  + (ex(ENTRADAS * 3 // 4) < e.LETN), vacia)
             self._mira_si_se_ve()
-            for k, v in enumerate(self._clave_de_letra() + [e.LETL, e.NS * 2 + e.LETNO]):
+            e.pon('PVLA', e.LETU * e.LETZ)
+            for k, v in enumerate(self._clave_de_letra() + [e.LETL, e.NS * 2 + e.LETNO, e.PVLA]):
                 e.escribe(e.LETI + k, v)
             e.pon('LETN', e.LETN + 1)
         e.pon('LETHAY', (e.NS < RESERVA // 64) * (0 < e.NS))
@@ -148,8 +154,14 @@ class Letras:
         e.pon('IS', 0)
         e.pon('BASE', e.ORI)
 
+        def encoge():
+            for n in ('X0', 'Y0', 'X1', 'Y1'):
+                e.pon(n, (getattr(e, n) - (self.B - (1 << 26) - 128)) // 256
+                      + (self.B - (1 << 18)))
+
         def tramo():
             self._carga(e.IS)
+            e.si(e.LETZ, encoge)
 
             def apunta():
                 e.pon('LETK', e.LETL + self.LTB)
@@ -173,10 +185,12 @@ class Letras:
             e.pon('LET%s0' % n, 2 * self.B)
             e.pon('LET%s1' % n, 0)
         e.pon('LETT', 0)
+        e.pon('LETU', 0)
         e.pon('LETA', 0)
 
         def suma():
             """El doble del área de cada subcamino, sin signo"""
+            e.pon('LETU', e.LETU + e.LETA)
             e.si(ex((1 << 63) - 1) < e.LETA, lambda: e.pon('LETA', 0 - e.LETA))
             e.pon('LETT', e.LETT + e.LETA)
             e.pon('LETA', 0)
@@ -193,5 +207,6 @@ class Letras:
             e.pon('IS', e.IS + 1)
         e.mientras(e.IS < e.NS, tramo)
         suma()
-        e.pon('LETNO', (e.LETT < 256) * (e.LETX1 < e.LETX0 + 64)
+        e.si(ex((1 << 63) - 1) < e.LETU, lambda: e.pon('LETU', 0 - e.LETU))
+        e.pon('LETNO', (1 - e.LETZ) * (e.LETT < 256) * (e.LETX1 < e.LETX0 + 64)
               * (e.LETY1 < e.LETY0 + 64))

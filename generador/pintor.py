@@ -15,8 +15,10 @@ from grupos import CELDAS as DE_GRUPOS, Grupos
 from letras import DE_LETRAS, Letras
 from puro import Emisor, ex, igual
 from fino import DE_FINO, Fino
-from juntas import CELDAS as DE_JUNTAS, Juntas, REPETIDO
+from juntas import CELDAS as DE_JUNTAS, Juntas, POCOS
+from polvo import CELDAS as DE_POLVO, Polvo
 from rampa import DE_RAMPA, Rampa
+from relevo import DE_RELEVO, Relevo
 from repite import CELDAS as DE_REPITE, Repite
 from tramos import CELDAS as DE_TRAMOS, Tramos
 from vueltas import CELDAS_DE_VUELTAS, MUCHAS, Vueltas
@@ -72,8 +74,9 @@ INTERNAS = [
     'ARCO',
 ]
 # van las últimas para no alejar del marco a las que más se usan
-MAX_GUIONES = 64
+MAX_GUIONES = 4096
 FILA_GUIONES = MAX_GUIONES + 2   # cuántos, fase y longitudes
+SITIO_Q = 1 << 18              # para las filas de todos los q
 MAX_Q = 512                    # niveles de q
 FILA_Q = 81                    # celdas del estado: ver `pila_guarda`
 IGUALES = FILA_Q - 1            # la última: cuántos `q` idénticos van detrás
@@ -82,7 +85,7 @@ CONTORNO = [
     'MOVIDO',                       # el subcamino solo tiene su `m`
     'TRANS',                        # hay función /TR para la máscara
     'SMIN', 'SNS', 'SPX0', 'SPY0', 'SPX1', 'SPY1', 'SPF',   # ver _simplifica
-    'GBAS', 'GDIV', 'GFIL', 'GCAE',
+    'GBAS', 'GDIV', 'GFIL', 'GCAE', 'GDESDE',
     *('GM%d%s' % (k, c) for k in range(4) for c in 'SM'),
     'JCLN', 'JCX0', 'JCY0', 'JCX1', 'JCY1', 'JUNTO',   # ver _objeto_unico
     'ORI',                          # dónde empieza el camino actual
@@ -125,7 +128,12 @@ CAPAS = [
     'FR', 'FG', 'FB', 'SR', 'SG', 'SB', 'ZR', 'ZG', 'ZB', 'VB', 'VS', 'VR',
     'LA', 'LB', 'LM', 'LN', 'LO', 'LS', 'LL', 'KC2', 'ECH',
     'PX0', 'PY0', 'PX1', 'PY1', 'PLA', 'AA',
+    'CAPA_S', 'SINP',               # capa sin plano: ver `abre_capa`
+    'HOJ', 'HOW',                   # el papel bajo el píxel: ver `compone`
     # capas aún sin abrir de verdad: ver _abre_ya; la que se quita era de esas
+    # planos apartados: cuántos, cuántos tienen que quedar y dónde va el siguiente
+    'APN', 'APQ', 'APP',
+    'API', 'APV', 'APL', 'APB', 'APC', 'APA_', 'APX', 'APY', 'APT', 'APF',
     'SINAB', 'CVAC', 'SAQ', 'SAX', 'SAZ', 'SAY', 'SAF', 'SAP', 'SAI',
     # el píxel anterior de una capa que se cierra
     'UPIX', 'UDEB', 'UMSK', 'URES', 'UBOR', 'UVAL', 'UMIS',
@@ -134,19 +142,23 @@ MODOS = ('Normal', 'Multiply', 'Screen', 'Overlay', 'Darken', 'Lighten',
          'ColorDodge', 'ColorBurn', 'HardLight', 'SoftLight', 'Difference',
          'Exclusion', 'Hue', 'Saturation', 'Color', 'Luminosity')
 VACIO = 255 << 24       # píxel de una capa sin pintar
-PAPEL = (1 << 32) + 0xFFFFFF    # de la página sin pintar: ver `compone`
-MAX_CAPAS = 28
+# En la página el color ya lleva el papel debajo, y por encima de HOJA va cuánto
+# de él se ve todavía, de 255: ver `compone`
+HOJA = 1 << 32
+PAPEL = 255 * HOJA + 0xFFFFFF
+MAX_CAPAS = 300
 FUERA = 1 << 14         # más que cualquier columna
 FINO = 64               # el trazo más estrecho que se dibuja, en 1/256 px
 
 
 class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
-             Juntas):
+             Juntas, Polvo, Relevo):
     def __init__(self, max_px, max_lado, sesgo=1 << 27, celdas_recorte=None,
                  max_seg=300_000, otras=(), origen=0, recorte=None):
         self.e = Emisor(ENTRADAS + ESTADO + INTERNAS + CONTORNO
                         + CELDAS_DE_VUELTAS + CAPAS + DE_TRAMOS + DE_VIGENTE + DE_GRUPOS
                         + DE_LETRAS + DE_RAMPA + DE_FINO + DE_REPITE + DE_JUNTAS
+                        + DE_POLVO + DE_RELEVO
                         + list(otras))
         self.B = sesgo
         # la arena puede empezar lejos: lo de en medio es de otros
@@ -155,11 +167,14 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         self.TRIG = self.LZ + max_px
         self.POL = self.TRIG + 32
         self.TCAPA = self.POL + 80      # 8 celdas por capa abierta
-        # filas de guiones: la que se lee, la del trazo en píxeles, la vigente y
-        # las que guarda cada q
+        # filas de guiones: la que se lee, la del trazo en píxeles y la vigente.
+        # Las que guarda cada q van seguidas, con lo que mide cada una: GUIP dice
+        # dónde empiezan
         self.GUI = self.TCAPA + 8 * (MAX_CAPAS + 2)
         self.GUIV = self.GUI + 2 * FILA_GUIONES
-        self.TRF = self.GUI + FILA_GUIONES * (3 + MAX_Q)    # función /TR
+        self.GUIP = self.GUI + 3 * FILA_GUIONES
+        self.GUIQ = self.GUIP + MAX_Q
+        self.TRF = self.GUIQ + SITIO_Q + 2 * MAX_Q      # función /TR
         self.PILA = self.TRF + 256      # los q que no caben en las celdas
         self.SEG = self.PILA + FILA_Q * (MAX_Q + MAX_HONDO)
         self.max_seg = max_seg
@@ -181,6 +196,8 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         self._zonas_rampa()
         self._zonas_repite(MAX_CAPAS)
         self._zonas_juntas()
+        self._zona_polvo(max_px)
+        self._zona_relevo(max_px)
 
     # --- utilidades ---
     def _min(self, dst, a, b):
@@ -239,8 +256,9 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         e.escribe(self.GUI, 0)
         e.escribe(self.GUI + 2 * FILA_GUIONES, 0)
         for n in ('MODO', 'MSK', 'USO', 'NCAPA', 'KNO', 'CONSERVA', 'TRANS',
-                  'VIG', 'SINAB'):
+                  'VIG', 'SINAB', 'APN', 'APQ', 'APP'):
             e.pon(n, 0)
+        self.relevo_pagina()
         self.grupos_pagina()
         self.repite_pagina()
         e.pon('AIS', 1)
@@ -308,7 +326,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                 e.pon('REJY', e.MNY)
                 e.pon('REJC', FUERA - e.MNX)
             e.si((e.MCX + e.MCX < e.MNX + e.MNX + e.W) * (e.MNX <= e.MCX), cabe)
-        e.si((e.NS < 400) * (1 - e.ENTERO) * (1 - e.VMU), mide)
+        e.si((e.NS < 400) * (1 - e.ENTERO) * (1 - e.VMU) * (1 - e.VSOS), mide)
 
     # --- aristas ---
     def arista(self):
@@ -526,10 +544,33 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         def mezcla():
             e.pon('BORDES', e.BORDES + (e.FO < 255))
             e.pon('PIX', e.lee(e.I + self.LZ))
+            e.si(e.TKA, self._tk_pixel)
+            e.si(e.TKX, self._general, lambda: e.si(
+                e.MODO + e.KNO + (ex(0xFFFFFF) < e.PIX), con_fondo, opaco))
+
+        def con_fondo():
             # sobre el papel no hay con qué fundirse: es blanco, pero la página
             # empieza transparente (ISO 32000, 11.4.7)
-            e.si(e.MODO + e.KNO + (ex(0xFFFFFF) < e.PIX),
-                 lambda: e.si(e.PIX < PAPEL, self._general, opaco), opaco)
+            e.pon('HOJ', ex(HOJA - 1) < e.PIX)
+            e.si(e.HOJ, lambda: (
+                e.pon('HOJ', 1 + (0 < e.MODO) * (e.PIX < PAPEL)),
+                e.pon('HOW', e.PIX // HOJA * (255 - e.A))))
+            e.si(igual(e.HOJ, 2), self._del_papel)
+            e.si(igual(e.HOJ, 1), opaco, self._general)
+            e.si(e.HOJ, al_papel)
+
+        def al_papel():
+            e.pon('PIX', e.lee(e.I + self.LZ))
+
+            def transparente():
+                self._desglosa('PIX', 'FR', 'FG', 'FB', 'AB')
+                e.pon('HOW', (255 - e.AB) * 255)
+                for c in ('FR', 'FG', 'FB'):
+                    self._min(c, (getattr(e, c) * e.AB + 127) // 255
+                              + 255 - e.AB, 255)
+                e.pon('PIX', (e.FB * 256 + e.FG) * 256 + e.FR)
+            e.si(igual(e.HOJ, 2), transparente)
+            e.escribe(e.I + self.LZ, (e.HOW + 127) // 255 * HOJA + e.PIX)
 
         def opaco():
             e.pon('M', 255 - e.A)
@@ -540,8 +581,8 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             e.pon('PIX', (e.PIX % 256 * e.M + e.CB * e.A + 127) // 255)
             e.escribe(e.I + self.LZ, (e.PIX * 256 + e.G0) * 256 + e.R0)
 
-        e.si((e.A < 255) + e.MODO,
-             lambda: e.si(e.A + e.KNO * e.FO, mezcla),
+        e.si((e.A < 255) + e.MODO + e.TKA,
+             lambda: e.si(e.A + (e.KNO + e.TKA) * e.FO, mezcla),
              lambda: e.escribe(e.I + self.LZ, e.COLOR))
         e.pon('A', e.B0)
 
@@ -554,6 +595,22 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
     def _plano(self, n):
         e = self.e
         return (e.NPL - n) * e.NPX + self.CL
+
+    def _del_papel(self):
+        """PIX, de la página y con papel debajo, como píxel de una capa"""
+        e = self.e
+        e.pon('DD', e.PIX // HOJA)
+        for d in ('LA', 'LB', 'LM'):
+            e.pon(d, e.PIX % 256)
+            e.pon('PIX', e.PIX // 256)
+            e.si(getattr(e, d) < e.DD, lambda d=d: e.pon(d, e.DD))
+
+        def quita():
+            for d in ('LA', 'LB', 'LM'):
+                e.pon(d, ((getattr(e, d) - e.DD) * 255 + (255 - e.DD) // 2)
+                      // (255 - e.DD))
+            e.pon('PIX', ((e.DD * 256 + e.LM) * 256 + e.LB) * 256 + e.LA)
+        e.si(e.DD < 255, quita, lambda: e.pon('PIX', VACIO))
 
     def _desglosa(self, pix, r, g, b_, a):
         """Celda de lienzo -> tres canales y alfa; gasta `pix`"""
@@ -576,12 +633,14 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
 
         def nivel():
             e.pon('Q', e.NV * 8 + self.TCAPA)
-            e.pon('PIX', e.lee(self._plano(e.lee(e.Q + 6)) + e.I))
+            e.pon('PIX', e.lee(e.Q + 6))
+            e.si(e.PIX, lambda: e.pon('PIX', e.lee(self._plano(e.PIX) + e.I)),
+                 lambda: e.pon('PIX', VACIO))
             # dentro de un grupo que sustituye, el fondo es el que tenía al
             # abrirse, no lo que lleve pintado
             e.si(ex(1) < e.NV, lambda: e.si(
                 e.lee(e.Q - 3), lambda: e.pon('PIX', VACIO)))
-            e.si(ex(PAPEL - 1) < e.PIX, lambda: e.pon('PIX', VACIO))
+            e.si(ex(HOJA - 1) < e.PIX, self._del_papel)
             self._desglosa('PIX', 'LA', 'LB', 'LM', 'AA')
             e.pon('AA', e.AA * (255 - e.AF))
             e.pon('DD', e.AF * 255 + e.AA)
@@ -607,6 +666,9 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         e.pon('CO', e.PIX)
 
         def modo():
+            e.si(e.TKX, lambda: (
+                e.pon('PIX', e.TKB),
+                e.si(ex(HOJA - 1) < e.PIX, self._del_papel)))
             self._fondo()
 
             def aplica():
@@ -615,7 +677,12 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                     e.pon(d, (getattr(e, d) * (255 - e.AF) + z * e.AF + 127)
                           // 255)
             e.si(e.AF, aplica)
-        e.si(e.MODO, modo)
+        # sobre el papel o sin nada que pintar, no hay con qué
+        e.si(e.MODO * (1 - (0 < e.TKX) * (1 - igual(e.TKX, 1) * (e.TKB < PAPEL))), modo)
+        e.si(e.TKX, self._tk_compone, self._sobre_lo_que_hay)
+
+    def _sobre_lo_que_hay(self):
+        e = self.e
         e.pon('PIX', e.CO)
         self._desglosa('PIX', 'FR', 'FG', 'FB', 'AB')
         # una figura en un grupo que sustituye borra lo anterior donde pisa
@@ -812,26 +879,40 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         USO y NIVEL (el nivel que usaría el próximo recorte) dicen lo que hay
         ocupado por cada extremo.  El lienzo no se toca hasta que se pinta algo:
         muchas se cierran vacías.
+
+        Con CAPA_S, la que se abre dentro de otra aún vacía no ocupa plano, que
+        debajo no hay nada que guardar: SINP.
         """
         e = self.e
         self.vuelca()
-        e.pon('VIS', (e.USO + e.NIVEL < e.NPL) * (e.NCAPA < MAX_CAPAS))
+        self._caja_de_recorte()
+        e.pon('SINP', e.CAPA_S * (0 < e.NCAPA) * (0 < e.SINAB) * (1 - e.GRQ))
+        e.pon('CAPA_S', 0)
+
+        def cabe():
+            e.pon('Q', e.NCAPA * 8 + self.TCAPA)
+            e.pon('SINP', (e.lee(e.Q) <= e.PX0) * (e.lee(e.Q + 1) <= e.PY0))
+            e.si(e.SINP, lambda: e.pon('SINP', (e.PX1 <= e.lee(e.Q + 2))
+                                       * (e.PY1 <= e.lee(e.Q + 3))))
+        e.si(e.SINP, cabe)
+        e.pon('VIS', (e.USO + e.NIVEL < e.NPL + e.SINP * e.NPL)
+              * (e.NCAPA < MAX_CAPAS))
 
         def abre():
-            e.pon('USO', e.USO + 1)
+            e.pon('USO', e.USO + 1 - e.SINP)
             e.pon('NCAPA', e.NCAPA + 1)
-            self._caja_de_recorte()
             e.pon('AIS', e.CAPA_I)
             e.pon('KNO', e.CAPA_K)
             e.pon('Q', e.NCAPA * 8 + self.TCAPA)
             for k, c in enumerate((e.PX0, e.PY0, e.PX1, e.PY1, e.AIS, e.KNO,
-                                   e.USO)):
+                                   e.USO * (1 - e.SINP))):
                 e.escribe(e.Q + k, c)
             e.pon('SINAB', e.SINAB + 1)
             # una textura se lee entera al cerrar
             e.si(e.GRQ, self._abre_ya)
             self._grupo_abre()
             self._ver_abre()
+            self._tk_ajusta()
         e.si(e.VIS, abre, lambda: (e.pon('GRQ', 0), e.pon('GRNO', 1)))
 
     def _abre_ya(self):
@@ -844,6 +925,8 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             e.pon('SAP', self._plano(e.lee(e.SAQ + 6)))
             e.pon('SAY', e.lee(e.SAQ + 1))
             e.pon('SAZ', e.lee(e.SAQ + 3))
+            # sin plano, la de fuera acaba de vaciarse
+            e.si(igual(e.lee(e.SAQ + 6), 0), lambda: e.pon('SAZ', 0))
 
             def fila():
                 e.pon('SAI', e.SAY * e.W)
@@ -867,6 +950,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         for k, d in enumerate(('PX0', 'PY0', 'PX1', 'PY1')):
             e.pon(d, e.lee(e.Q + k))
         e.pon('PLA', self._plano(e.lee(e.Q + 6)))
+        e.pon('SINP', igual(e.lee(e.Q + 6), 0))
         e.pon('NCAPA', e.NCAPA - 1)
         e.pon('CVAC', 0 < e.SINAB)
         e.pon('SINAB', e.SINAB - e.CVAC)
@@ -874,6 +958,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         e.pon('KNO', 0)
         e.si(e.NCAPA, lambda: (e.pon('AIS', e.lee(e.Q - 4)),
                                e.pon('KNO', e.lee(e.Q - 3))))
+        self._tk_ajusta()
 
     def cierra_capa(self):
         """Compone la capa sobre lo de debajo con ALFA, MODO y MSK.
@@ -887,12 +972,13 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         self._grupo_cierra()
 
         # lo mismo sobre lo mismo da lo mismo, salvo que cuente lo de más abajo
-        e.pon('UMIS', 1 - (0 < e.MODO) * (0 < e.NCAPA) * (1 - e.AIS))
+        e.pon('UMIS', (1 - (0 < e.MODO) * (0 < e.NCAPA) * (1 - e.AIS)) * (1 - e.TKA))
         e.pon('UPIX', 1 << 40)
 
         def pixel():
             e.pon('PIX', e.lee(e.I + self.LZ))
-            e.pon('UVAL', e.lee(e.PLA + e.I))
+            e.si(e.SINP, lambda: e.pon('UVAL', VACIO),
+                 lambda: e.pon('UVAL', e.lee(e.PLA + e.I)))
             e.escribe(e.I + self.LZ, e.UVAL)
             e.si(e.PIX < VACIO, visible)
 
@@ -912,8 +998,12 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             self._desglosa('PIX', 'CR', 'CG', 'CB', 'A')
             self.compone()
             e.pon('URES', e.lee(e.I + self.LZ))
+        # opaca y sola en una vacía, ya está donde tiene que estar
+        e.si(e.SINP * igual(e.ALFA, 255) * igual(e.MSK + e.KNO + e.GRK, 0)
+             * (igual(e.MODO, 0) + e.AIS), lambda: e.pon('CVAC', 1))
         e.si(e.CVAC, lambda: e.pon('CLN', 0), lambda: e.si(
-            e.GRK, lambda: (self._grupo_guarda(), self._grupo_compone()),
+            e.GRK, lambda: (self._grupo_guarda(), self._grupo_compone(),
+                            e.si(e.GRCERO, self._grupo_no_sirve)),
             lambda: (e.pon('CLN', 0), e.pon('UBOR', e.BORDES),
                      self._en_caja(pixel),
                      # una capa transparente no es un borde; los de dentro ya
@@ -969,6 +1059,121 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         # si nadie ha pintado, todo es fondo y ya está puesto
         e.si(1 - e.CVAC, lambda: self._en_caja(pixel))
         e.pon('TRANS', 0)
+
+    # --- planos apartados ---
+    # Cuando no caben más, la máscara de un q ocupa el plano de la de fuera, que
+    # se guarda comprimido en APA y vuelve con su Q: es una pila.  Solo cambia lo
+    # que hay dentro del recorte, y solo eso se guarda.  Cada celda es un tramo de
+    # píxeles iguales, valor + 2^34 · cuántos, o tres cortos de 20 bits.
+    APA = APAFIN = None         # lo pone quien reparte la cinta
+
+    def aparta_plano(self):
+        """Guarda el plano USO dentro de CX0..CY1.  VIS = ha cabido"""
+        e = self.e
+        self.vuelca()
+        # las capas sin abrir aún escribirían en él
+        e.si(e.SINAB, self._abre_ya)
+        self._caja_de_recorte()
+        e.pon('VIS', 1)
+        e.pon('API', e.APP)
+        for n in ('APV', 'APL', 'APB', 'APC'):
+            e.pon(n, 0)
+
+        def celda(v):
+            e.si(e.API + self.APA + 16 < self.APAFIN, lambda: (
+                e.escribe(e.API + self.APA, v), e.pon('API', e.API + 1)),
+                lambda: e.pon('VIS', 0))
+
+        def cortos():
+            celda(e.APB + (1 << 62))
+            e.pon('APB', 0)
+            e.pon('APC', 0)
+
+        def tramo():
+            def corto():
+                e.pon('APB', e.APB * (1 << 20) + e.APL * 256 + e.APV)
+                e.pon('APC', e.APC + 1)
+                e.si(igual(e.APC, 3), cortos)
+            e.si((e.APL < 4096) * (e.APV < 256), corto, lambda: (
+                e.si(e.APC, cortos), celda(e.APL * (1 << 34) + e.APV)))
+
+        def fila():
+            e.pon('APA_', self._plano(e.USO) + e.APY * e.W)
+            e.pon('APF', e.APA_ + e.PX1)
+            e.pon('APA_', e.APA_ + e.PX0)
+
+            def pixel():
+                e.pon('APT', e.lee(e.APA_))
+
+                def otro():
+                    e.si(e.APL, tramo)
+                    e.pon('APV', e.APT)
+                    e.pon('APL', 0)
+                e.si(igual(e.APT, e.APV), lambda: None, otro)
+                e.pon('APL', e.APL + 1)
+                e.pon('APA_', e.APA_ + 1)
+            e.mientras(e.APA_ < e.APF, pixel)
+            e.pon('APY', e.APY + 1)
+        e.pon('APY', e.PY0)
+        e.mientras((e.APY < e.PY1) * e.VIS, fila)
+        e.si(e.APL, tramo)
+        e.si(e.APC, cortos)
+
+        def hecho():
+            for k, v in enumerate((e.APP, e.USO, e.PX0, e.PY0, e.PX1, e.PY1)):
+                e.escribe(e.API + (self.APA + k), v)
+            e.pon('APP', e.API + 6)
+            e.pon('APN', e.APN + 1)
+        e.si(e.VIS, hecho)
+
+    def repone_planos(self):
+        """Q: vuelven los planos que se apartaron dentro; quedan APQ"""
+        e = self.e
+
+        def uno():
+            e.pon('API', e.APP + (self.APA - 6))
+            for k, n in enumerate(('APP', 'APB', 'APC', 'APY', 'APX', 'APF')):
+                e.pon(n, e.lee(e.API + k))
+            e.pon('API', e.APP + self.APA)
+            e.si(e.APX <= e.APC, lambda: (      # caja vacía
+                e.pon('APX', e.APC), e.pon('APF', 0)))
+            e.pon('APX', e.APX - e.APC)         # ancho de la caja
+            e.pon('APF', self._plano(e.APB) + e.APF * e.W + e.APC)
+            e.pon('APA_', self._plano(e.APB) + e.APY * e.W + e.APC)
+            e.pon('APY', e.APX)                 # lo que queda de la fila
+            e.si(igual(e.APX, 0), lambda: e.pon('APF', 0))
+
+            def celda():
+                e.pon('APT', e.lee(e.API))
+                e.pon('API', e.API + 1)
+
+                def largo():
+                    e.pon('APL', e.APT // (1 << 34))
+                    e.pon('APV', e.APT % (1 << 34))
+                    llena()
+
+                def tres():
+                    for k in (2, 1, 0):
+                        e.pon('APV', e.APT // (1 << 20 * k) % (1 << 20))
+                        e.pon('APL', e.APV // 256)
+                        e.pon('APV', e.APV % 256)
+                        llena()
+                e.si(e.APT < (1 << 62), largo, tres)
+
+            def llena():
+                e.mientras(e.APL, punto)
+
+            def punto():
+                e.escribe(e.APA_, e.APV)
+                e.pon('APA_', e.APA_ + 1)
+                e.pon('APL', e.APL - 1)
+                e.pon('APY', e.APY - 1)
+                e.si(igual(e.APY, 0), lambda: (
+                    e.pon('APY', e.APX), e.pon('APA_', e.APA_ + e.W - e.APX)))
+            e.mientras(e.APA_ < e.APF, celda)
+            e.pon('APN', e.APN - 1)
+        e.si(e.APQ < e.APN, self.vuelca)
+        e.mientras(e.APQ < e.APN, uno)
 
     def suelto(self):
         """Compone el píxel PI con PR PG PB, ALFA, MODO, MSK y el recorte CLN."""
@@ -1152,20 +1357,16 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         e.pon('BASE', e.ORI)
         e.pon('NT', e.VK)
         self._prepara_guiones()
-        self._contorno_del_trazo(True)
+        self._contorno_del_trazo()
         self._cambia_acumulador()
 
-    def _contorno_del_trazo(self, juntas=False):
+    def _contorno_del_trazo(self):
         """Acumula el trazo de los NT segmentos de la lista BASE"""
         e = self.e
         self._pluma()
         self._simplifica()
         e.si(e.GN, self._guiones)
-        if juntas:
-            self._junta_trazos()
-        self._con_peso = juntas
         self._traza_lista()
-        self._con_peso = False
 
     def _cambia_acumulador(self):
         """El del trazo por el normal, y al revés.  Solo las filas visibles."""
@@ -1193,6 +1394,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
     def _tira_trazo(self):
         e = self.e
         e.pon('VTZ', 0)
+        self._trazo_nuevo()
         for a, z in ((self.ACC2, self.TL2), (self.TL2, self.TL2 + self.TLX - self.TL)):
             e.pon('Q', a)
             e.mientras(e.Q < z, lambda: (e.escribe(e.Q, 0), e.pon('Q', e.Q + 1)))
@@ -1531,7 +1733,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             e.si(ex(1) < e.KPOS, une)
             e.si(igual(e.KPASO, 4), lambda: e.pon('OP', 3))
             e.si(e.OP < 3, lambda: (e.pon('BXA', e.BXC), e.pon('BYA', e.BYC)))
-            self._orden(finura=FINURA_GLIFO)
+            self._orden(finura=FINURA_GLIFO * (1 + 255 * e.LETZ))
 
             def pendiente():
                 e.pon('KQX', e.KPX)
@@ -1862,7 +2064,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                 # un tramo más corto que lo pisado: restarlo abriría un hueco
                 e.si(e.CRUZ, lambda: lado(True), lambda: lado(False))
                 self._vertice(e.PXX, e.PYY)
-            e.si(e.SENO <= e.LENA * e.HW, dentro, centro)
+            e.si((e.SENO <= e.LENA * e.HW) * igual(e.JUS, 0), dentro, centro)
         e.si(1 - e.T, esquina)
 
     def _traza_lista(self):
@@ -1873,12 +2075,11 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
 
         def segmento():
             self._carga(e.IS)
-            if self._con_peso:          # ver _junta_trazos
-                e.pon('JUPE', e.FL // 8 + 1)
-                e.pon('FL', e.FL % 8)
-                e.si(e.JUPE < REPETIDO, entero, lambda: e.pon('IS', e.IS + 1))
-            else:
-                entero()
+            e.pon('JUR', 0)
+            e.si((POCOS <= e.NT) * (e.FL < 4), self._mira_repetido)
+            e.si(igual(e.JUR, 2), lambda: (
+                e.si(e.FL % 2, lambda: e.pon('PRIM', e.IS)),
+                e.pon('IS', e.IS + 1)), entero)
 
         def entero():
             e.pon('CERR', e.FL // 2 % 2)
@@ -1889,8 +2090,6 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
 
             def mira():
                 e.pon('FL', e.lee(e.IS * 5 + e.BASE + 4))
-                if self._con_peso:
-                    e.pon('FL', e.FL % 8)
                 e.pon('ULT', (e.FL % 2) + (3 < e.FL))
             e.si(e.IS < e.NT, mira)
 
@@ -1919,7 +2118,9 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                         e.pon('FASE', 3)
 
                     def junta():
-                        e.si(e.LEN, self._une)
+                        e.pon('JUS', 0)
+                        e.si((POCOS <= e.NT) * (0 < e.LEN), self._union_repetida)
+                        e.si((0 < e.LEN) * (e.JUS < 2), self._une)
                         e.pon('FASE', 0)
                     e.si(e.ULT * (1 - e.CERR), remata, junta)
 
@@ -1928,7 +2129,8 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                     e.pon('PYY', e.Y1)
 
                     def tramo():
-                        self._cuadro((e.X0, e.Y0), (e.X1, e.Y1))
+                        e.si(igual(e.JUR, 0), lambda: self._cuadro(
+                            (e.X0, e.Y0), (e.X1, e.Y1)))
                         e.pon('NXA', e.NXB)
                         e.pon('NYA', e.NYB)
                         e.pon('LENA', e.LEN)
@@ -1985,8 +2187,10 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             def un_pixel():
                 e.pon('ANCHO', 256)
                 e.si(e.FINO, lambda: e.pon('ANCHO', 256 * e.FNZ))
+                # una textura no sabe de píxeles de la página: ver grupos.py
+                e.si(e.GRDEN, lambda: (e.pon('ANCHO', e.GRUNO), e.pon('GRCERO', 1)))
             e.si(e.ANCHO < FINO, lambda: e.si(
-                igual(e.ANCHO, 0) * (1 - e.GRDEN),
+                igual(e.ANCHO, 0),
                 un_pixel, lambda: e.pon('ANCHO', FINO)))
             e.si(ex(2 * SN - 2) < e.ANCHO, lambda: e.pon('ANCHO', 2 * SN - 2))
             e.pon('HW', e.ANCHO // 2)
@@ -2157,11 +2361,20 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         e.mientras(e.GFIL, una)
 
     def _nivel_guiones(self):
-        return self.e.GNIV * FILA_GUIONES + (self.GUI + 3 * FILA_GUIONES)
+        return self.e.lee(self.e.GNIV + self.GUIP)
 
     def guion_guarda(self):
         """q: apila los guiones en el nivel GNIV"""
-        self._copia_guiones(self.GUI + 2 * FILA_GUIONES, self._nivel_guiones())
+        e = self.e
+        e.pon('GDESDE', self.GUIQ)
+        e.si(e.GNIV, lambda: (
+            e.pon('GDESDE', e.lee(e.GNIV + (self.GUIP - 1))),
+            e.pon('GDESDE', e.GDESDE + e.lee(e.GDESDE) + 2)))
+        e.escribe(e.GNIV + self.GUIP, e.GDESDE)
+        # si no queda sitio para todos, este se guarda sin ninguno
+        e.si(e.GDESDE + e.lee(self.GUIV) < self.GUIQ + SITIO_Q,
+             lambda: self._copia_guiones(self.GUIV, e.GDESDE),
+             lambda: e.escribe(e.GDESDE, 0))
         self.e.escribe(self.e.GNIV * FILA_Q + (self.PILA + IGUALES), 0)
 
     def _iguales(self):
@@ -2188,7 +2401,8 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
 
     def guion_repone(self):
         """Q"""
-        self._copia_guiones(self._nivel_guiones(), self.GUI + 2 * FILA_GUIONES)
+        self.e.pon('GDESDE', self._nivel_guiones())
+        self._copia_guiones(self.e.GDESDE, self.GUI + 2 * FILA_GUIONES)
 
     def pila_guarda(self, k):
         """La celda k del estado, en GVAL, al nivel GNIV"""
@@ -2269,7 +2483,10 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             # remates vale la proporción en usuario: en píxeles puede ser cero
             e.si(e.REMATE, lambda: e.pon(
                 'GREM', e.GREM + e.GN // (2 - e.GN % 2) * e.ANCHO * 256),
-                 lambda: (e.pon('GREM', e.GUSI), e.pon('GTOT', e.GUTO)))
+                 lambda: e.si(e.GTOT * igual(e.GFORA + e.GFORB, 0), self._guiones_cortos,
+                              lambda: e.pon('SPF', 0)))
+            e.si(igual(e.REMATE, 0) * igual(e.SPF, 0), lambda: (
+                e.pon('GREM', e.GUSI), e.pon('GTOT', e.GUTO)))
             self._min('GREM', e.GREM, e.GTOT)
             e.pon('GN', 0)
             e.si(e.GTOT, lambda: e.pon(
@@ -2282,6 +2499,55 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                 e.pon('T', v)
                 e.pon(n + 'S', e.T % 2)
                 e.pon(n + 'M', e.T // 2)
+
+    def _guiones_cortos(self):
+        """Cada subcamino empieza el dibujo: si son tan cortos que no dan unas
+        cuantas vueltas, lo pintado no va en la proporción de las longitudes.
+        SPF = 1, y GREM de GTOT es lo que de verdad toca."""
+        e = self.e
+        pix = self.GUI + FILA_GUIONES + 2
+        e.pon('SPX0', 0)            # lo que miden todos
+        e.pon('SPY0', 0)            # lo pintado
+        e.pon('SPX1', e.GFASE % e.GTOT)     # por dónde va este
+        e.pon('SPY1', 0)            # cuántos hay
+        e.pon('SMIN', 0)            # lo pintado antes de donde empiezan
+        e.pon('IS', 0)
+
+        def hasta(d):
+            """d += lo pintado del dibujo desde su principio hasta SPX1"""
+            e.pon(d, getattr(e, d) + e.SPX1 // e.GTOT * e.GREM)
+            e.pon('U', e.SPX1 % e.GTOT)
+            e.pon('GI', 0)
+
+            def uno():
+                self._min('V', e.lee(e.GI % e.GN + pix), e.U)
+                e.si(1 - e.GI % 2, lambda: e.pon(d, getattr(e, d) + e.V))
+                e.pon('U', e.U - e.V)
+                e.pon('GI', e.GI + 1)
+            e.mientras(e.U, uno)
+
+        def una():
+            self._carga(e.IS)
+            e.pon('IS', e.IS + 1)
+            e.si(e.FL % 2, lambda: (
+                hasta('SPY0'), e.pon('SPY1', e.SPY1 + 1),
+                e.pon('SPX1', e.GFASE % e.GTOT), hasta('SMIN')))
+
+            def mide():
+                for d, a, z in (('AX', e.X0, e.X1), ('AY', e.Y0, e.Y1)):
+                    e.si(a < z, lambda: e.pon(d, z - a), lambda: e.pon(d, a - z))
+                e.si(e.AX + e.AY, self._largo_guiones, lambda: e.pon('LEN', 0))
+                e.pon('SPX0', e.SPX0 + e.LEN)
+                e.pon('SPX1', e.SPX1 + e.LEN)
+            e.si(e.FL < 4, mide)
+            # largos: no hace falta mirar más
+            e.si(e.SPY1 * e.GTOT * 16 + (1 << 24) < e.SPX0, lambda: e.pon('IS', e.NT + 1))
+        hasta('SMIN')
+        e.mientras(e.IS < e.NT, una)
+        hasta('SPY0')
+        e.pon('SPF', (e.IS < e.NT + 1) * (0 < e.SPX0) * (e.SPX0 < e.SPY1 * e.GTOT * 16)
+              * (e.SMIN <= e.SPY0))
+        e.si(e.SPF, lambda: (e.pon('GREM', e.SPY0 - e.SMIN), e.pon('GTOT', e.SPX0)))
 
     def _largo_guiones(self):
         """LEN = longitud del segmento en 1/65536 px, medida en usuario
@@ -2576,6 +2842,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
         e.pon('PASO', 1)
         e.pon('JUNTO', 0)
         e.pon('TCUB', 255)
+        e.pon('TKE', e.TKA * e.APART)
 
         def color(a, b_, c, d):
             for n, v in zip(('CR', 'CG', 'CB', 'ALFA'), (a, b_, c, d)):
@@ -2583,7 +2850,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
 
         def sin_marca(rojo):
             """256 de rojo es la tinta /None"""
-            e.si(ex(255) < rojo, lambda: (e.pon('ALFA', 0), e.pon('CR', 0)))
+            e.si(ex(255) < rojo, lambda: (e.pon('ALFA', 0), e.pon('CR', 0), e.pon('TKA', 0)))
 
         def caja():
             """RECTO = el camino es un rectángulo alineado; MNX..MCY su caja"""
@@ -2629,6 +2896,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
             e.pon('NT', e.NS)
             e.pon('RECTO', 0)
             e.pon('TAPA', 0)
+            e.pon('PVSI', 0)
 
             def trazo():
                 # los guiones que no se distinguen también aclaran
@@ -2636,7 +2904,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                 self._prepara_guiones()
                 # por debajo de FINO el dibujo no sigue adelgazando (faltaría
                 # precisión): se aclara
-                e.si((e.ANCHO < FINO) * (e.GRDEN + (0 < e.ANCHO)),
+                e.si((e.ANCHO < FINO) * (0 < e.ANCHO),
                      lambda: e.pon('TA', (e.TA * e.ANCHO + FINO // 2) // FINO))
                 # con el relleno debajo, eso es cubrir menos y no más opacidad
                 e.si(e.TCUB, lambda: e.pon('TCUB', e.TA * 255 // e.TCUB))
@@ -2644,10 +2912,12 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                 sin_marca(e.TR)
                 e.pon('REGLA', 0)
                 self._contorno_del_trazo()
+                self._trazo_nuevo()
                 e.pon('DEF', 0)
 
             def aristas():
                 e.pon('VHX1', 0)
+                e.pon('VSOS', 0)
                 e.si((MUCHAS <= e.NS) * (1 - e.REGLA) * (1 - e.ENTERO)
                      * (1 - e.VMU), self._si_se_anulan)
                 self._a_medida()
@@ -2659,6 +2929,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                     e.si(e.VMU, lambda: (self._carga(e.IS), self._cruza()))
                     e.pon('IS', e.IS + 1)
                 e.mientras(e.IS < e.NS, una)
+                e.si(e.VSOS, self._cuenta_si_se_pisa)
                 e.si(e.VMU, lambda: self._acaba_vueltas(LLENO))
                 e.si(e.VHX1, self._caja_de_antes)
 
@@ -2679,12 +2950,16 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                     color(e.RR, e.RG, e.RB, e.RA), sin_marca(e.RR),
                     e.pon('REGLA', e.PAR),
                     e.si(igual(e.NS, 4) * igual(e.ALFA, 255)
-                         * igual(e.MODO + e.KNO + e.MSK, 0)
+                         * igual(e.MODO + e.KNO + e.MSK + e.TKA, 0)
                          * (1 - e.ENTERO), fondo)),
                     lambda: (e.pon('REGLA', e.RECORTA - 1), caja(),
                              e.si(e.CONSERVA, lambda: e.pon('RECTO', 0))))
-                e.si(e.TAPA, self._vigente,
-                     lambda: e.si(e.RECTO, recorte_recto, aristas))
+                e.si(igual(e.PASO, 1) * (0 < e.ALFA) * (0 < e.NS) * (1 - e.ENTERO)
+                     * (1 - e.TAPA) * igual(e.MODO + e.KNO + e.MSK, 0),
+                     self._polvo_camino)
+                e.si(1 - e.PVSI, lambda: e.si(
+                    e.TAPA, self._vigente,
+                    lambda: e.si(e.RECTO, recorte_recto, aristas)))
 
             e.pon('T', igual(e.PASO, 1) * e.RELLENA
                   + igual(e.PASO, 2) * e.TRAZA
@@ -2692,7 +2967,7 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
 
             def activo():
                 e.si(igual(e.PASO, 1) * e.TRAZA
-                     * ((e.TA < 255) + e.MODO + e.MSK) * (1 - e.VERT),
+                     * ((e.TA < 255) + e.MODO + e.MSK) * (1 - e.VERT) * (1 - e.TKE),
                      self._objeto_unico)
                 # lo vertido es de la primera figura que se rellena o recorta
                 e.si(e.VERT * (1 - igual(e.PASO, 2)), lambda: (
@@ -2703,13 +2978,16 @@ class Pintor(Tramos, Vigente, Grupos, Vueltas, Letras, Rampa, Fino, Repite,
                 e.si(igual(e.PASO, 2), trazo, relleno)
                 e.si(igual(e.PASO, 3),
                      lambda: e.si(1 - e.RECTO, self.recorta),
-                     lambda: e.si(1 - e.TAPA, lambda: (
+                     lambda: e.si(1 - e.TAPA - e.PVSI, lambda: (
                          self.vuelca(), self.pinta())))
                 self._rejilla_entera()
                 e.si(igual(e.PASO, 2) * e.JUNTO, self._cierra_unico)
             e.si(e.T, activo)
             e.pon('PASO', e.PASO + 1)
         e.mientras(e.PASO < 4, paso)
+        e.pon('PVLA', 0)
+        e.pon('TKE', 0)
+        e.si(e.TKN, self._tk_ajusta)
 
         e.si(e.VERT, self._tira_vertido)
         e.si(e.VTZ, lambda: (self._tira_trazo(), e.pon('VNOF', e.VFIR)))

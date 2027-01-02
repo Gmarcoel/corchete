@@ -8,12 +8,13 @@ sitio, o al acabar.
 from puro import ex, igual
 
 PRIMO = 0x9E3779B97F4A7C15
-CELDAS = ['JU' + n for n in ('PE', 'A', 'B', 'I', 'T', 'X', 'Y', 'F', 'Q')] + [
+CELDAS = ['JU' + n for n in ('PE', 'A', 'B', 'I', 'T', 'X', 'F', 'Q', 'R', 'S', 'SE')] + [
     'GFIN', 'GSI', 'GSB', 'GSN', 'GSJ']
 ENTRADAS = 1 << 12
 P32 = 1 << 32
 SITIO_GUIONES = 100_000 # si los tramos no dejan sitio detrás
-REPETIDO = 1 << 40      # peso de un tramo que ya cuenta otro igual
+TRAMOS = 1 << 15        # los de un trazo que se recuerdan
+POCOS = 8               # en menos no se miran
 
 
 class Juntas:
@@ -22,7 +23,8 @@ class Juntas:
     def _zonas_juntas(self):
         self.JUN = self.FIN
         self.GUIS = self.JUN + 3 * ENTRADAS
-        self.FIN = self.GUIS + SITIO_GUIONES
+        self.JUTR = self.GUIS + SITIO_GUIONES
+        self.FIN = self.JUTR + 4 * TRAMOS
 
     def _junta(self):
         """La arista X0..Y1, a la tabla"""
@@ -66,48 +68,75 @@ class Juntas:
         e.mientras(e.JUI < self.JUN + 3 * ENTRADAS, lambda: (
             self._suelta(), e.pon('JUI', e.JUI + 3)))
 
-    # --- lo mismo con el trazo ---
-    # Lo que deja un tramo por en medio de su línea sale de él y del siguiente:
-    # la marca del primero de los iguales lleva 8 por cada repetición, y la de
-    # los demás, 8 por REPETIDO.  `_traza_lista` multiplica por eso.
-    def _junta_trazos(self):
-        """Busca los tramos repetidos entre los NT de la lista BASE"""
+    # --- tramos repetidos de un trazo ---
+    # Un trazo que vuelve a pasar por donde ya pasó no pone más tinta, y en el
+    # acumulador su borde se sumaría otra vez.  De cada tramo se apuntan el
+    # cuadro, que es el mismo en los dos sentidos, y todo lo que deja si no
+    # depende más que de él y del que le sigue.
+    def _trazo_nuevo(self):
+        """Lo apuntado era de otro trazo"""
+        self.e.pon('JUSE', self.e.JUSE + 1)
+
+    def _repetido(self, a, b, c):
+        """JUT = esas tres celdas ya estaban apuntadas; si no, quedan"""
         e = self.e
+        e.pon('JUI', ((ex(a) * PRIMO + b) * PRIMO + c) * PRIMO)
+        e.pon('JUI', e.JUI // (1 << 40) % TRAMOS * 4 + self.JUTR)
+        e.pon('JUT', igual(e.lee(e.JUI), e.JUSE))
+        for k, v in enumerate((a, b, c)):
+            e.si(e.JUT, lambda: e.pon('JUT', igual(e.lee(e.JUI + (k + 1)), v)))
+        e.si(1 - e.JUT, lambda: [
+            e.escribe(e.JUI + k, v) for k, v in enumerate((e.JUSE, a, b, c))])
 
-        def una():
-            self._carga(e.IS)
-            for k, n in ((5, 'X'), (6, 'Y'), (7, 'A'), (8, 'B'), (9, 'F')):
-                e.pon('JU' + n, e.lee(e.Q + k))
-            e.pon('JUT', igual(e.FL, 0) * igual(e.JUF, 0)
-                  * igual(e.JUX, e.X1) * igual(e.JUY, e.Y1))
-            e.si(e.JUT, vale)
-            e.pon('IS', e.IS + 1)
+    def _mira_repetido(self):
+        """El tramo IS, recién cargado: JUR = 1 si su cuadro ya está puesto, 2 si
+        lo está todo lo suyo"""
+        e = self.e
+        e.pon('JUA', e.X0 * P32 + e.Y0)
+        e.pon('JUB', e.X1 * P32 + e.Y1)
+        e.pon('JUX', 0)
+        e.pon('JUF', 1)
+        e.si(e.IS + 1 < e.NT, lambda: (
+            e.pon('JUX', e.lee(e.Q + 7) * P32 + e.lee(e.Q + 8)),
+            e.pon('JUF', e.lee(e.Q + 9))))
 
-        def vale():
-            e.pon('JUI', 0)
-            for n in ('X0', 'Y0', 'X1', 'Y1', 'JUA', 'JUB'):
-                e.pon('JUI', (e.JUI + getattr(e, n)) * PRIMO)
-            e.pon('JUI', e.JUI // (1 << 40) % ENTRADAS * 3 + self.JUN)
-            e.pon('JUQ', e.lee(e.JUI))          # 1 + el primero que cayó ahí
-            e.pon('JUT', 0)
+        def ultimo():
+            # uno suelto y abierto: se dibuja igual de un lado que del otro
+            e.pon('JUX', igual(e.FL, 1))
+            e.pon('JUF', e.JUX)
+            e.si(e.JUB < e.JUA, lambda: (
+                e.pon('JUQ', e.JUA), e.pon('JUA', e.JUB), e.pon('JUB', e.JUQ)))
+        e.si(e.JUF % 2 + (3 < e.JUF), ultimo, lambda: e.pon('JUF', 1))
 
-            def compara():
-                e.pon('JUQ', (e.JUQ - 1) * 5 + e.BASE)
-                e.pon('JUT', 1)
-                for k, n in enumerate(('X0', 'Y0', 'X1', 'Y1')):
-                    e.pon('JUT', e.JUT * igual(e.lee(e.JUQ + k), getattr(e, n)))
-                for k, n in ((7, 'JUA'), (8, 'JUB')):
-                    e.pon('JUT', e.JUT * igual(e.lee(e.JUQ + k), getattr(e, n)))
-            e.si(e.JUQ, compara)
-            e.si(e.JUT, lambda: (
-                e.escribe(e.JUQ + 4, e.lee(e.JUQ + 4) + 8),
-                e.escribe(e.Q + 4, 8 * REPETIDO)),
-                 lambda: e.escribe(e.JUI, e.IS + 1))
-        e.pon('IS', 0)
-        e.mientras(e.IS + 1 < e.NT, una)
-        e.pon('JUI', self.JUN)
-        e.mientras(e.JUI < self.JUN + 3 * ENTRADAS, lambda: (
-            e.escribe(e.JUI, 0), e.pon('JUI', e.JUI + 3)))
+        def todo():
+            self._repetido(e.JUA, e.JUB, e.JUX)
+            e.pon('JUR', e.JUT * 2)
+        e.si(e.JUF, todo)
+
+        def cuadro():
+            e.si(e.JUB < e.JUA, lambda: (
+                e.pon('JUQ', e.JUA), e.pon('JUA', e.JUB), e.pon('JUB', e.JUQ)))
+            e.pon('JUX', 2)
+            self._repetido(e.JUA, e.JUB, e.JUX)
+            e.pon('JUR', e.JUT)
+        e.si(igual(e.JUR, 0), cuadro)
+
+    def _union_repetida(self):
+        """La de los tramos IS - 1 y JS, este ya cargado: JUS = 2 si ya está puesta,
+        en un sentido o en el otro.  JUS = 1 si no consta pero el primer tramo sí
+        se había puesto: entonces no hay que descontar lo que se pisan, que
+        hacerlo dos veces deja un agujero"""
+        e = self.e
+        e.pon('JUQ', e.IS * 5 - 5 + e.BASE)
+        e.pon('JUA', e.lee(e.JUQ) * P32 + e.lee(e.JUQ + 1))
+        e.pon('JUB', e.X1 * P32 + e.Y1)
+        e.si(e.JUB < e.JUA, lambda: (
+            e.pon('JUQ', e.JUA), e.pon('JUA', e.JUB), e.pon('JUB', e.JUQ)))
+        # la marca alta es para que no case con un tramo
+        e.pon('JUX', e.PXX * P32 + e.PYY + (1 << 63))
+        self._repetido(e.JUA, e.JUB, e.JUX)
+        e.pon('JUS', e.JUT * 2)
+        e.si((1 - e.JUT) * (0 < e.JUR), lambda: e.pon('JUS', 1))
 
     # --- guiones que no caben ---
     def _sitio_guiones(self):

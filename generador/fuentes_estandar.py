@@ -117,6 +117,7 @@ _ALIAS_PDF = [
     ('Arial-ItalicMT', 'Helvetica-Oblique'),
     ('Arial-BoldItalic', 'Helvetica-BoldOblique'),
     ('Arial-BoldItalicMT', 'Helvetica-BoldOblique'),
+    ('Times', 'Times-Roman'),
     ('Times-Roman', 'Times-Roman'), ('Times-Bold', 'Times-Bold'),
     ('Times-Italic', 'Times-Italic'),
     ('Times-BoldItalic', 'Times-BoldItalic'),
@@ -742,6 +743,10 @@ def cargar_to_unicode(datos):
 # ---------------------------------------------------------------------------
 # Datos compactos para el emisor BF (fuentes_runtime.py)
 # ---------------------------------------------------------------------------
+# las que piden la Times de siempre y no la Times New Roman
+CLASICAS = ('Times', 'Times-Roman', 'Times-Bold', 'Times-Italic',
+            'Times-BoldItalic')
+
 
 def datos_bf():
     """Tablas numéricas que necesita el runtime Brainfuck.

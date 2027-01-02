@@ -1156,9 +1156,17 @@ class Cifra:
         """En CFX hay una barra: mira si es una clave de las que importan"""
         e = self.e
         pon = e.pon
-        for n, pal in (('CFXR', b'XRef'), ('CFCR', b'Crypt'),
-                       ('CFMETA', b'Metadata')):
+        for n, pal in (('CFXR', b'XRef'), ('CFCR', b'Crypt')):
             e.si(self._es(e.CFX + 1, pal), lambda n=n: pon(n, 1))
+
+        def metadatos():
+            # lo es si es su /Type; con un número detrás, solo dice cuáles son
+            # los suyos
+            pon('CFI', e.CFX + 9)
+            self._blancos('CFI')
+            pon('CFT', self._c(e.CFI))
+            e.si((e.CFT < 48) + (ex(57) < e.CFT), lambda: pon('CFMETA', 1))
+        e.si(self._es(e.CFX + 1, b'Metadata'), metadatos)
         pon('CFCLV', 0)
 
         def clave(k, pal):

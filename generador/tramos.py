@@ -10,6 +10,7 @@ Una figura estrecha (o con las filas llenas de trozos) no gana nada con esto:
 se barre entera, como siempre.
 """
 from puro import ex, igual
+from relevo import PNUM
 
 K = 7                       # trozos por fila; con más, la fila se barre entera
 ESTRECHO = 32               # columnas a partir de las que se apuntan trozos
@@ -27,7 +28,7 @@ CELDAS = [
     'CARRY', 'C0',              # lo que debe la columna, y la primera
     'RQ', 'RK', 'RE', 'RM', 'RMK', 'U0', 'U1', 'KQ',
     'XX', 'E0', 'E1', 'XE', 'BU', 'SGA', 'SGB', 'CLASE',
-    'CI', 'CN', 'CQ', 'CT', 'US', 'SIMPLE',
+    'CI', 'CN', 'CQ', 'CT', 'US', 'SIMPLE', 'LISO', 'MEK', 'MEV', 'MEB', 'MEW', 'MEL', 'MEH',
     'NQ', 'NN', 'UT', 'UH', 'MISMO', 'CONL',
 ]
 
@@ -315,11 +316,43 @@ class Tramos:
     def _pinta_tramos(self):
         """Como `pinta`, si es ancha; COLOR y BCL ya están"""
         e = self.e
-        e.pon('SIMPLE', igual(e.ALFA, 255) * igual(e.MODO + e.KNO + e.MSK, 0))
+        e.pon('SIMPLE', igual(e.ALFA, 255) * igual(e.MODO + e.KNO + e.MSK + e.TKA, 0))
+        e.pon('LISO', (0 < e.ALFA) * igual(e.MODO + e.KNO + e.MSK, 0)
+              * (1 - e.TKA * e.TKE * (e.TCUB < 255)))
+        e.pon('MEK', 1 << 62)       # lo de debajo del último; MEV, cómo quedó
         self._tramos(lambda: e.si(
             e.SIMPLE * igual(e.CLASE, 1) * igual(e.A, 255),
             lambda: self._llena(self.LZ, e.COLOR),
-            lambda: self._recorre(lambda: e.si(e.A, self.compone))), False)
+            self._mezcla_tramo), False)
+
+    def _mezcla_tramo(self):
+        """Un tramo que no es opaco del todo.  Si es liso (entero, del mismo color
+        y sin modo), cómo queda un píxel solo depende de lo que hubiera debajo,
+        que casi siempre es lo mismo que en el anterior: se recuerda"""
+        e = self.e
+        e.pon('MEL', e.LISO * igual(e.CLASE, 1) * igual(e.A, 255))
+        e.pon('MEH', 0)
+
+        def mira():
+            e.pon('MEB', e.lee(e.I + self.LZ))
+            e.pon('MEW', 0)
+            # las letras, como en `_tk_pixel`: parten de lo de antes del texto
+            e.si(e.TKA, lambda: (
+                e.pon('TKC', e.lee(e.I + self.TKZ)),
+                e.pon('MEW', e.TKC < e.TKG0),
+                e.si((1 - e.MEW) * (e.TKE + (e.TKC < e.TKG)), lambda: (
+                    e.pon('MEB', e.TKC % PNUM), e.pon('MEW', 1)))))
+            e.pon('MEH', igual(e.MEB, e.MEK))
+            e.si(e.MEH, lambda: (
+                e.si(e.MEW, lambda: e.escribe(e.I + self.TKZ, e.TKG + e.MEB)),
+                e.escribe(e.I + self.LZ, e.MEV)))
+
+        def pixel():
+            e.si(e.MEL, mira)
+            e.si((0 < e.A) * (1 - e.MEH), self.compone)
+            e.si(e.MEL * (1 - e.MEH), lambda: (
+                e.pon('MEK', e.MEB), e.pon('MEV', e.lee(e.I + self.LZ))))
+        self._recorre(pixel)
 
     # --- máscaras ---
     # Fila de una máscara: cuántos tramos y, por cada uno, (desde * 2^20 +

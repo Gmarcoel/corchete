@@ -6,7 +6,7 @@ filtros, va entregando el stream por ventanas y pinta.  La máscara (/SMask o
 /Mask) da una pasada más por el mismo código, antes que la imagen.
 
 CCITT y los JPEG progresivos pequeños se decodifican enteros con los módulos de
-siempre, y las muestras entran como fuente ya en memoria.  JBIG2 (jbig2_rt.py)
+siempre; las muestras del JPEG entran como fuente ya en memoria.  JBIG2 (jbig2_rt.py)
 decodifica la página entera y la va dando por ventanas, como si fuera el fichero;
 JPEG 2000 (jpx_rt.py) igual, y las medidas y el color pueden salir de sus cabeceras.
 """
@@ -275,14 +275,18 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
             for cs, n in ((GRIS, 'DEF_GRIS'), (RGB, 'DEF_RGB'),
                           (CMYK, 'DEF_CMYK')):
                 caso('I_VAL', cs, lambda n=n: copiar(n, 'I_F3'))
-            si('I_F3', lambda: (copiar('I_F3', 'I_POS'), copiar('I_F3', 'I_CSPOS'),
+            pars.no('I_IDX', 'I_F1')
+            pars.y('I_F1', 'I_F3', 'I_F4')
+            pars.y('I_IDX', 'I_F3', 'I_F1')
+            # el de una paleta, por los colores generales
+            si('I_F1', lambda: poner('I_GEN', 1))
+            si('I_F4', lambda: (copiar('I_F3', 'I_POS'), copiar('I_F3', 'I_CSPOS'),
                                 poner('I_LOOP', 1)))
 
         def con_barra():
             identifica()
-            # ni en la base de una paleta ni en una máscara
-            pars.o('I_IDX', 'I_PASO', 'I_F1')
-            pars.no('I_F1', 'I_F2')
+            # en una máscara, no
+            pars.no('I_PASO', 'I_F2')
             si('I_F2', por_defecto)
 
             def tintas():
@@ -525,6 +529,16 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
             for n in ('I_W', 'I_H', 'I_CS'):
                 si_cero(n, lambda n=n: poner(n, 1))
         caso('I_VIA', JPX, de_jpx)
+
+        def sin_decode():
+            # 7.4.9: en JPEG 2000 solo cuenta si es una máscara
+            for n in ('I_DEN', 'I_DECPOS', 'I_INV0'):
+                poner(n, 0)
+        igual('I_VIA', JPX, 'I_F1')
+        pars.o('I_MASK', 'I_PASO', 'I_F2')
+        pars.no('I_F2', 'I_F3')
+        pars.y('I_F1', 'I_F3', 'I_F4')
+        si('I_F4', sin_decode)
         # un JPEG sin /ColorSpace: lo que diga su cabecera
         igual('I_CS', 0, 'I_F1')
         igual('I_COD', 8, 'I_F2')
@@ -558,6 +572,7 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
     def con_perfil():
         """I_PF = las tablas de su perfil ICC, si no es sRGB; un /Indexed va por
         los colores generales"""
+        pars.defectos()
         fun.pon('FNPOS', c['I_CSPOS'])
         fun.corre('pide_color')
         fun.atiende()
@@ -574,6 +589,7 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
         copiar('I_NCOMP', 'I_ONC')
 
         def hay():
+            pars.defectos()
             fun.pon('FNPOS', c['I_CSPOS'])
             fun.corre('pide_color')
             fun.atiende()
@@ -780,7 +796,9 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
             pars.o('I_F2', 'I_F3', 'I_F4')
             pars.y('I_F1', 'I_F4', 'I_F2')
             si('I_F2', decodifica)
-            acepta(fax_sitio[0])
+            # lo va dando `fx_sirve`, como si fuera el fichero
+            pk('IMFPOS', 0)
+            pc('IMFFIN', 'I_OUTLEN')
 
         def jpeg():
             poner('I_OFFCUR', DCT_CHICO)
@@ -908,8 +926,13 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
         """La ventana siguiente: del fichero o de lo decodificado entero"""
         igual('I_VIA', JBIG2, 'I_F4')
         igual('I_VIA', JPX, 'I_KI')
+        igual('I_VIA', VIEJA, 'I_F2')
+        igual('I_COD', 7, 'I_F3')
+        pars.y('I_F2', 'I_F3', 'I_RM')
         pars.o('I_F4', 'I_KI', 'I_F1')
-        si_cero('I_F1', ventana)
+        pars.o('I_F1', 'I_RM', 'I_F2')
+        si_cero('I_F2', ventana)
+        si('I_RM', lambda: corre('fx_sirve'))
         si('I_F4', lambda: corre('jb_sirve'))
         si('I_KI', lambda: corre('jx_sirve'))
 
@@ -1051,6 +1074,9 @@ def emitir(b, pars, *, pin, pon, corre, idx, ccitt, dct, recursos, fun,
     pars.menor('I_VAL', 'I_MTPOS', 'I_F2')
     pars.y('I_F1', 'I_F2', 'I_F3')
     si('I_F3', color_matte)
+    # 11.6.5.3: la /SMask de la imagen sustituye a la del estado gráfico
+    pars.o('I_SMK', 'I_ALFA', 'I_F1')
+    si('I_F1', lambda: b.clear(pin('MSK')))
     saca('IMHAY', 'I_F1')
     si('I_F1', lambda: corre('pinta'))
     si_cero('I_F1', lambda: b.clear(pin('IMZ')))

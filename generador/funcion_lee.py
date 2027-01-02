@@ -15,15 +15,17 @@ import funcion_bf as fb
 import lotes_bf
 from funcion_bf import CLAVES, NODO, UNO, resumen
 
-MAX_ELEM = 8192         # /Encode de una función de 4096 tramos
-MAX_TAREAS = 4200
-MAX_PASOS = 40_000      # tareas por carga: /Functions que se contienen
+MAX_ELEM = 32_768       # /Encode de una función de 16384 tramos
+MAX_TAREAS = MAX_ELEM // 2 + 200
+MAX_PASOS = 100_000     # tareas por carga: /Functions que se contienen
 MAX_SALTOS = 16         # referencias a referencias
+# los de un /Decode: de las entradas pasan a las salidas, que aún no hacen falta
+MAX_VALORES = 2 * fb.MAX_COMP + 4
 
 EL = fb.CABEZA                  # elementos: clase, valor, posición
 TA = EL + 3 * MAX_ELEM          # tareas: código, posición, dos datos
 PD = TA + 4 * MAX_TAREAS        # /Decode de una imagen: principio y largo
-CABEZA = PD + 16
+CABEZA = PD + 2 * fb.MAX_COMP
 CUPO = CABEZA + 100_000         # lo que guardan los colores
 CUPO_SOMBRA = CUPO + 3_000_000  # y un sombreado
 TOTAL = CUPO_SOMBRA + lotes_bf.TOTAL    # y sus tiras
@@ -31,7 +33,7 @@ TOTAL = CUPO_SOMBRA + lotes_bf.TOTAL    # y sus tiras
 (NUM, NOMBRE, PALABRA, CADENA, ABRE, CIERRA, ABRE_D, CIERRA_D, FIN,
  REF) = range(1, 11)
 (FUNCION, NUMEROS, HIJAS, LISTA, ESPACIO, CUENTA, VALORES, TABLA,
- DATOS, PERFIL) = range(1, 11)
+ DATOS, PERFIL, IGUALES) = range(1, 12)
 
 FAMILIAS = {
     fb.GRIS: ('DeviceGray', 'G'), fb.RGB: ('DeviceRGB', 'RGB'),
@@ -43,6 +45,9 @@ _COMPS = {fb.CMYK: 4, fb.RGB: 3, fb.CALRGB: 3, fb.LAB: 3}
 
 NOMBRES = fb.NOMBRES + (
     ['FL' + s for s in ('PI', 'POS', 'NUM', 'TAB')]
+    # /DefaultGray, /DefaultRGB y /DefaultCMYK, y si ya se ha puesto alguno
+    + ['FLD' + s for s in 'GRCS']
+    + ['FLI', 'FLJ', 'FLIG']                # dos hijas que se comparan
     # palabras: estado, el que había, si se gasta el byte, si es regular
     + ['FT' + s for s in ('S', 'A', 'C', 'R', 'T', 'I', 'N', 'F', 'D', 'G',
                           'H', 'P', 'X', 'O', 'K', 'V')]
@@ -78,6 +83,7 @@ class Lectura(fb.Funciones):
         e = self.e
         e.pon('FPN', 0)
         e.pon('FPX', 0)
+        e.pon('FLDS', 0)
 
     def _tarea(self, codigo, pos, a=0, b=0):
         """Se hará antes que las que ya hubiera"""
@@ -106,9 +112,25 @@ class Lectura(fb.Funciones):
     def pide_color(self):
         """FNESP = el espacio de color escrito en FNPOS"""
         def carga():
+            e = self.e
             self.abre_espacio()
-            self._tarea(ESPACIO, self.e.FNPOS)
+            self._tarea(ESPACIO, e.FNPOS)
+            # el que sustituye a otro no se sustituye por dentro
+            e.pon('FLDS', igual(e.FNPOS, e.FLDG) + igual(e.FNPOS, e.FLDR)
+                  + igual(e.FNPOS, e.FLDC))
         self._guardado('FNESP', carga)
+
+    def pone_defectos(self):
+        """FPA, FPB y FPC: dónde están los /Default* de los recursos"""
+        e = self.e
+
+        def cambian():
+            e.pon('FLDG', e.FPA)
+            e.pon('FLDR', e.FPB)
+            e.pon('FLDC', e.FPC)
+            self.vacia()
+        e.si(1 - igual(e.FPA, e.FLDG) * igual(e.FPB, e.FLDR)
+             * igual(e.FPC, e.FLDC), cambian)
 
     def pide_funcion(self):
         """FNLIS = la función, o matriz de ellas, escrita en FNPOS"""
@@ -162,13 +184,19 @@ class Lectura(fb.Funciones):
             e.pon('FLTAB', 0)
             e.pon('FVS', 0)
             e.si(igual(e.FPC, DATOS), datos, lambda: e.si(
-                igual(e.FPC, PERFIL), self.perfil, self._lee_en(e.FPQ)))
+                igual(e.FPC, PERFIL), self.perfil, lambda: e.si(
+                    igual(e.FPC, IGUALES), iguales, self._lee_en(e.FPQ))))
 
             def tabla():
                 e.pon('FLTAB', 1)
                 e.escribe(e.FPA + 3, e.FPB)
                 e.escribe(e.FPA + 4, e.FNAL)
             e.si(igual(e.FPC, TABLA), tabla)
+
+        def iguales():
+            e.mientras(ex(1) < e.FPB, lambda: (
+                e.pon('FPB', e.FPB - 1),
+                e.escribe(e.FPA + e.FPB, e.lee(e.FPA))))
 
         def datos():
             """el stream, si la función es de las que lo llevan"""
@@ -539,10 +567,34 @@ class Lectura(fb.Funciones):
         e.pon('FNCLA', CLAVES.index('Functions'))
         self.clave()
 
+        def misma(j):
+            """FLIG = la FVI y la j son el mismo objeto"""
+            e.pon('FLJ', self.B + EL + ex(j) * 3)
+            e.pon('FLI', self.B + EL + e.FVI * 3)
+            e.pon('FLIG', igual(e.lee(e.FLI), REF))
+            e.si(e.FLIG, lambda: e.pon('FLIG', igual(e.lee(e.FLJ), REF)))
+            e.si(e.FLIG, lambda: (
+                e.pon('FLI', e.lee(e.FLI + 1)), e.pon('FLJ', e.lee(e.FLJ + 1)),
+                e.pon('FLIG', igual(e.FLI, e.FLJ))))
+
+        def otra():
+            # las que siguen y son el mismo objeto comparten el nodo
+            e.pon('FVK', 1)
+            e.pon('FVE', e.FVI + 1 < e.FVN)
+            e.mientras(e.FVE, lambda: (
+                misma(e.FVI + e.FVK),
+                e.pon('FVK', e.FVK + e.FLIG),
+                e.pon('FVE', e.FLIG * (e.FVI + e.FVK < e.FVN))))
+            e.si(ex(1) < e.FVK, lambda: self._tarea(IGUALES, 0, e.FNAL - 1,
+                                                    e.FVK))
+            self._tarea(FUNCION, self._elem(e.FVI, 2), e.FNAL - 1, 1)
+
         def una():
             e.pon('FNVAL', 0)
             self.numero()
-            self._tarea(FUNCION, self._elem(e.FVI, 2), e.FNAL - 1, 1)
+            e.pon('FLIG', 0)
+            e.si(e.FVI, lambda: misma(e.FVI - 1))
+            e.si(1 - e.FLIG, otra)
         self._cada(una)
 
     def _en_lista(self):
@@ -581,6 +633,17 @@ class Lectura(fb.Funciones):
             for k in ks:
                 e.si(igual(e.FNCLA, k), lambda n=n: e.si(
                     e.FVN < n, lambda: e.pon('FNOK', 0)))
+
+        def sustituto():
+            """§8.6.5.6, también para la base y el alternativo"""
+            e.pon('FVK', 0)
+            for k, n in ((fb.GRIS, 'FLDG'), (fb.RGB, 'FLDR'),
+                         (fb.CMYK, 'FLDC')):
+                e.si(igual(e.FNCLA, k),
+                     lambda n=n: e.pon('FVK', getattr(e, n)))
+            e.si(e.FVK, lambda: (e.pon('FLDS', 1), e.pon('FNOK', 0),
+                                 self._tarea(ESPACIO, e.FVK)))
+        e.si(igual(e.FLDS, 0), sustituto)
         e.si(e.FNOK * (e.FNCLA < fb.NADA), self._etapa_leida)
 
     def _etapa_leida(self):
@@ -628,7 +691,7 @@ class Lectura(fb.Funciones):
     def _en_valores(self):
         e = self.e
         self._cada(lambda: e.escribe(self._dir(fb.VE, e.FVI),
-                                     self._elem(e.FVI, 1)), fb.MAX_COMP)
+                                     self._elem(e.FVI, 1)), MAX_VALORES)
 
     def _en_tabla(self):
         """La cadena ya se guardó según venía; si es un stream, se pide"""
@@ -671,7 +734,7 @@ class Lectura(fb.Funciones):
         e.mientras(e.FEI < e.FNNE, lambda: (
             e.escribe(self._dir(fb.VE, e.FEI), e.FEX),
             e.pon('FEI', e.FEI + 1)))
-        e.si(igual(c, fb.CMYK) + igual(c, fb.ICC) * igual(e.FNNE, 4),
+        e.si(igual(c, fb.CMYK),
              lambda: e.escribe(self._dir(fb.VE + 3), UNO))
 
     def color(self):
@@ -701,7 +764,8 @@ class Lectura(fb.Funciones):
     def clase_sombra(self):
         """FNOK = la función vale, con los FNVAL números de /Domain; FNNE = componentes del espacio (0 si no se
         conoce) y FSMO, cómo se lleva sin función el color de una malla: 0 lo
-        convierte ella, 1 un número por píxel, 2 dos o tres bytes, 3 no cabe"""
+        convierte ella, 1 un número por píxel, 2 dos o tres bytes, 3 se
+        convierte en cada vértice"""
         e = self.e
         e.pon('FNESP', e.FSESP)
         self.componentes_espacio()
@@ -727,14 +791,14 @@ class Lectura(fb.Funciones):
         e.pon('FGM', e.FNVAL)
         self.componentes_espacio()
         c = e.lee(e.FNET)
-        e.si(igual(c, fb.NADA) + (ex(7) < e.FNNE), lambda: e.pon('FNNE', 0))
+        e.si(igual(c, fb.NADA) + (ex(fb.MAX_COMP) < e.FNNE),
+             lambda: e.pon('FNNE', 0))
         e.pon('FGN', e.FNNE)
 
         def par(i, a, b):
             e.escribe(self._dir(PD + 2 * i), a)
             e.escribe(self._dir(PD + 2 * i + 1), b)
-        for i in range(7):
-            par(i, 0, UNO)
+        self._decode_normal()
 
         def lab():
             par(0, 0, 100 * UNO)
@@ -752,30 +816,74 @@ class Lectura(fb.Funciones):
 
     def imagen_decode(self):
         """/Decode son los FVN números de las entradas"""
+        self._decode_desde(0)
+
+    def _decode_normal(self):
+        """Todos, de 0 a 1"""
+        e = self.e
+        e.pon('FGI', 0)
+        e.mientras(e.FGI < fb.MAX_COMP, lambda: (
+            e.escribe(self._dir(PD, e.FGI * 2), 0),
+            e.escribe(self._dir(PD + 1, e.FGI * 2), UNO),
+            e.pon('FGI', e.FGI + 1)))
+
+    def _decode_desde(self, antes):
+        """Los pares de las FGN componentes, tras otros `antes` números"""
         e = self.e
 
         def uno():
-            a, b = (e.lee(self._dir(fb.VE + k, e.FGI * 2)) for k in (0, 1))
+            a, b = (e.lee(self._dir(fb.VE + antes + k, e.FGI * 2))
+                    for k in (0, 1))
             e.escribe(self._dir(PD, e.FGI * 2), a)
             e.escribe(self._dir(PD + 1, e.FGI * 2), b - a)
             e.pon('FGI', e.FGI + 1)
         e.pon('FGI', 0)
-        e.si(e.FGN * 2 <= e.FVN, lambda: e.mientras(e.FGI < e.FGN, uno))
+        e.si(e.FGN * 2 + antes <= e.FVN,
+             lambda: e.mientras(e.FGI < e.FGN, uno))
 
-    def imagen_color(self):
-        """FGC = color de las muestras FGK, un octeto cada una: R + 2^21 G +
-        2^42 B"""
+    def malla_decode(self):
+        """Lo mismo para una malla: delante van los de las coordenadas"""
+        e = self.e
+        e.pon('FNESP', e.FSESP)
+        self.componentes_espacio()
+        e.pon('FGN', e.FNNE)
+        self._decode_normal()
+        self._decode_desde(4)
+
+    def malla_vertice(self):
+        """El color de un vértice: sus componentes están en las entradas, de 0
+        a 1 y sin pasar por /Decode"""
         e = self.e
         e.pon('FGI', e.FGN)
 
         def uno():
             e.pon('FGI', e.FGI - 1)
+            e.pon('FEX', e.lee(self._dir(fb.VE, e.FGI)))
+            self._decodifica()
+        e.mientras(e.FGI, uno)
+        self.fondo()
+
+    def _decodifica(self):
+        """Entrada FGI = FEX, de 0 a 1, por su par de /Decode"""
+        e = self.e
+        e.pon('FEY', e.lee(self._dir(PD + 1, e.FGI * 2)))
+        self._mul()
+        e.escribe(self._dir(fb.VE, e.FGI),
+                  e.FEX + e.lee(self._dir(PD, e.FGI * 2)))
+
+    def imagen_color(self):
+        """FGC = color de las muestras FGK, un octeto cada una: R + 2^21 G +
+        2^42 B.  Si son más de siete ya están en las entradas"""
+        e = self.e
+        e.pon('FGI', e.FGN)
+
+        def uno():
+            e.pon('FGI', e.FGI - 1)
+            e.si(ex(7) < e.FGN, lambda: e.pon(
+                'FGK', e.lee(self._dir(fb.VE, e.FGI))))
             e.pon('FEX', e.FGK % 256 * UNO // e.FGM)
-            e.pon('FEY', e.lee(self._dir(PD + 1, e.FGI * 2)))
             e.pon('FGK', e.FGK // 256)
-            self._mul()
-            e.escribe(self._dir(fb.VE, e.FGI),
-                      e.FEX + e.lee(self._dir(PD, e.FGI * 2)))
+            self._decodifica()
         e.mientras(e.FGI, uno)
         e.pon('FNESP', e.FGE)
         self.color()

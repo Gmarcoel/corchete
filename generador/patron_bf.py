@@ -167,6 +167,8 @@ DEF_STACK = []
 for _ds in range(MAX_DEF_STACK):
     _f = _alloc_list(6 * 13, 'defstk')
     DEF_STACK.append([_f[13 * i] for i in range(6)])
+_f = _alloc(78)
+DEF_PROPIA = [_f[13 * i] for i in range(6)]     # mientras DEF_CTM es prestada
 C['DEF_DEPTH'] = _alloc(1)[0]
 
 CUR_INV = _alloc_list(18, 'cinv')

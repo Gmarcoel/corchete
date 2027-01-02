@@ -42,6 +42,9 @@ NOMBRES = (
     + ['SH_FX', 'SH_T', 'SH_UB', 'SH_VB', 'SH_DOMQ0', 'SH_DOMQ1',
        'SH_PATRON', 'SH_P6', 'SH_P7', 'SH_MFUN',
        'SH_FONDO', 'SH_FR', 'SH_FG', 'SH_FB']
+    # /ExtGState del patrón: opacidad y modo, y si los trae; y cuánto se ha
+    # agrandado el dominio de un tipo 1
+    + ['SH_GCA', 'SH_GCAS', 'SH_GBM', 'SH_GBMS', 'SH_ESCT']
 )
 
 # Limite superior de la zona libre (relativo a PDF_BASE): donde empiezan las
@@ -515,7 +518,9 @@ class _Gen:
         # entero << 40 -> S0 y se guarda en V3 (q40_div clobbera S0..S9)
         # (con SH_ESC, entre 64 o entre 16384: ver `coords`)
         self.clr('SH_S0')
-        for tope, v in ((2048, 1), (1 << 17, 2)):
+        # de punta a punta puede haber el doble, y su cuadrado más el del otro
+        # eje ha de caber en 2^23
+        for tope, v in ((1024, 1), (1 << 16, 2)):
             self.setc('SH_S2', tope)
             self.lt_u('SH_W0', 'SH_S2', 'SH_S1')
             self._rama2('SH_S1', lambda: None,
@@ -1071,6 +1076,8 @@ class _Gen:
         self.clr('SH_NADA')
         self.clr('SH_PATRON')
         self.clr('SH_FONDO')
+        self.clr('SH_GCAS')
+        self.clr('SH_GBMS')
         self.setc('SH_FOUND', 1)
         self.clr('SH_HASBB')
         self.clr('SH_FLATE')
@@ -1089,6 +1096,7 @@ class _Gen:
                                        'SH_PATMAT2', 'SH_PATMAT3',
                                        'SH_PATMAT4', 'SH_PATMAT5'],
                                       (1 << 40, 0, 0, 1 << 40, 0, 0))
+                self._estado_del_patron()
                 pars.scan_key_dict('SH_POS', b'/Shading', 'SH_V0', 'SH_OPID')
                 def hay_sh():
                     pars.resolver_objeto_pdf('SH_V0', 'SH_V1', 'SH_V2',
@@ -1112,6 +1120,27 @@ class _Gen:
                 self._rama2('SH_OPID', hay_sh, self._fallo)
             self._rama2('SH_D0', es_sombra, self._fallo)
         self._rama2('RT_OK', ok_pat, self._fallo)
+
+    def _estado_del_patron(self):
+        """/ca y /BM del /ExtGState del patrón SH_POS"""
+        pars = self.pars
+        pars.scan_key_dict('SH_POS', b'/ExtGState', 'SH_V0', 'SH_OPID')
+
+        def hay():
+            pars.resolver_objeto_pdf('SH_V0', 'SH_V1', 'SH_V2', 'SH_OK')
+
+            def abierto():
+                pars._rt_sh_contenido_objeto('SH_V1', 'SH_V2', 'SH_V4')
+                pars.scan_key_dict('SH_V4', b'/ca', 'RT_POS', 'SH_GCAS')
+                self._si('SH_GCAS', lambda: (
+                    pars.resolver_ref_en('RT_POS'),
+                    pars.emitir_leer_numero_byte_runtime('RT_POS', 'SH_GCA')))
+                pars.scan_key_dict('SH_V4', b'/BM', 'RT_POS', 'SH_GBMS')
+                self._si('SH_GBMS', lambda: (
+                    pars.resolver_ref_en('RT_POS'),
+                    pars.leer_modo_de_mezcla('SH_GBM')))
+            self._si('SH_OK', abierto)
+        self._si('SH_OPID', hay)
 
     def _cuerpo_sh_runtime(self, d_ctm, wpx_addr, hpx_addr, pw_addr, ph_addr,
                            es_patron=False):
@@ -1184,7 +1213,16 @@ class _Gen:
             self._si('SH_D2', lambda nc=nc: self.setc('SH_COMP', nc))
         self._si('SH_MFUN', lambda: self.setc('SH_MODO', 1))
         self._eqchar('SH_MODO', 3, 'SH_D0')
-        self._si('SH_D0', self._fallo)
+        self.malla_pon('MLAN', self.A('SH_D0'))
+        def por_vertices():
+            # la malla lleva ya colores: su /Decode, a las funciones
+            self.setc('SH_MODO', 0)
+            pars.scan_key_dict('SH_POS', b'/Decode', 'SH_V0', 'SH_OPID')
+            self.fun.pon('FNPOS', self.A('SH_V0'))
+            self.fun.corre('pide_valores')
+            self.fun.atiende()
+            self.fun.corre('malla_decode')
+        self._si('SH_D0', por_vertices)
         def sigue():
             self.cp('SH_G0', 'SH_DOM0')
             self.cp('SH_G1', 'SH_DOM1')
@@ -1343,11 +1381,38 @@ class _Gen:
             self._clave_q40_array('SH_POS', b'/Domain',
                                   ['SH_DOM0', 'SH_DOM1'], (0, Q1))
         self._rama2('SH_D0', dom_t1, dom_t23)
+        self.clr('SH_ESCT')
         # Matrix del sombreado
         self._clave_q40_array('SH_POS', b'/Matrix',
                               ['SH_MAT0', 'SH_MAT1', 'SH_MAT2',
                                'SH_MAT3', 'SH_MAT4', 'SH_MAT5'],
                               (Q1, 0, 0, Q1, 0, 0))
+        self._eqchar('SH_TYPE', 1, 'SH_D0')
+
+        def dominio_menudo():
+            # con una /Matrix enorme, los cuatro primeros se leen divididos y el
+            # dominio se multiplica por lo mismo
+            cuatro = ['SH_TB%d' % i for i in range(4)]
+            self.clr('SH_GRANDE')
+            self._clave_q40_array('SH_POS', b'/Matrix', cuatro,
+                                  (Q1, 0, 0, Q1))
+
+            def grande():
+                self.cp('SH_GRANDE', 'SH_ESC')
+                self.cp('SH_GRANDE', 'SH_ESCT')
+                self._clave_q40_array('SH_POS', b'/Matrix', cuatro,
+                                      (Q1, 0, 0, Q1))
+                for i, c in enumerate(cuatro):
+                    self.cp(c, 'SH_MAT%d' % i)
+                self.clr('SH_ESC')
+
+                def por(bits):
+                    for i in range(4 if bits else 0):
+                        self.shl('SH_DOM%d' % i, bits, 'SH_S0')
+                        self.cp('SH_S0', 'SH_DOM%d' % i)
+                self._segun_escala('SH_ESCT', por)
+            self._si('SH_GRANDE', grande)
+        self._si('SH_D0', dominio_menudo)
         if es_patron:
             # SH_MAT = SH_PATMAT o SH_MAT
             self._aff_comp(['SH_TB0', 'SH_TB1', 'SH_TB2',
@@ -1722,6 +1787,13 @@ class _Gen:
     def _pixel_tipo1(self, x_cell=None, y_cell=None):
         for i, c in enumerate(('SH_U', 'SH_V')):
             self.to_q16_q40(c, 'SH_TB0')
+
+            def de_vuelta(bits):
+                if bits:
+                    self.setc('SH_TB1', 1 << (FBITS - bits))
+                    self.q32_mul('SH_TB0', 'SH_TB1', 'SH_TB2')
+                    self.cp('SH_TB2', 'SH_TB0')
+            self._segun_escala('SH_ESCT', de_vuelta)
             self._entrada(i, 'SH_TB0')
         if x_cell is not None and y_cell is not None:
             # lo que queda de fila, por si se puede calcular de una vez
@@ -1731,6 +1803,9 @@ class _Gen:
                          ('FQPY', y_cell), ('FQU', 'SH_U'), ('FQVV', 'SH_V'),
                          ('FQDU', 'SH_INV0'), ('FQDV', 'SH_INV1')):
                 self.fun.pon(n, self.A(c) if isinstance(c, str) else c)
+            # las tiras no saben de dominios agrandados
+            self.setc('SH_TB1', 0)
+            self._si('SH_ESCT', lambda: self.fun.pon('FQQN', self.A('SH_TB1')))
         self._color_calculado('sombra')
 
     def _pixel_tipo23(self):

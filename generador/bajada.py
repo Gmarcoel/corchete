@@ -78,13 +78,14 @@ PROGRAMAS = dict(compone=_compone(), esquinas=_esquinas(), inversa=_inversa(),
 LARGO = sum(map(len, PROGRAMAS.values())) * 4
 MATRICES = 3 * NUMEROS + LARGO + 1       # las de los patrones, como en MP
 MAX_PATRONES = 256
-TOTAL = MATRICES + 18 * MAX_PATRONES
+GUARDADO = MATRICES + 18 * MAX_PATRONES  # F y P de antes de tapar algo
+TOTAL = GUARDADO + 36
 
 CELDAS = (['BJ' + n for n in (
     'N', 'HAY', 'S', 'M', 'X', 'D', 'I', 'C', 'Q', 'QF', 'OP', 'AS', 'AM', 'AX',
     'BS', 'BM', 'BX', 'T', 'U', 'V', 'SIG', 'OK', 'HIJ', 'I0', 'J0', 'XS', 'YS',
     'X0', 'X1', 'Y0', 'Y1', 'NX0', 'NX1', 'NY0', 'NY1', 'G', 'W', 'PAR', 'TOC',
-    'TIP', 'L', 'R', 'A', 'B')]
+    'TIP', 'L', 'R', 'A', 'B', 'DEB', 'CHI', 'PON', 'OPA', 'SU', 'SC', 'SN')]
     + ['BJP%d' % i for i in range(6)]
     + ['BJB%d%s' % (i, s) for i in range(6) for s in 'SM'])
 
@@ -232,6 +233,17 @@ class Bajada:
             e.si(ex(70) < self._c('MP%dE' % i), lambda: e.pon('BJHAY', 1))
             e.si(ex(GRANDE << 20) < self._c('CF%dM' % i) // (1 << 10)
                  * (e.lee(e.CTAB + 5) // (1 << 10)), lambda: e.pon('BJHAY', 1))
+        # las demás, si llevan otro dentro: uno en otro caben muchos.  Ahí lo que
+        # toca el borde en menos de 1/2^17 de celda no cuenta
+        e.pon('BJCHI', 1 - e.BJHAY)
+
+        def lleva_otro():
+            self._lee_ficha()
+            e.pon('LDE', e.LP)
+            e.mientras((e.LDE < e.LFIN) * (1 - e.BJHAY), lambda: (
+                e.pon('BJHAY', ex(self.HIJO - 1) < e.lee(e.LDE + 3)),
+                e.pon('LDE', e.lee(e.LDE))))
+        e.si(e.BJCHI, lleva_otro)
         e.si(e.BJHAY * (e.CX0 < e.CX1) * (e.CY0 < e.CY1), self._baja)
 
     def _baja(self):
@@ -268,16 +280,31 @@ class Bajada:
         self._bj_programa('esquinas')
         self._bj_programa('compone')
         e.pon('BJSIG', 1)
+        # BJSU: lo que se deja arriba lleva algo debajo del hijo, y si el hijo no
+        # acaba tapándolo del todo hay que volver
+        e.pon('BJSU', 0)
+        e.pon('BJOPA', 0)
+
+        def copia(de, a):
+            e.pon('BJL', 0)
+            e.mientras(e.BJL < 36, lambda: (
+                e.escribe(e.BJL + (self.BJA + a), e.lee(e.BJL + (self.BJA + de))),
+                e.pon('BJL', e.BJL + 1)))
 
         def un_nivel():
             e.pon('BJSIG', 0)
             self._bj_programa('inversa')
             self._donde_cae()
             e.pon('BJHIJ', 0)
+            e.pon('BJOPA', 0)
             e.si(e.BJOK, self._que_lo_tapa)
+            e.pon('BJOPA', e.BJOPA * e.BJOK)
             e.si(e.BJOK * (0 < e.BJHIJ), al_hijo)
 
         def al_hijo():
+            e.si(e.BJDEB * (1 - e.BJSU), lambda: (
+                e.pon('BJSU', 1), e.pon('BJSC', e.CELN), e.pon('BJSN', e.BJN),
+                copia(3 * F, GUARDADO)))
             for i, (n, d) in enumerate((('BJI0', 'BJXS'), ('BJJ0', 'BJYS'))):
                 self._distancia('BJU', self._c(n), MUCHAS)
                 e.pon('BJV', self._c(n) < MUCHAS)
@@ -298,6 +325,9 @@ class Bajada:
             e.pon('BJN', e.BJN + 1)
             e.pon('BJSIG', e.BJN < MAX_BAJADAS)
         e.mientras(e.BJSIG, un_nivel)
+        e.si(e.BJSU * (1 - e.BJOPA), lambda: (
+            e.pon('CELN', e.BJSC), e.pon('BJN', e.BJSN),
+            copia(GUARDADO, 3 * F)))
         e.si(e.BJN, self._deja_matrices)
 
     def _deja_matrices(self):
@@ -349,6 +379,10 @@ class Bajada:
                 a, z = 'BJ%s0' % eje, 'BJ%s1' % eje
                 for n in (a, z):
                     e.pon(n, self._c(n) + paso * MUCHAS - self._c('J%s0' % eje))
+                e.pon('BJU', e.JD // (1 << 17) + 1)
+                e.si(e.BJCHI * (self._c(a) + e.BJU * 2 < self._c(z)),
+                     lambda a=a, z=z: (e.pon(a, self._c(a) + e.BJU),
+                                       e.pon(z, self._c(z) - e.BJU)))
                 e.pon(i0, self._c(a) // paso)
                 e.si(1 - igual(self._c(i0), self._c(z) // paso),
                      lambda: e.pon('BJOK', 0))
@@ -361,8 +395,11 @@ class Bajada:
 
     def _que_lo_tapa(self):
         """BJHIJ = 1 + el patrón que tapa lo que se ve y no tiene nada encima.
+        BJDEB = hay algo debajo de él; BJOPA = lo tapa un color, o él.
         BJOK = 0 si algo lo pinta a medias"""
         e = self.e
+        e.pon('BJDEB', 0)
+        e.pon('BJPON', 0)
         e.pon('LDE', e.LP)
 
         def trazo():
@@ -384,8 +421,12 @@ class Bajada:
             def tapa():
                 e.pon('BJT', e.lee(e.LDE + 3))
                 e.pon('BJHIJ', 0)
+                e.pon('BJOPA', 1)
+                e.pon('BJDEB', e.BJPON)
+                e.pon('BJPON', 1)
 
                 def hijo():
+                    e.pon('BJOPA', 0)
                     e.pon('BJT', e.BJT - self.HIJO)
                     # solo los que traen su color
                     e.si(igual(e.lee(self._ficha(e.BJT) + 12), 1),

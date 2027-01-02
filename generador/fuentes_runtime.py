@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import indice
 import inflate
+import pdfparse
 import fuentes_estandar as _fe
 from bfasm import BF
 import texto_runtime
@@ -51,8 +52,8 @@ SCRATCH = 0
 # Las tablas de la fuente en uso, donde fotos.py puede copiarlas.
 FT_LOG = texto_runtime.TABLAS_LOG
 FR_WTAB_LOG = FT_LOG
-FR_BUF_LOG = 20_010_512
-FR_BUF_CAP = 16_384
+FR_BUF_LOG = pdfparse.FLUJO_LOG
+FR_BUF_CAP = pdfparse.FLUJO_MAX
 # Tablas de codificacion runtime (clave nombre hash251+251*len y Unicode).
 FR_ENC_KEY_LOG = FT_LOG + 256
 FR_ENC_UC_LOG = FT_LOG + 512
@@ -276,10 +277,10 @@ _ST_ESTATICAS = (
     'FR_X1_S', 'FR_X1_M', 'FR_Y1_S', 'FR_Y1_M',
     # Estado de fuentes estándar / sustitución no embebida.
     'FR_STD', 'FR_ENC', 'FR_MISSING', 'FR_HASW', 'FR_WFIRST', 'FR_WLAST',
-    'FR_ASCII',
+    'FR_ASCII', 'FR_CLAS',
 )
 _ST_EXTRA = ('FR_STD', 'FR_ENC', 'FR_MISSING', 'FR_HASW', 'FR_WFIRST',
-             'FR_WLAST', 'FR_ASCII')
+             'FR_WLAST', 'FR_ASCII', 'FR_CLAS')
 
 
 class FuentesRuntime:
@@ -556,9 +557,9 @@ class FuentesRuntime:
             if not inflar:
                 return
             # tope de longitud
-            pars.poner('FR_TMP2', 65536)
+            pars.poner('FR_TMP2', 400_000)
             pars.menor('FR_TMP2', 'FR_ST_LEN', 'FR_F3')
-            def cap3(): pars.poner('FR_ST_LEN', 65536)
+            def cap3(): pars.poner('FR_ST_LEN', 400_000)
             pars.si('FR_F3', cap3)
             # si Flate: descomprimir a FR_BUF_LOG
             pars.poner('FR_F2', 0)
@@ -2398,6 +2399,7 @@ class FuentesRuntime:
         c = self.c
         pars = self.pars
         self._st_set('FR_STD', 0)
+        self._st_set('FR_CLAS', 0)      # Times a secas
         b.clear(c['FR_ZERO'])
         b.clear(c['FR_POS2'])
         b.clear(c['FR_CNT'])
@@ -2426,13 +2428,16 @@ class FuentesRuntime:
                         b.copy(c['FR_LEN'], c['FR_CNT'], c['FR_TMP'])
                         self._clave_desde_hash('FR_KEY', 'FR_H1', 'FR_H2',
                                                'FR_LEN')
+                        clasicas = {_fe._hash_nombre(n) for n in _fe.CLASICAS}
                         for h1, h2, l, fid in _fe.datos_bf()['fuentes']:
                             clave = h1 + 251 * h2 + (l << 16)
                             self._setc('FR_TMP2', clave)
                             pars.celdas_iguales('FR_KEY', 'FR_TMP2',
                                                 'FR_F1')
-                            def pon(fid=fid):
+                            def pon(fid=fid, h=(h1, h2, l)):
                                 self._st_set('FR_STD', fid + 1)
+                                if h in clasicas:
+                                    self._st_set('FR_CLAS', 1)
                             pars.si('FR_F1', pon)
                     pars.si('FR_OK', ok)
                 pars.si('FR_F2', barra)

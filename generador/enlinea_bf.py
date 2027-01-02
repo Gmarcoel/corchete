@@ -271,7 +271,11 @@ class EnLinea:
             e.pon('ILINI', e.ILN)
             e.pon('ILPAR', igual(e.ILC, 40))
             e.pon('ILCOM', igual(e.ILC, 37))
-            e.si(1 - e.ILCOM, lambda: self._pon(e.ILC))
+            # de varios blancos seguidos basta uno
+            e.pon('ILD', self._blanco())
+            e.si(e.ILD, lambda: e.pon(
+                'ILD', e.lee(e.ILAUX + e.ILN - 1) < 34))
+            e.si((1 - e.ILCOM) * (1 - e.ILD), lambda: self._pon(e.ILC))
         e.si(e.ILPAR, cadena, lambda: e.si(e.ILCOM, comentario, suelto))
         # uno que no cabe se corta: lo que falte, faltará
         e.si(ex(DIC - 40) < e.ILN, lambda: e.pon('ILN', DIC - 40))
@@ -364,8 +368,9 @@ class EnLinea:
                 igual(e.ILD, 0) + igual(e.ILD, 9) + igual(e.ILD, 10)
                 + igual(e.ILD, 12) + igual(e.ILD, 13))),
                 lambda: e.pon('ILK', 1))
-            # una cadena puede llevar cualquier cosa
-            e.si(igual(e.ILD, 40) + e.ILK, lambda: e.pon('ILFAL', VISTA))
+            # una cadena o un comentario pueden llevar cualquier cosa
+            e.si(igual(e.ILD, 40) + igual(e.ILD, 37) + e.ILK,
+                 lambda: e.pon('ILFAL', VISTA))
         e.mientras((e.ILFAL < VISTA) * (e.ILFAL < e.ILR), mira)
 
     def _datos(self):

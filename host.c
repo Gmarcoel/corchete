@@ -486,7 +486,7 @@ int main(int argc, char **argv) {
     franjas_ms = ajuste("CORCHETE_FRANJAS_MS", 1000, 0, 3600000);
     franjas_nice = ajuste("CORCHETE_FRANJAS_NICE", 10, 0, 19);
 
-    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.22\"}\n");
+    printf("{\"paso\":\"motor\",\"nombre\":\"Corchete\",\"version\":\"0.23\"}\n");
     fflush(stdout);
     struct stat st;
     const char *mal = NULL;

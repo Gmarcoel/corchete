@@ -89,6 +89,8 @@ PDF_VENTANA = 262_144
 # Lo que se pide para mirar un objeto suelto: la ventana entera cuesta medio
 # milisegundo y para una página hacen falta decenas.
 PDF_VENTANILLA = 16_384
+PDF_ATRAS = 4096                # de ellos, los de antes: se salta mucho hacia atrás
+PDF_PEAJE = 65_536              # lo que cuesta ir al fichero, en octetos leídos
 PDF_ENTERO = 1 << 20            # hasta aquí se pide de una vez
 AUX_MAX = 3 * 131_072 + 128
 NOMBRES_MAX = 1 << 18            # lo que se recorre de un diccionario de recursos
@@ -111,11 +113,11 @@ FORM_AP_MAX = FORM_MAX_DEPTH * FORM_CONTENT_MAX
 SMASK_BUF_BASE = FORM_CONTENT_BASE + FORM_AP_MAX + 64
 SMASK_BUF_MAX = 8192
 TEXT_ARENA_BASE = SMASK_BUF_BASE + SMASK_BUF_MAX + 64
-SBUF_LOG = TEXT_ARENA_BASE
-SBUF_MAX = 512
-FB_LOG = SBUF_LOG + SBUF_MAX + 64
+FB_LOG = TEXT_ARENA_BASE + 576
 LADO_MAX = 1024                 # el benchmark y las ventanas piden algo más de 1000
 FB_MAX_PX = LADO_MAX * LADO_MAX
+SBUF_MAX = 1 << 16              # cadena que se enseña; las más largas se cortan
+SBUF_LOG = FB_LOG + FB_MAX_PX - SBUF_MAX
 # El lienzo es el del pintor (lector.FB_LOG): este hueco es de las secciones de
 # la xref y de los búferes del analizador.
 OT_NUEVO = 1_000_000            # se suma al tipo si manda sobre la xref clásica
@@ -134,12 +136,18 @@ XRIDX_MAX = 32_768
 # Contenido opcional: estado de los grupos y pila de las expresiones /VE.
 OCG_TAB = XRIDX_BASE + 2 * XRIDX_MAX + 64
 OCG_TAB_N = 24_000
-OCG_VE_MAX = 64
+OCG_VE_MAX = 500
 OCG_VE_OP = OCG_TAB + OCG_TAB_N + 16
 OCG_VE_ACC = OCG_VE_OP + OCG_VE_MAX + 1
 OCG_VE_RET = OCG_VE_ACC + OCG_VE_MAX + 1
 OCG_VE_NUM = OCG_VE_RET + OCG_VE_MAX + 1
-assert OCG_VE_NUM + OCG_VE_MAX < FB_LOG + FB_MAX_PX
+# Las Type3 que se están pintando, una dentro de otra.
+T3_PILA = OCG_VE_NUM + OCG_VE_MAX + 16
+T3_PILA_ANCHO = 256
+# CMaps y demás flujos cortos de las fuentes, ya descomprimidos.
+FLUJO_LOG = T3_PILA + (FORM_MAX_DEPTH + 1) * T3_PILA_ANCHO + 16
+FLUJO_MAX = 860_000
+assert FLUJO_LOG + FLUJO_MAX < SBUF_LOG
 PAL_LOG = FB_LOG + FB_MAX_PX + 64
 PAL_MAX = 64
 PAL_R_LOG = PAL_LOG
@@ -245,9 +253,8 @@ PARSER_EXTRA_MAX = 512
 assert PARSER_EXTRA_BASE + PARSER_EXTRA_MAX < LINEAL_LOG + 129_900
 CONTENT_MAX = 102_400
 # Tope de bytes expandidos por stream de contenido (proteccion frente a
-# bombas de descompresion): 64 MiB, independiente del tamano comprimido.
-LIMITE_SALIDA_CONTENIDO = 64 * 1024 * 1024
-LIMITE_SALIDA_CONTENIDO_GRANDE = 8_000_000_000
+# bombas de descompresion).  No se guardan: pasan a trozos.
+LIMITE_SALIDA_CONTENIDO = 8_000_000_000
 CONT_A = LINEAL_LOG + 250_000
 CONT_BASE = CONT_A + 256 + CONTENT_MAX - 1
 CONT_TMP = CONT_A + 1
@@ -370,6 +377,7 @@ class Parser:
         self.hojas = None       # hojas.py, para los árboles muy hondos
         self.cifra = None
         self.memo = None            # memo.py; lo pone el lector
+        self.previa = None          # infla.Previa; lo pone el lector
         self.bodega = None          # dónde empieza la copia aparte
         self.bodega_ocupada = None  # celda: 1 si tiene otra cosa
         self.destexto = None
@@ -546,6 +554,11 @@ class Parser:
             'CS_BLO', 'CS_BLI', 'CS_BLF', 'CS_BLZ', 'MEMO_V', 'MEMO_K', 'MEMO_F', 'MEMO_G',
             'CS_FORMA', 'CS_DUENO', 'CS_TROZO', 'CS_META', 'CS_VPOS',
             'CS_VREM', 'CS_OTRO', 'ST_NOCABE',
+            # cómo se empieza un trozo (infla.Contenido), lo que no se ha dado
+            # y lo que hay que tirar; si vale infla.py; y lo que queda del
+            # primero de dos Flate
+            'CS_SALTA', 'CS_SALT0', 'CS_SALTO', 'CS_TIRA', 'CS_PUEDE',
+            'CS_DOSN', 'CS_DOSP', 'CS_DOSF', 'FS_DOS', 'FT_LLENO',
             'CS_F1', 'CS_F2', 'CS_F3', 'CS_F4', 'CS_F5',
             'CS_T0', 'CS_T1', 'CS_T2', 'CS_T3', 'CS_TMP',
             'CN_CNT', 'N_POSOK', 'N_SAT', 'W_POSOK', 'S_POSOK',
@@ -560,7 +573,7 @@ class Parser:
             'RG2_BASE', 'RG2_LEN', 'RG2_VALID', 'RG2_END', 'RG_LAST',
             'RG3_BASE', 'RG3_LEN', 'RG3_VALID', 'RG3_END',
             'RG_TENGO',
-            'RG_PEDIDO', 'RG_IDX', 'LK_VALE',
+            'RG_PEDIDO', 'RG_GASTO', 'RG_IDX', 'LK_VALE',
             'RG_ELEG', 'RG_SLOT', 'C_VENT', 'RG_CORTA', 'RG_POCO', 'C_POCO',
             'RG_AL_BASE', 'RG_AL_TAM', 'RG_AL_EB',
             'INF_OFF',
@@ -1021,6 +1034,10 @@ class Parser:
             b.set(c['RG_REQ_LEN'], 10)
             b.while_(c['RG_REQ_LEN'], digito_longitud)
             self.sumar('RG_ACC', 'RG_PEDIDO')
+            if self.bodega is not None:
+                self.sumar('RG_ACC', 'RG_GASTO')
+                self.poner('RG_C', PDF_PEAJE)
+                self.sumar('RG_C', 'RG_GASTO')
             b.clear(c['RG_REM'])
             b.copy(c['RG_ACC'], c['RG_REM'], c['RG_L0'])
             b.while_(c['RG_REM'], lectura)
@@ -1049,7 +1066,7 @@ class Parser:
             traerlo entero a la copia aparte.  Desde ahí no se pide más."""
             self.poner('BG_TODO', 1 if todo else 0)
             if largo is None and not todo:
-                self.menor('LENR', 'RG_PEDIDO', 'BG_N')
+                self.menor('LENR', 'RG_GASTO', 'BG_N')
                 self.poner('BG_TODO', _bodega.MAX)
                 self.menor('LENR', 'BG_TODO', 'RG_REQ_LEN')
                 self.y('BG_N', 'RG_REQ_LEN', 'BG_TODO')
@@ -1206,7 +1223,13 @@ class Parser:
             self.si('RG_LISTA', lambda: self.poner('RG_ELEG', 0))
             self.si('CONSULTA', lambda: self.poner('RG_F3', 0))
             self.si('RG_F3', suelto)
-            self.si('RG_POCO', lambda: self.copiar(idx_nombre, 'RG_AL_BASE'))
+            def cerca():
+                self.copiar(idx_nombre, 'RG_AL_BASE')
+                self.poner('RG_F3', PDF_ATRAS)
+                self.menor('RG_AL_BASE', 'RG_F3', 'RG_F4')
+                self.si('RG_F4', lambda: self.copiar('RG_AL_BASE', 'RG_F3'))
+                self.restar('RG_AL_BASE', 'RG_F3')
+            self.si('RG_POCO', cerca)
             self.si_cero('RG_POCO', lambda: self._base_ventana(idx_nombre))
             self._traer_rango('RG_AL_BASE', 'RG_ELEG', None, poco='RG_POCO')
             b.clear(c['RG_REL'])
@@ -1844,35 +1867,126 @@ class Parser:
         trozo, gastar la ventana o acabar."""
         b, c, zl = self.b, self.c, self.infla
 
+        def lleva(*cuales):
+            for n, de in cuales:
+                b.clear(zl.celda(n))
+                b.copy(c[de], zl.celda(n), c['T4'])
+
+        def trae(n, a):
+            b.clear(c[a])
+            b.copy(zl.celda(n), c[a], c['T4'])
+
+        def gasta(suma, resta):
+            b.clear(c['CS_F2'])
+            b.move(zl.celda('US'), c['CS_F2'])
+            for n in suma:
+                self.sumar('CS_F2', n)
+            for n in resta:
+                self.restar(n, 'CS_F2')
+
         def empieza():
             zl.corre('inicia')
             self.poner('CS_FL_INIT', 1)
+            self.poner('CS_DOSN', 0)
+            self.poner('CS_DOSF', 0)
+            if self.previa is not None:
+                self.si('CS_PREK', lambda: self.previa.corre('empieza'))
         self.es_cero('CS_FL_INIT', 'CS_F1')
         self.si('CS_F1', empieza)
-        self.si('CS_IREM', self._cs_ventana)
-        lleva = (('IN', 'CS_WPOS'), ('WR', 'CS_WREM'), ('IR', 'CS_IREM'),
-                 ('SA', 'CS_CHUNK_N'), ('CA', 'CS_CAP'), ('OT', 'CS_OTOT'),
-                 ('OM', 'CS_OMAX'))
-        for n, de in lleva:
-            b.clear(zl.celda(n))
-            b.copy(c[de], zl.celda(n), c['T4'])
+
+        def del_fichero():
+            self.si('CS_IREM', self._cs_ventana)
+            lleva(('IN', 'CS_WPOS'), ('WR', 'CS_WREM'), ('IR', 'CS_IREM'))
+
+        def del_otro():
+            self.o('CS_DOSN', 'CS_DOSF', 'CS_F1')
+            self.si_cero('CS_F1', self._cs_previa)
+            lleva(('IN', 'CS_DOSP'), ('WR', 'CS_DOSN'), ('IR', 'CS_DOSN'))
+            b.add(zl.celda('IR'), 1)
+            self.si('CS_DOSF', lambda: b.sub(zl.celda('IR'), 1))
+        self.si_cero('CS_PREK', del_fichero)
+        if self.previa is not None:
+            self.si('CS_PREK', del_otro)
+        # lo que haya ya en el trozo no es un blanco
+        self.si('CS_CHUNK_N', lambda: self.poner('CS_SALTA', 0))
+        self.copiar('CS_OMAX', 'CS_F2')
+        self.restar('CS_F2', 'CS_OTOT')
+        self.sumar('CS_SALTO', 'CS_F2')
+
+        def tira():
+            self.poner('CS_SALTA', infla.TIRA)
+            self.copiar('CS_TIRA', 'CS_F3')
+            self.restar('CS_F3', 'CS_CHUNK_N')
+            self.menor('CS_F3', 'CS_F2', 'CS_F1')
+            self.si('CS_F1', lambda: self.copiar('CS_F3', 'CS_F2'))
+            self.menor('CS_SALTO', 'CS_F2', 'CS_F1')
+            self.si_cero('CS_F1', lambda: self.poner('CS_SALTA', 0))
+            self.poner('CS_BLO', 0)
+            self.poner('CS_BLZ', 0)
+        self.si('CS_TIRA', tira)
+        lleva(('SA', 'CS_CHUNK_N'), ('CA', 'CS_CAP'), ('OT', 'CS_OTOT'),
+              ('OM', 'CS_OMAX'), ('SK', 'CS_SALTA'), ('S0', 'CS_SALT0'),
+              ('SN', 'CS_SALTO'), ('SB', 'CS_F2'))
+        b.clear(zl.celda('SC'))
+        self.si_cero('CS_SALTO', lambda: [
+            b.clear(zl.celda(n)) for n in ('PN', 'PD', 'VP')] and None)
         zl.corre('corre')
-        b.clear(c['CS_F2'])
-        b.move(zl.celda('US'), c['CS_F2'])
-        for n in ('CS_WPOS', 'CS_POS'):
-            self.sumar('CS_F2', n)
-        for n in ('CS_WREM', 'CS_IREM'):
-            self.restar(n, 'CS_F2')
-        self.restar('CS_OTOT', 'CS_CHUNK_N')
-        b.clear(c['CS_CHUNK_N'])
-        b.copy(zl.celda('SA'), c['CS_CHUNK_N'], c['T4'])
-        self.sumar('CS_CHUNK_N', 'CS_OTOT')
+        self.si_cero('CS_PREK', lambda: gasta(
+            ('CS_WPOS', 'CS_POS'), ('CS_WREM', 'CS_IREM')))
+        if self.previa is not None:
+            self.si('CS_PREK', lambda: gasta(('CS_DOSP',), ('CS_DOSN',)))
+        for n, a in (('SA', 'CS_CHUNK_N'), ('SN', 'CS_SALTO')):
+            self.restar('CS_OTOT', a)
+            trae(n, a)
+            self.sumar(a, 'CS_OTOT')
+        trae('SK', 'CS_SALTA')
+        trae('SC', 'CS_F2')
+        self.si('CS_F2', lambda: self.poner('CS_BLO', 0))
+
+        def queda():
+            # en el trozo, lo que falte por tirar y nada más
+            self.copiar('CS_TIRA', 'CS_F2')
+            self.restar('CS_F2', 'CS_SALTO')
+            self.menor('CS_F2', 'CS_CAP', 'CS_F1')
+            self.si('CS_F1', lambda: self.copiar('CS_F2', 'CS_CAP'))
+        self.si('CS_TIRA', queda)
         b.clear(c['CS_F2'])
         b.copy(zl.celda('FA'), c['CS_F2'], c['T4'])
         self.igual('CS_F2', infla.FIN, 'CS_F1')
         self.si('CS_F1', lambda: self.poner('CS_MODE', 0))
         self.menor('CS_OTOT', 'CS_OMAX', 'CS_F1')
         self.si_cero('CS_F1', lambda: self.poner('CS_MODE', 0))
+
+    def _cs_previa(self):
+        """Otra tanda del primero de dos Flate"""
+        b, c, zq = self.b, self.c, self.previa
+        self.si('CS_IREM', self._cs_ventana)
+        for n, de in (('IN', 'CS_WPOS'), ('WR', 'CS_WREM'), ('IR', 'CS_IREM')):
+            b.clear(zq.celda(n))
+            b.copy(c[de], zq.celda(n), c['T4'])
+        zq.corre('sigue')
+        for n, a in (('US', 'CS_F2'), ('N', 'CS_DOSN'), ('FA', 'CS_DOSF')):
+            b.clear(c[a])
+            b.copy(zq.celda(n), c[a], c['T4'])
+        for n in ('CS_WPOS', 'CS_POS'):
+            self.sumar('CS_F2', n)
+        for n in ('CS_WREM', 'CS_IREM'):
+            self.restar(n, 'CS_F2')
+        self.poner('CS_DOSP', zq.salida)
+
+    def _cs_puede(self):
+        """CS_PUEDE = 1 si lo del fichero llega por ventanas, o una lo es entero"""
+        self.poner('CS_PUEDE', 0)
+        if self.infla is None or self.rango is None:
+            return
+
+        def entero():
+            self.es_cero('RG_BASE', 'CS_F1')
+            self.y('CS_F1', 'RG_VALID', 'CS_F1')
+            self.menor('RG_END', 'LENR', 'CS_F2')
+            self.si_cero('CS_F2', lambda: self.copiar('CS_F1', 'CS_PUEDE'))
+        self._si_addr(self.rango, lambda: self.poner('CS_PUEDE', 1))
+        self.si_cero('CS_PUEDE', entero)
 
     def emitir_contenidos_stream(self):
         """Prepara el plan de /Contents para consumirlo por trozos.
@@ -2158,7 +2272,8 @@ class Parser:
                     self.si_cero('CS_F7', pull1)
 
                 self.si('CS_F6', n1)
-                # --- dos filtros: {ASCIIHex, ASCII85} -> Flate ---
+                # --- dos filtros: {Flate, ASCIIHex, ASCII85} -> Flate ---
+                self._cs_puede()
                 self.igual('CS_N', 2, 'CS_F6')
 
                 def n2():
@@ -2172,6 +2287,13 @@ class Parser:
                             self.poner('CS_PREK', k)
 
                         self.si('CS_F12', okk)
+                    if self.previa is not None:
+                        self.igual('CS_K1', 1, 'CS_F12')
+                        self.igual('CS_P2', 1, 'CS_F13')
+                        self.y('CS_F12', 'CS_F13', 'CS_F12')
+                        self.y('CS_F12', 'CS_PUEDE', 'CS_F12')
+                        self.si('CS_F12', lambda: (self.poner('CS_F11', 1),
+                                                   self.poner('CS_PREK', 1)))
                     self.igual('CS_K2', 1, 'CS_F12')
                     self.y('CS_F11', 'CS_F12', 'CS_F13')
                     self.igual('CS_P1', 1, 'CS_F12')
@@ -2205,14 +2327,7 @@ class Parser:
         c = self.c
 
         def fijar_tope_salida():
-            # 64 MiB para streams pequenos; 8 GB si el comprimido pasa de
-            # 10 MB, cupo ampliado para streams grandes.
             inflate.poner(b, c['CS_OMAX'], LIMITE_SALIDA_CONTENIDO, c['T4'])
-            self.menor('RG_P2', 'ST_LEN', 'CS_F1')
-            def grande():
-                inflate.poner(b, c['CS_OMAX'],
-                              LIMITE_SALIDA_CONTENIDO_GRANDE, c['T4'])
-            self.si('CS_F1', grande)
 
         self.poner('CS_MODE', 0)
 
@@ -2634,6 +2749,8 @@ class Parser:
             self.si('CS_PREK', con_pre)
 
         self.poner('CS_CHUNK_N', 0)
+        self.poner('CS_SALTO', 0)
+        self.copiar('CS_SALTA', 'CS_SALT0')
         self.poner('CS_BLI', 0)
         self.poner('CS_BLF', 0)
         b.set(c['CS_F5'], 1)
@@ -2725,14 +2842,15 @@ class Parser:
                         if self.infla is None or self.rango is None:
                             corre()
                             return
-                        self.igual('CS_PREK', 0, 'CS_F1')
+                        self.mayor_const('CS_PREK', 1, 'CS_F1')
+                        self.no('CS_F1', 'CS_F3')
                         self.igual('CS_PRED', 1, 'CS_F2')
-                        self.y('CS_F1', 'CS_F2', 'CS_F4')
+                        self.y('CS_F3', 'CS_F2', 'CS_F4')
                         # quien empieza un stream lo acaba, aunque a medias se
                         # haya traído el PDF entero
                         self.es_cero('CS_FL_INIT', 'CS_F1')
-                        self.si('CS_F1', lambda: self._si_addr(
-                            self.rango, lambda: self.poner('CS_VIA', 1)))
+                        self.si('CS_F1', lambda: (
+                            self._cs_puede(), self.copiar('CS_PUEDE', 'CS_VIA')))
                         self.y('CS_F4', 'CS_VIA', 'CS_F4')
                         self.si('CS_F4', self._cs_infla)
                         self.si_cero('CS_F4', corre)
@@ -3569,6 +3687,8 @@ class Parser:
             self._a_flat('FT_EARLY', FILT_UC)
             self._emitir_filtro_bf('lzw', early_cell=FILT_UC)
         self._volcar_salida_a_src()
+        self.menor('FT_CLEN', 'C8192', 'FT_F2')
+        self.si_cero('FT_F2', lambda: self.poner('FT_LLENO', 1))
         # Predictor (Flate o LZW) si DecodeParms lo pide.
         if code in (1, 5):
             self._aplicar_predictor_si_toca()
@@ -3631,6 +3751,7 @@ class Parser:
         self.poner('FT_OK', 0)
         self.poner('FT_SIN', 0)
         self.poner('FT_CLEN', 0)
+        self.poner('FT_LLENO', 0)
         self.resolver_valor_clave(off_nombre, b'/Filter', 'FT_T5',
                                   'FT_HAS')
         self.copiar('FT_T5', 'FT_FPOS')
@@ -6520,6 +6641,51 @@ class Parser:
         b.copy(c[ch_nombre], c[hash_nombre], c[tmp_nombre])
         b.clear(c[acc_nombre])
 
+    def _almohadilla(self, ch, resumen, largo):
+        """Antes de sumar `ch` a un nombre: si acaba un #xx, lo que valía el
+        resumen antes de la almohadilla y el octeto que dice (7.3.5)."""
+        b, c = self.b, self.c
+        self._asegurar_celdas('AL_EST', 'AL_ANT', 'AL_X', 'AL_V', 'AL_F',
+                              'AL_G', 'AL_K')
+        self.es_cero(largo, 'AL_F')
+        self.si('AL_F', lambda: self.poner('AL_EST', 0))
+
+        def cifra():
+            self.poner('AL_G', 0)
+            for desde, hasta, vale in ((48, 58, 0), (65, 71, 10), (97, 103, 10)):
+                self.copiar(ch, 'AL_V')
+                b.sub(c['AL_V'], desde)
+                self.poner('AL_K', hasta - desde)
+                self.menor('AL_V', 'AL_K', 'AL_F')
+                self.si('AL_F', lambda vale=vale: (
+                    self.copiar('AL_V', 'AL_K'), b.add(c['AL_K'], vale),
+                    self.copiar('AL_K', 'AL_OK'), self.poner('AL_G', 1)))
+            self.igual('AL_EST', 2, 'AL_F')
+
+            def primera():
+                self.poner('AL_X', 0)
+                for _ in range(16):
+                    self.sumar('AL_OK', 'AL_X')
+                self.poner('AL_EST', 2)
+
+            def segunda():
+                self.copiar('AL_ANT', resumen)
+                self.copiar('AL_X', ch)
+                self.sumar('AL_OK', ch)
+                b.sub(c[largo], 2)
+                self.poner('AL_EST', 0)
+            self.si_cero('AL_G', lambda: self.poner('AL_EST', 0))
+            self.si('AL_G', lambda: (self.si('AL_F', segunda),
+                                     self.si_cero('AL_F', primera)))
+        self._asegurar_celdas('AL_OK', 'AL_E')
+        self.copiar('AL_EST', 'AL_E')
+        self.si('AL_E', cifra)
+        self.igual(ch, 35, 'AL_F')
+        self.es_cero('AL_E', 'AL_G')
+        self.y('AL_F', 'AL_G', 'AL_K')
+        self.si('AL_K', lambda: (self.copiar(resumen, 'AL_ANT'),
+                                 self.poner('AL_EST', 1)))
+
     def paso_resumen(self, ch_nombre, hash_nombre):
         """Como _hash_paso, con las temporales de los recursos."""
         self.b.clear(self.c['RT_C0'])
@@ -6552,6 +6718,7 @@ class Parser:
                 b.clear(c['X_TMP'])
                 b.copy(c['X_OK'], c['X_TMP'], c['T4'])
                 def anade():
+                    self._almohadilla(ch_nombre, 'NAME_HASH', 'NAME_LEN')
                     self._hash_paso('NAME_HASH', 'NAME_ACC', 'NAME_TMP', ch_nombre)
                     b.add(c['NAME_LEN'], 1)
                 b.if_(c['X_TMP'], anade)
@@ -6591,6 +6758,7 @@ class Parser:
                     b.copy(c['X_OK'], c['X_FLAG'], c['T4'])
                     def paso():
                         b.clear(c['X_TMP'])
+                        self._almohadilla('X_C', out_hash, out_len)
                         self._hash_paso(out_hash, 'X_ACC', 'X_TMP', 'X_C')
                         b.add(c[out_len], 1)
                         b.add(c[pos_nombre], 1)
@@ -6850,6 +7018,8 @@ class Parser:
             def sigue():
                 self.menor(out_len, 'C256', 'RT_F3')
                 def paso():
+                    if paso_hash == self.paso_resumen:
+                        self._almohadilla('RT_C', out_hash, out_len)
                     paso_hash('RT_C', out_hash)
                     b.add(c[out_len], 1)
                     b.add(c[pos_nombre], 1)
@@ -7212,6 +7382,72 @@ class Parser:
         self.scan_key(*args)
         self.copiar('FD_LEN', 'LEN')
 
+    def leer_modo_de_mezcla(self, bm_out):
+        """bm_out = modo del nombre, o de la matriz de nombres, de RT_POS"""
+        b, c = self.b, self.c
+        self.poner(bm_out, 0)
+        self.saltar_ws('RT_POS')
+        self.leer_pdf('RT_POS', 'RT_C')
+        self.igual('RT_C', 91, 'RT_F1')
+        def abre():
+            b.add(c['RT_POS'], 1)
+        self.si('RT_F1', abre)
+        self.poner('RT_CNT', 16)
+        self.poner('RT_SM_W', 0)
+        nombres_bm = ((b'Normal', 0), (b'Compatible', 0),
+                      (b'Multiply', 1),
+                      (b'Screen', 2), (b'Overlay', 3),
+                      (b'Darken', 4), (b'Lighten', 5),
+                      (b'ColorDodge', 6), (b'ColorBurn', 7),
+                      (b'HardLight', 8), (b'SoftLight', 9),
+                      (b'Difference', 10), (b'Exclusion', 11),
+                      (b'Hue', 12), (b'Saturation', 13),
+                      (b'Color', 14), (b'Luminosity', 15))
+        def paso_bm():
+            self.saltar_ws('RT_POS')
+            self.menor('RT_POS', 'LEN', 'RT_F1')
+            def dentro():
+                self.leer_pdf('RT_POS', 'RT_C')
+                self.igual('RT_C', 93, 'RT_F1')
+                def cierra():
+                    b.set(c['RT_SM_W'], 1)
+                self.si('RT_F1', cierra)
+                self.igual('RT_C', 47, 'RT_F2')
+                def barra():
+                    b.add(c['RT_POS'], 1)
+                    self.copiar('RT_POS', 'RT_TMP')
+                    for nombre, ident in nombres_bm:
+                        self.poner('RT_F4', 0)
+                        self.es_cero('RT_SM_W', 'RT_F4')
+                        def intenta(nombre=nombre, ident=ident):
+                            self.copiar('RT_TMP', 'RT_POS')
+                            self.consumir_palabra('RT_POS', nombre,
+                                                  'RT_F1')
+                            def pon():
+                                b.clear(c[bm_out])
+                                b.add(c[bm_out], ident)
+                                b.set(c['RT_SM_W'], 1)
+                            self.si('RT_F1', pon)
+                        self.si('RT_F4', intenta)
+                    def no_match():
+                        self.copiar('RT_TMP', 'RT_POS')
+                    self.es_cero('RT_SM_W', 'RT_F3')
+                    self.si('RT_F3', no_match)
+                def antes():
+                    self.poner('RT_SM_W', 0)
+                # el flag RT_SM_W marca fin de array o acierto
+                self.si('RT_F2', barra)
+                def avanza_tok():
+                    b.add(c['RT_POS'], 1)
+                self.si_cero('RT_F2', avanza_tok)
+                b.sub(c['RT_CNT'], 1)
+                def hecho():
+                    b.clear(c['RT_CNT'])
+                    self.poner('RT_SM_W', 0)
+                self.si('RT_SM_W', hecho)
+            self.si('RT_F1', dentro)
+        b.while_(c['RT_CNT'], paso_bm)
+
     def emitir_extraer_extgstate_runtime(self, ca_fill, ca_stroke, bm_out,
                                          smask_out, res_cell='RT_RES'):
         """Extrae /ExtGState del PDF activo para el nombre RT_NHASH/NLEN.
@@ -7268,12 +7504,18 @@ class Parser:
         self.poner('RT_VALIDO', 0)
         self.emitir_localizar_recurso_runtime(b'ExtGState', res_cell)
 
+        def valor(clave):
+            # el valor puede ser una referencia
+            self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj',
+                             'RT_POS', 'RT_FOUND')
+            self.si('RT_FOUND', lambda: self.resolver_ref_en('RT_POS'))
+
         def encontrado():
             self.poner('RT_VALIDO', 1)
             self.fin_de_dict('RT_OBJ', 'RT_GS_FIN')
             for clave, destino, flag in ((b'/ca', ca_fill, 'RT_CA_SET'),
                                          (b'/CA', ca_stroke, 'RT_CA2_SET')):
-                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                valor(clave)
                 def hay(destino=destino, flag=flag):
                     self.poner(flag, 1)
                     self.emitir_leer_numero_byte_runtime('RT_POS', destino)
@@ -7282,19 +7524,19 @@ class Parser:
             if ext_completo:
                 # --- ExtGState completo (v0.19) -----------------------------
                 def scan_fijo(clave, flag, s_out, m_out):
-                    self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                    valor(clave)
                     def hay():
                         self.poner(flag, 1)
                         self._rt_ext_leer_fijo('RT_POS', s_out, m_out)
                     self.si('RT_FOUND', hay)
                 def scan_bool(clave, flag, v_out):
-                    self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                    valor(clave)
                     def hay():
                         self.poner(flag, 1)
                         self._rt_ext_leer_bool('RT_POS', v_out)
                     self.si('RT_FOUND', hay)
                 def scan_uint(clave, flag, v_out):
-                    self.scan_key_en('RT_GS_FIN', 'RT_OBJ', clave, b'endobj', 'RT_POS', 'RT_FOUND')
+                    valor(clave)
                     def hay():
                         self.poner(flag, 1)
                         self._rt_ext_leer_entero_en('RT_POS', v_out)
@@ -7312,7 +7554,7 @@ class Parser:
                 scan_bool(b'/TK', 'RT_TK_SET', 'RT_TK_V')
                 scan_bool(b'/SA', 'RT_SA_SET', 'RT_SA_V')
                 # /RI: nombre de intención de color
-                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/RI', b'endobj', 'RT_POS', 'RT_FOUND')
+                valor(b'/RI')
                 def hay_ri():
                     self.poner('RT_RI_SET', 1)
                     self.poner('RT_RI_V', 0)
@@ -7334,14 +7576,14 @@ class Parser:
                     self.si('RT_F1', barra)
                 self.si('RT_FOUND', hay_ri)
                 # /D: array de intervalos + fase
-                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/D', b'endobj', 'RT_POS', 'RT_FOUND')
+                valor(b'/D')
                 def hay_d():
                     self.saltar_ws('RT_POS')
                     self.consumir_palabra('RT_POS', b'[', 'RT_D_SET')
                     self.copiar('RT_POS', 'RT_D_POS')
                 self.si('RT_FOUND', hay_d)
                 # /Font [ referencia tamaño ]
-                self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/Font', b'endobj', 'RT_POS', 'RT_FOUND')
+                valor(b'/Font')
                 def hay_font():
                     self.poner('RT_FONT_SET', 0)
                     self.saltar_ws('RT_POS')
@@ -7362,71 +7604,11 @@ class Parser:
                     self.si('RT_F1', abre)
                 self.si('RT_FOUND', hay_font)
             # /BM: nombre o array; se elige el primero soportado.
-            self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/BM', b'endobj', 'RT_POS', 'RT_FOUND')
+            valor(b'/BM')
             def hay_bm():
                 self.poner('RT_BM_SET', 1)
                 self.poner(bm_out, 0)
-                self.saltar_ws('RT_POS')
-                self.leer_pdf('RT_POS', 'RT_C')
-                self.igual('RT_C', 91, 'RT_F1')
-                def abre():
-                    b.add(c['RT_POS'], 1)
-                self.si('RT_F1', abre)
-                self.poner('RT_CNT', 16)
-                self.poner('RT_SM_W', 0)
-                nombres_bm = ((b'Normal', 0), (b'Compatible', 0),
-                              (b'Multiply', 1),
-                              (b'Screen', 2), (b'Overlay', 3),
-                              (b'Darken', 4), (b'Lighten', 5),
-                              (b'ColorDodge', 6), (b'ColorBurn', 7),
-                              (b'HardLight', 8), (b'SoftLight', 9),
-                              (b'Difference', 10), (b'Exclusion', 11),
-                              (b'Hue', 12), (b'Saturation', 13),
-                              (b'Color', 14), (b'Luminosity', 15))
-                def paso_bm():
-                    self.saltar_ws('RT_POS')
-                    self.menor('RT_POS', 'LEN', 'RT_F1')
-                    def dentro():
-                        self.leer_pdf('RT_POS', 'RT_C')
-                        self.igual('RT_C', 93, 'RT_F1')
-                        def cierra():
-                            b.set(c['RT_SM_W'], 1)
-                        self.si('RT_F1', cierra)
-                        self.igual('RT_C', 47, 'RT_F2')
-                        def barra():
-                            b.add(c['RT_POS'], 1)
-                            self.copiar('RT_POS', 'RT_TMP')
-                            for nombre, ident in nombres_bm:
-                                self.poner('RT_F4', 0)
-                                self.es_cero('RT_SM_W', 'RT_F4')
-                                def intenta(nombre=nombre, ident=ident):
-                                    self.copiar('RT_TMP', 'RT_POS')
-                                    self.consumir_palabra('RT_POS', nombre,
-                                                          'RT_F1')
-                                    def pon():
-                                        b.clear(c[bm_out])
-                                        b.add(c[bm_out], ident)
-                                        b.set(c['RT_SM_W'], 1)
-                                    self.si('RT_F1', pon)
-                                self.si('RT_F4', intenta)
-                            def no_match():
-                                self.copiar('RT_TMP', 'RT_POS')
-                            self.es_cero('RT_SM_W', 'RT_F3')
-                            self.si('RT_F3', no_match)
-                        def antes():
-                            self.poner('RT_SM_W', 0)
-                        # el flag RT_SM_W marca fin de array o acierto
-                        self.si('RT_F2', barra)
-                        def avanza_tok():
-                            b.add(c['RT_POS'], 1)
-                        self.si_cero('RT_F2', avanza_tok)
-                        b.sub(c['RT_CNT'], 1)
-                        def hecho():
-                            b.clear(c['RT_CNT'])
-                            self.poner('RT_SM_W', 0)
-                        self.si('RT_SM_W', hecho)
-                    self.si('RT_F1', dentro)
-                b.while_(c['RT_CNT'], paso_bm)
+                self.leer_modo_de_mezcla(bm_out)
             self.si('RT_FOUND', hay_bm)
             # /SMask
             self.scan_key_en('RT_GS_FIN', 'RT_OBJ', b'/SMask', b'endobj', 'RT_POS', 'RT_FOUND')
@@ -9637,6 +9819,10 @@ class Parser:
         self._cs_clasificar_stream(off_nombre)
         for n in ('OK', 'FM', 'FK', 'PREK', 'PRED', 'EARLY'):
             self.copiar('CS_' + n, 'FS_' + n)
+        # dos Flate: aquí, solo si es cosa de poco
+        self.igual('FS_PREK', 1, 'FS_DOS')
+        self.y('FS_DOS', 'FS_OK', 'FS_DOS')
+        self.si('FS_DOS', lambda: self.poner('FS_OK', 0))
         for n in guarda:
             self.copiar('FG_' + n, 'CS_' + n)
         self.igual('FS_PRED', 1, 'FS_F')
@@ -9765,7 +9951,7 @@ class Parser:
             self._hook_cifrado_stream_bf('stream', 'FORM_OBJ',
                                          'ST_DPOS', 'ST_LEN')
             self.es_flate_simple('FORM_OFF', 'ST_FLATE')
-            for n in ('OK', 'FM', 'FK', 'PREK'):
+            for n in ('OK', 'FM', 'FK', 'PREK', 'DOS'):
                 self.poner('FS_' + n, 0)
 
             def otros():
@@ -9896,6 +10082,12 @@ class Parser:
                             self.poner('FORM_LEN', 0)
                         self.si('FT_F2', cabe_normal)
                         self.si_cero('FT_F2', no_cabe_normal)
+                if max_len is None:
+                    # si no cabe ahí, que se lea a trozos
+                    self.o('FT_LLENO', 'FT_ERR', 'FT_F2')
+                    self.y('FT_F2', 'FS_DOS', 'FT_F2')
+                    self.si('FT_F2', lambda: (self.poner('FT_OK', 0),
+                                              self.poner('ST_NOCABE', 1)))
                 self.si('FT_OK', okp)
                 self.si('FT_SIN', plano)
                 def sin_ok():

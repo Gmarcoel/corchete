@@ -99,7 +99,9 @@ MODOS = {'1': 4, '011': 5, '010': 3, '000011': 6, '000010': 2, '0000011': 7,
          '0000010': 1, '0001': 8, '001': 9}
 PASO = 8
 
-MAX_COLUMNAS = 10240
+MAX_COLUMNAS = 65_536
+VENTANA = 1 << 15               # octetos que da `fx_sirve` cada vez
+JUNTOS = 8                      # octetos por celda de lo que sale
 BITS = 13                       # el código más largo
 TABLA = 1 << BITS
 
@@ -110,16 +112,17 @@ CELDAS = ['FX' + n for n in (
     'MA',                       # lo que llevan de más los octetos de entrada
     'OT',                       # octetos que han salido, de filas enteras
     'AC', 'AV', 'FN', 'P', 'E', 'I', 'J', 'N', 'T', 'VA', 'UD', 'LA', 'LB',
-    'A', 'ST', 'BT', 'NE', 'IB', 'X', 'M', 'R', 'K', 'WR', 'OB', 'NB')]
+    'A', 'ST', 'BT', 'NE', 'IB', 'X', 'M', 'R', 'K', 'WR', 'OB', 'NB', 'PK')]
 CELDAS += ['FXRELLENO'] * (len(CELDAS) % 2)
 
 
 class Fax:
     TAM = 3 * TABLA + 256 + 64 + 2 * (MAX_COLUMNAS + 8)
 
-    def __init__(self, e, base, pdf, salida):
-        """`base`, `pdf` y `salida` son índices de la arena."""
+    def __init__(self, e, base, pdf, salida, ventana):
+        """`base`, `pdf`, `salida` y `ventana` son índices de la arena."""
         self.e, self.pdf, self.salida = e, pdf, salida
+        self.ventana = ventana
         for nombre, n in (('MOD', TABLA), ('BLA', TABLA), ('NEG', TABLA),
                           ('COD', 256), ('POT', 64),
                           ('L1', MAX_COLUMNAS + 8), ('L2', MAX_COLUMNAS + 8)):
@@ -259,8 +262,10 @@ class Fax:
 
     def _octeto(self):
         e = self.e
-        e.escribe(e.FXWR + self.salida, e.FXOB)
+        e.pon('FXPK', e.FXPK * 256 + e.FXOB)
         e.pon('FXWR', e.FXWR + 1)
+        e.si(igual(e.FXWR % JUNTOS, 0), lambda: e.escribe(
+            e.FXWR // JUNTOS + (self.salida - 1), e.FXPK))
         e.pon('FXOB', 0)
         e.pon('FXNB', 0)
 
@@ -353,13 +358,35 @@ class Fax:
 
     def corre(self):
         """Hasta FXFI filas de FXCO píxeles, a un bit y cada una en octetos
-        enteros.  Con datos cortados o rotos quedan las filas de antes."""
+        enteros, de ocho en ocho por celda.  Con datos cortados o rotos quedan
+        las filas de antes."""
         e = self.e
         self._tablas()
-        for n in ('AC', 'AV', 'FN', 'OT'):
+        for n in ('AC', 'AV', 'FN', 'OT', 'WR', 'PK'):
             e.pon('FX' + n, 0)
         e.pon('FXLA', self.L1)
         e.pon('FXLB', self.L2)
         self._topes(e.FXLB)
         e.pon('FXVA', ex(0) < e.FXCO)
         e.mientras((ex(0) < e.FXFI) * e.FXVA, self._fila)
+        # la celda a medias
+        e.pon('FXOB', 0)
+        e.mientras(e.FXWR % JUNTOS, self._octeto)
+
+    def fx_sirve(self):
+        """Octetos desde el IMFPOS (0 el primero), con +1, en la ventana
+        (IMWPOS, IMWLEN)"""
+        e = self.e
+        e.pon('IMWPOS', self.ventana)
+        e.pon('IMWLEN', 0)
+        e.pon('FXI', e.IMFPOS // JUNTOS + self.salida)
+
+        def celda():
+            e.pon('FXPK', e.lee(e.FXI))
+            e.pon('FXI', e.FXI + 1)
+            for k in range(JUNTOS):
+                e.escribe(e.IMWLEN + (self.ventana + k), e.FXPK
+                          // (1 << 8 * (JUNTOS - 1 - k)) % 256 + 1)
+            e.pon('IMWLEN', e.IMWLEN + JUNTOS)
+        e.mientras((e.IMWLEN < VENTANA)
+                   * (e.IMFPOS + e.IMWLEN < e.IMFFIN), celda)

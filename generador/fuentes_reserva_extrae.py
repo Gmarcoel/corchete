@@ -1,13 +1,15 @@
-"""fuentes_reserva_extrae.py CARPETA : escribe fuentes_reserva_datos.py
+"""fuentes_reserva_extrae.py CARPETA CFF : escribe fuentes_reserva_datos.py
 
-CARPETA es la de los doce TrueType de las fuentes de partida (ver
+CARPETA es la de los doce TrueType de las fuentes de partida y CFF la de las
+otras diez, con la Times, la Courier, la Symbol y los dibujos de siempre (ver
 licencia-fuentes.txt).  Solo hace falta para rehacer los datos: el
 lector se genera con lo que hay guardado.
 
 De cada cara se quedan los contornos, tal cual, de los caracteres de
 `caracteres()`, sin las instrucciones de ajuste.  Los glifos van en el orden de
 `fuentes_estandar.GLIFOS` (el 0 es el vacío), detrás los demás caracteres y al
-final las piezas sueltas de los compuestos; el orden es el mismo en las doce.
+final las piezas sueltas de los compuestos; el orden es el mismo en todas.  En
+las caras que salen de CFF se cambian los glifos que traiga y lo demás se queda.
 """
 import base64
 import os
@@ -17,6 +19,7 @@ import textwrap
 import zlib
 
 import fuentes_estandar as fe
+import fuentes_ttf as ft
 
 CARAS = [f + '-' + e for f in ('Mono', 'Sans', 'Serif')
          for e in ('Regular', 'Bold', 'Italic', 'BoldItalic')]
@@ -112,6 +115,121 @@ def caracteres():
             if c not in con]
 
 
+# cara -> (la que pone lo que falte, el CFF)
+DE_CFF = {
+    **{'Mono-' + e: ('Mono-' + e, 'FoxitFixed' + f) for e, f in (
+        ('Regular', ''), ('Bold', 'Bold'), ('Italic', 'Italic'),
+        ('BoldItalic', 'BoldItalic'))},
+    **{'Times-' + e: ('Serif-' + e, 'FoxitSerif' + f) for e, f in (
+        ('Regular', ''), ('Bold', 'Bold'), ('Italic', 'Italic'),
+        ('BoldItalic', 'BoldItalic'))},
+    'Symbol': ('Serif-Regular', 'FoxitSymbol'),
+    'ZapfDingbats': (None, 'FoxitDingbats')}
+
+
+def cuadraticas(p0, p1, p2, p3):
+    """La cúbica, en las cuadráticas que hagan falta: [(control, final)]"""
+    n = 1
+    while True:
+        # lo que se aparta una cuadrática de su cúbica, en 1/2048
+        d = max(abs(d3 - 3 * d2 + 3 * d1 - d0)
+                for d0, d1, d2, d3 in zip(p0, p1, p2, p3))
+        if d * 3 ** .5 / 36 / n ** 3 < .5 or n == 8:
+            break
+        n += 1
+
+    def pto(t):
+        s = 1 - t
+        return [s ** 3 * a + 3 * s * s * t * b + 3 * s * t * t * c + t ** 3 * d
+                for a, b, c, d in zip(p0, p1, p2, p3)]
+
+    def der(t):
+        s = 1 - t
+        return [3 * s * s * (b - a) + 6 * s * t * (c - b) + 3 * t * t * (d - c)
+                for a, b, c, d in zip(p0, p1, p2, p3)]
+    sal = []
+    for i in range(n):
+        a, b = pto(i / n), pto((i + 1) / n)
+        u, v = der(i / n), der((i + 1) / n)
+        sal.append(([(x + y) / 2 + (p - q) / (4 * n)
+                     for x, y, p, q in zip(a, b, u, v)], b))
+    return sal
+
+
+def glifo_cff(contorno):
+    """Contorno en milésimas -> glifo de `glyf` a 2048"""
+    cs, tandas = [], []
+    for o in contorno:
+        q = [v * 2.048 for v in o[1:]]
+        if o[0] == 'M':
+            tandas.append([])
+        if o[0] in 'ML':
+            tandas[-1].append((q[0], q[1], 1))
+        elif o[0] == 'C':
+            for k, f in cuadraticas(tandas[-1][-1][:2], q[:2], q[2:4], q[4:]):
+                tandas[-1] += [(*k, 0), (*f, 1)]
+    for ps in tandas:
+        ps = [(round(x), round(y), k) for x, y, k in ps]
+        if len(ps) > 1 and ps[0] == ps[-1]:
+            ps.pop()
+        if len(ps) > 2:
+            cs.append(ps)
+    if not cs:
+        return b''
+    ps = sum(cs, [])
+    xs, ys = [p[0] for p in ps], [p[1] for p in ps]
+    marcas, dx, dy = [p[2] for p in ps], b'', b''
+
+    def corre(vs, corto, igual):
+        sal, ant = b'', 0
+        for i, v in enumerate(vs):
+            d, ant = v - ant, v
+            if not d:
+                marcas[i] |= igual
+            elif abs(d) < 256:
+                marcas[i] |= corto | (igual if d > 0 else 0)
+                sal += bytes([abs(d)])
+            else:
+                sal += struct.pack('>h', d)
+        return sal
+    dx, dy = corre(xs, 2, 16), corre(ys, 4, 32)
+    fin, n = [], -1
+    for c in cs:
+        n += len(c)
+        fin.append(n)
+    return struct.pack('>5h', len(cs), min(xs), min(ys), max(xs), max(ys)) \
+        + struct.pack('>%dH' % len(fin), *fin) + b'\0\0' + bytes(marcas) + dx + dy
+
+
+def con_cff(base, ruta, zapf, n):
+    """La cara `base` con los glifos que traiga el CFF; zapf: sus nombres"""
+    cff = ft.cargar_cff(open(ruta, 'rb').read())
+    if base:
+        an, lo, gl = base
+        cuerpos = [gl[a:b] for a, b in zip(lo, lo[1:])]
+        an = list(an)
+    else:
+        an, cuerpos = [0] * n, [b''] * n
+    metrica = fe._D.ANCHOS.get(zapf) or {}
+    suyos = set(fe.ENCODINGS['ZapfDingbatsEncoding'])
+    for i, g in enumerate(fe.GLIFOS):
+        h = cff.gid_de_nombre(g)
+        if h is None or (i + 1 in suyos and g != 'space') != (zapf == 'ZapfDingbats'):
+            continue
+        x = glifo_cff(cff.contorno_gid(h))
+        cuerpos[i + 1] = x + b'\0' * (len(x) % 2)
+        w = metrica.get(i + 1)
+        if w is None and zapf == 'Courier':
+            w = 600
+        if w is not None:
+            an[i + 1] = round(w * 2.048)
+    lo = [0]
+    for c in cuerpos:
+        lo.append(lo[-1] + len(c))
+    assert lo[-1] < 131072
+    return an, lo, b''.join(cuerpos)
+
+
 def cara(ttf, extra):
     de = [None] + [ttf.cmap.get(unicode_de(g)) for g in fe.GLIFOS] \
         + [ttf.cmap.get(c) for c in extra]
@@ -161,7 +279,7 @@ def cara(ttf, extra):
             loca, b''.join(cuerpos))
 
 
-def main(carpeta):
+def main(carpeta, cffs):
     extra = caracteres()
     out, tam = {}, set()
     for n in CARAS:
@@ -170,6 +288,14 @@ def main(carpeta):
         out[n] = cara(Ttf(os.path.join(carpeta, ruta[0])), extra)
         tam.add(len(out[n][0]))
     n = max(tam)
+    metricas = {'Mono': 'Courier', 'Times': {
+        'Regular': 'Times-Roman', 'Bold': 'Times-Bold',
+        'Italic': 'Times-Italic', 'BoldItalic': 'Times-BoldItalic'}}
+    for k, (b, f) in DE_CFF.items():
+        m = metricas.get(k.split('-')[0], k)
+        if isinstance(m, dict):
+            m = m[k.split('-')[1]]
+        out[k] = con_cff(out.get(b), os.path.join(cffs, f + '.pfb'), m, n)
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            'fuentes_reserva_datos.py'), 'w') as f:
         f.write('"""Contornos de las fuentes de reserva.  Lo escribe '
@@ -196,4 +322,4 @@ def main(carpeta):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(*sys.argv[1:3])

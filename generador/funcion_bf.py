@@ -962,9 +962,60 @@ class Funciones(Bucles, Lotes, perfiles.Perfiles):
         e.pon('FEI', e.FEKA)
         e.mientras(e.FEI, lambda: (e.pon('FEK', e.FEK * 2),
                                    e.pon('FEI', e.FEI - 1)))
+        def una_a_una():
+            e.pon('FEJ', 0)
+            e.mientras(e.FEJ < e.FENT, lambda: (self._componente(),
+                                                e.pon('FEJ', e.FEJ + 1)))
+        e.si((ex(3) < e.FEKA) * (e.FNAL + 2 * self.ESQUINAS < e.FNFI),
+             self._por_ejes, una_a_una)
+
+    ESQUINAS = 1 << MAX_LADOS
+
+    def _por_ejes(self):
+        """Lo mismo que `_componente` si hay muchas esquinas: se leen una vez y se
+        juntan de dos en dos, una entrada cada vez.  Van donde aún no hay nada
+        cargado: primero qué muestra es cada una y luego lo que vale."""
+        e = self.e
+        sitio, valor = e.FNAL, e.FNAL + self.ESQUINAS
+        e.escribe(sitio, e.FEIX)
+        e.pon('FEC', 1)
+        e.pon('FEI', 0)
+
+        def dobla():
+            e.pon('FEW', e.lee(self._dir(PI, e.FEI * 2)))
+            e.pon('FEU', 0)
+            e.mientras(e.FEU < e.FEC, lambda: (
+                e.escribe(sitio + e.FEC + e.FEU, e.lee(sitio + e.FEU) + e.FEW),
+                e.pon('FEU', e.FEU + 1)))
+            e.pon('FEC', e.FEC * 2)
+            e.pon('FEI', e.FEI + 1)
+        e.mientras(e.FEI < e.FEKA, dobla)
+
+        def junta():
+            e.pon('FEI', e.FEI - 1)
+            e.pon('FEC', e.FEC // 2)
+            e.pon('FEW', e.lee(self._dir(PI + 1, e.FEI * 2)))
+            e.pon('FEU', 0)
+            e.mientras(e.FEU < e.FEC, lambda: (
+                e.escribe(valor + e.FEU, (
+                    e.lee(valor + e.FEU) * (ex(1 << 30) - e.FEW)
+                    + e.lee(valor + e.FEU + e.FEC) * e.FEW) // (1 << 30)),
+                e.pon('FEU', e.FEU + 1)))
+
+        def componente():
+            e.pon('FEC', 0)
+            e.mientras(e.FEC < e.FEK, lambda: (
+                e.pon('FEU', e.lee(sitio + e.FEC)), self._muestra(),
+                e.escribe(valor + e.FEC,
+                          e.FEZ * (1 << 30) // (e.FEMX - 1)),
+                e.pon('FEC', e.FEC + 1)))
+            e.pon('FEI', e.FEKA)
+            e.mientras(e.FEI, junta)
+            e.pon('FEX', e.lee(valor) * 4)
+            self._salida_de_tabla()
+            e.pon('FEJ', e.FEJ + 1)
         e.pon('FEJ', 0)
-        e.mientras(e.FEJ < e.FENT, lambda: (self._componente(),
-                                            e.pon('FEJ', e.FEJ + 1)))
+        e.mientras(e.FEJ < e.FENT, componente)
 
     def _componente(self):
         """VT[FEJ]: suma de las esquinas por su peso (los pesos suman 2^30)"""
@@ -993,6 +1044,11 @@ class Funciones(Bucles, Lotes, perfiles.Perfiles):
         e.mientras(e.FEC < e.FEK, esquina)
         # de 0..MX-1 a /Decode, que por omisión es /Range
         e.pon('FEX', e.FEA // (e.FEMX - 1) * 4)
+        self._salida_de_tabla()
+
+    def _salida_de_tabla(self):
+        """VT[FEJ] = FEX, de 0 a 1, por /Decode o /Range"""
+        e = self.e
 
         def decode(clave):
             e.pon('FEP0', self._val(clave, e.FEJ * 2))

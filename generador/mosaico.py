@@ -63,6 +63,8 @@ _ARG = ['JA%d' % i for i in range(6)]
 _ESTADO_Q = _SM(*_CTM) + ['JFC', 'JTC', 'JFE', 'JTE', 'JWD', 'JCAP', 'JUNI',
                           'JING', 'JDEP', 'JAF', 'JAT']
 _COPIA = ('CLN', 'CX0', 'CY0', 'CX1', 'CY1')
+_OTRO = [('CK' + n, n) for n in ('NS', 'INICIO', 'CUX', 'CUY', 'SUX', 'SUY',
+                                 'ORI')]
 
 CELDAS = [
     # entradas de cel_ini: patrón, PaintType, BBox y pasos (16 bits de fracción)
@@ -115,6 +117,7 @@ CELDAS = [
     'LOI', 'LOJ', 'LVAR',               # orden de las baldosas: ver `_ordena`
     # colores medios: patrones que hay, hijo encontrado, si falta alguno, por
     # cuál va y qué se está pintando; la caja y las sumas
+    'CKA', *[a for a, _ in _OTRO],
     'CELM', 'CELH', 'JHIJ', 'JCONH', 'JFALTA', 'LCALA', 'LME', 'LQUE', 'LPRO', 'LMS', 'LMR', 'LMG', 'LMB', 'LMA',
 ]
 CELDAS += bajada.CELDAS
@@ -242,7 +245,15 @@ class Pintor(bajada.Bajada, pintor.Pintor):
         self.baja_apunta()
         for k, v in enumerate((e.CPT, e.CSX, e.CSY), 12):
             e.escribe(e.CTAB + k, v)
-        self._aparta()
+        # el de una letra ya está detrás de otro apartado: la celda, detrás
+        e.pon('CKA', e.APART)
+
+        def detras():
+            for a, c in _OTRO:
+                e.pon(a, self._c(c))
+            e.pon('ORI', e.NS * 5 + e.ORI)
+            self.nuevo_camino()
+        e.si(e.CKA, detras, self._aparta)
         for i, n in enumerate(_CTM):
             e.pon(n + 'S', 0)
             e.pon(n + 'M', UNO if i in (0, 3) else 0)
@@ -262,7 +273,8 @@ class Pintor(bajada.Bajada, pintor.Pintor):
         # niveles que se saben enteros: ver `hijo`
         e.escribe(e.CTAB + 15, e.JOK * igual(e.JFALTA, 0) * TODOS)
         e.escribe(e.CTAB + 2, e.CELP)
-        self._repone()
+        e.si(e.CKA, lambda: [e.pon(c, self._c(a)) for a, c in _OTRO],
+             self._repone)
 
     def cel_byte(self):
         """Un byte (BY) del contenido de la celda; tras el último, un espacio"""
@@ -1069,6 +1081,7 @@ class Pintor(bajada.Bajada, pintor.Pintor):
         self._simplifica()
         e.si(e.GN, self._guiones)
         self._traza_lista()
+        self._trazo_nuevo()
         e.pon('DEF', 0)
         self._a_nivel()
         e.si(1 - (0 < e.LNIV), lambda: e.pon('CX1', e.CX0))
@@ -1840,6 +1853,7 @@ class Pintor(bajada.Bajada, pintor.Pintor):
             e.pon('NT', e.LNL)
             e.si(e.DEF, self._a_la_pluma)
             self._traza_lista()
+            self._trazo_nuevo()
         e.si(e.LVISTO, traza)
         e.si(e.LSU * igual(e.LFA, 2), lambda: (
             e.pon('REGLA', e.LVE), self.pinta()))

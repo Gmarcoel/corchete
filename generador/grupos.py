@@ -23,6 +23,7 @@ CELDAS = [
     'GRN', 'GRNO',      # grupos vistos; algo no cupo: no se guarda más
     'GRFR',             # la página va por franjas
     'GRDEN',            # texturas que se están pintando
+    'GRCERO', 'GRUNO',  # se ha trazado con grosor cero; lo que mide ahí un píxel
     'GRQ',              # el que se va a abrir es para guardarlo
     'GRK', 'GRI', 'GRC', 'GRD', 'GRE', 'GRLIB', 'GRNE',
     'GRXA', 'GRXB', 'GRYA', 'GRYB',
@@ -124,6 +125,17 @@ class Grupos:
         e.pon('GRE', LADO)
         e.si(e.FINO, lambda: e.pon('GRE', e.FNZ * LADO))
 
+        def grande():
+            e.pon('GRV', 2)
+            e.pon('GRQ', 1)
+
+            def uno():
+                e.pon('GRCERO', 0)
+                self._max('GRC', e.GRXB - e.GRXA, e.GRYB - e.GRYA)
+                self._max('GRUNO', e.GRTW, e.GRTH)
+                e.pon('GRUNO', e.GRUNO * 256 * (1 + (e.FNZ - 1) * (0 < e.FINO)) // (e.GRC + 1))
+            e.si(igual(e.GRDEN, 0), uno)
+
         def repetido():
             e.pon('GRK', e.GRS)
             e.si(igual(e.GRK, 0), lambda: e.pon('GRK', 1))
@@ -144,8 +156,8 @@ class Grupos:
                      lambda: e.si(e.lee(e.GRI + 2),
                                   lambda: (self._grupo_compone(),
                                            e.pon('GRV', 1)),
-                                  lambda: (e.pon('GRV', 2), e.pon('GRQ', 1))))
-            e.si(e.GRC, conocido, apunta)
+                                  grande))
+            e.si(e.GRC, lambda: e.si(e.lee(e.GRI + 1) < REPES + 1, conocido), apunta)
         e.si(e.GRP * (1 - e.GRV) * (1 - e.GRNO) * (ex(PRONTO) < e.GRN)
              * (e.GRXB <= e.GRXA + e.GRE) * (e.GRYB <= e.GRYA + e.GRE)
              * (ex(T + 1) < e.W) * (ex(T + 1) < e.H), repetido)
@@ -246,6 +258,13 @@ class Grupos:
             e.pon('GRLA', e.GRM)
         e.mientras(ex(3) < e.GRLA, nivel)
 
+    def _grupo_no_sirve(self):
+        """Lo que se acaba de guardar lleva líneas de un píxel, que no encogen con lo
+        demás: las próximas copias se dibujan"""
+        e = self.e
+        self._grupo_sitio()
+        e.si(e.GRC, lambda: e.escribe(e.GRI + 1, REPES + 1))
+
     # --- la copia ---
     def _paso(self, d, v, lado, al_reves):
         """d = ±v * lado / GRDT en 1/65536 de texel por píxel, en complemento a dos"""
@@ -261,8 +280,6 @@ class Grupos:
         """La textura de la entrada GRI sobre el lienzo, en el paralelogramo de
         esquinas BXA.. BYC"""
         e = self.e
-        self.vuelca()
-        self._cambia()
         e.pon('GRD', e.lee(e.GRI + 2))
         e.pon('GRTW', e.lee(e.GRI + 3))
         e.pon('GRTH', e.lee(e.GRI + 4))
@@ -275,7 +292,44 @@ class Grupos:
         e.pon('GRDT', e.GREX * e.GRFY - e.GREY * e.GRFX)
         e.pon('GRNG', ex(MEDIO - 1) < e.GRDT)
         e.si(e.GRNG, lambda: e.pon('GRDT', 0 - e.GRDT))
-        e.si(e.GRDT, self._copia)
+        e.pon('PVSI', 0)
+        self._mota()
+        e.si((0 < e.GRDT) * igual(e.MODO + e.KNO + e.MSK, 0) * (0 < e.ALFA)
+             * (e.GRXB <= e.GRXA + e.PVL) * (e.GRYB <= e.GRYA + e.PVL)
+             * (ex(self.B) <= e.GRXA) * (ex(self.B) <= e.GRYA), self._copia_mota)
+        e.si((0 < e.GRDT) * (1 - e.PVSI), lambda: (
+            self.vuelca(), self._cambia(), self._copia()))
+
+    def _copia_mota(self):
+        """Una copia tan pequeña que solo cuenta su tinta: la media de la textura"""
+        e = self.e
+        alto = self._alto_piramide
+        for k in (0, 1):
+            e.pon('GRA%d' % k, e.lee(e.GRD + (alto + k)))
+        e.pon('GRT_', e.GRA1 // (1 << 32))
+
+        def hay():
+            for d, v in (('CR', e.GRA0 % (1 << 32)), ('CG', e.GRA0 // (1 << 32)),
+                         ('CB', e.GRA1 % (1 << 32))):
+                e.pon(d, (v * 255 + e.GRT_ // 2) // e.GRT_)
+                self._min(d, getattr(e, d), 255)
+            # lo que no ocupa de la textura no cuenta
+            e.pon('PVA', e.GRDT * (1 << 17) * e.GRT_ // (255 * 255)
+                  * (T * T * 256) // (e.GRTW * e.GRTH) * 256)
+            for c in 'XY':
+                for d, n in (('0', 'A'), ('1', 'B')):
+                    e.pon('PV%s%s' % (c, d), getattr(e, 'GR%s%s' % (c, n)))
+            self._polvo_echa()
+        e.si(e.GRT_, hay)
+
+    @property
+    def _alto_piramide(self):
+        """Dónde está el único texel del último nivel"""
+        lado, n = T + 2, 0
+        for _ in range(NIVELES - 1):
+            n, lado = n + 2 * lado * lado, lado // 2 + 1
+        assert lado == 3
+        return n + 2 * (lado + 1)
 
     def _copia(self):
         e = self.e

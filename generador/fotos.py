@@ -18,6 +18,7 @@ SUELTAS = 512           # desde aquí, las tablas
 BANCO = 1 << 16         # avances por foto
 NOMBRES = 256
 POR_NOMBRE = 4
+ENTRADAS = 4096         # de cada tabla; con más no hay foto: se relee
 PRIMO = 0x9E3779B97F4A7C15
 CELDAS = ['FO' + n for n in ('CL', 'EP', 'SE', 'HAY', 'T', 'SIG', 'I', 'V', 'A', 'B', 'SR',
                              'N', 'K', 'RE', 'NO', 'LA')]
@@ -30,6 +31,7 @@ class Fotos:
     (índice, celdas por entrada, entradas como mucho)."""
 
     def __init__(self, e, base, fijas, varias):
+        varias = [(t, k, min(n, ENTRADAS)) for t, k, n in varias]
         self.e, self.base, self.fijas, self.varias = e, base, fijas, varias
         assert len(varias) == VARIAS
         self.nombres = base + FOTOS * MARCO
@@ -138,6 +140,10 @@ class Fotos:
         para cualquier página si FOSE es 0.  Deja FOI en la primera suelta."""
         e = self.e
         e.pon('FOI', e.FOT * MARCO + self.base)
+        e.pon('FOK', sum((ex(n) < getattr(e, 'FON%d' % i)
+                          for i, (_, _, n) in enumerate(self.varias)), ex(0)))
+        e.si(e.FOK, lambda: [e.pon(n, 0) for n in ['FOCL'] + [
+            'FON%d' % i for i in range(VARIAS)]])
         for k, n in enumerate(['FOCL', 'FOEP', 'FOSE']
                               + ['FON%d' % i for i in range(VARIAS)]):
             e.escribe(e.FOI + k, getattr(e, n))

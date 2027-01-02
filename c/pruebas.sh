@@ -106,6 +106,13 @@ grep -q 'q_++' "$TMP/carga.c" || fallo "carga no reconocida"
 cc -O2 -o "$TMP/carga" "$TMP/carga.c"
 [ "$(printf 'HOLA' | "$TMP/carga" | od -An -tx1 | tr -d ' \n')" = "484f01" ] || fallo "carga"
 
+# Guardar en fila los n octetos que vienen: de una vez y hasta donde haya.
+"$BF2C" "$RAIZ/c/pruebas/tira.bf" > "$TMP/tira.c"
+grep -q 'bf_tira(&' "$TMP/tira.c" || fallo "tira no reconocida"
+cc -O2 -o "$TMP/tira" "$TMP/tira.c"
+[ "$(printf '\004ABCDE' | "$TMP/tira" | od -An -tx1 | tr -d ' \n')" = "06444142434400000045" ] || fallo "tira"
+[ "$(printf '\004AB' | "$TMP/tira" | od -An -tx1 | tr -d ' \n')" = "06004142000000000000" ] || fallo "tira a medias"
+
 # --- dividir: C mediano con funciones y puntero p ---
 bloque_abs='+++++[>+++++++++++++<-]>.'
 bloque_p='+++++[>+++++++++++++<-]>.+[>]+.'

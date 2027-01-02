@@ -734,9 +734,9 @@ class MetricasCID:
 TABLAS_LOG = 100_000_000        # antes van las de fuentes_runtime
 ARENA_TXTC = TABLAS_LOG + 1536
 MAX_RANGOS = 64
-MAX_CIDR = 4096
-MAX_CIDC = 4096
-UC_MAX = 8                      # CMap que se siguen por /UseCMap
+MAX_CIDR = 16_384
+MAX_CIDC = 32_768
+UC_MAX = 64                     # CMap que se siguen por /UseCMap
 MAX_NOTDEF = 64
 MAX_W2 = 1024
 MAX_ENC_OV = 256

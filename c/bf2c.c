@@ -2807,6 +2807,47 @@ static void emitir_cuerpo(Emisor *e, const NVec *v) {
 
 static void emitir_nodos(Emisor *e, const NVec *nodos);
 
+/* Un bucle que solo guarda en fila los n octetos que vienen: se leen de una vez
+ * todos menos el último, y del último, o del fin de la entrada, se encarga el
+ * bucle, que va detrás tal cual. */
+static void emitir_tira(Emisor *e, const Node *nd) {
+    const NVec *b = nd->u.loop.body;
+    if (b->n < 4 || b->n > 6 || b->nodes[0].type != N_IN) return;
+    const Node *w = NULL;
+    for (size_t k = 1; k < b->n && !w; k++) if (b->nodes[k].type == N_DYNOP) w = &b->nodes[k];
+    if (!w) return;
+    int64_t t = b->nodes[0].u.outin.off, n = nd->u.loop.off, i = w->u.op.io, bo = w->u.op.bo;
+    if (w->u.op.kind != 1 || w->u.op.oo != t || i == n || i == t || n == t || bo < 0
+        || bo >= (int64_t)TAPE) return;
+    int64_t c[8] = {t, i, n};
+    int ok = 0, nc = 3;
+    for (size_t k = 1; k < b->n; k++) {
+        const Node *a = &b->nodes[k];
+        if (a == w) continue;
+        if (a->type == N_SET) {         /* otra casilla, siempre a lo mismo */
+            int64_t o = a->u.set.off;
+            if (o == t || o == i || o == n) return;
+            c[nc++] = o;
+            continue;
+        }
+        if (a->type != N_ADD || ok == 3 || (ok && a < w)) return;
+        if (a->u.add.off == i && a->u.add.n == 1 && a > w && !(ok & 1)) ok |= 1;
+        else if (a->u.add.off == n && a->u.add.n == MASK && !(ok & 2)) ok |= 2;
+        else return;
+    }
+    if (ok != 3) return;
+    FILE *f = e->f;
+    long long caben = (long long)(((int64_t)TAPE - 1 - bo) / 2), desde = (long long)sitio_c(bo);
+    fputs("    { uint64_t bf_tira(uint64_t *, uint64_t); uint64_t i_ = ", f); acc(e, i);
+    fputs(", n_ = ", f); acc(e, n);
+    fprintf(f, "; if (n_ > 1 && i_ <= %lldU && n_ <= %lldU - i_", caben, caben);
+    for (int k = 0; k < nc; k++)    /* que no se pise a sí mismo */
+        if (!(g_prom && iset_tiene(g_prom, c[k])))
+            fprintf(f, " && (uint64_t)%lldLL - i_ >= n_", (long long)sitio_c(c[k]) - desde);
+    fprintf(f, ") { n_ = bf_tira(&tape[%lldU + i_], n_ - 1); ", desde);
+    acc(e, i); fputs(" += n_; ", f); acc(e, n); fputs(" -= n_; } }\n", f);
+}
+
 typedef struct { int64_t c; uint64_t s; int64_t k; } Vale;      /* s = 0: es k */
 typedef struct { uint64_t s; int64_t caben, lo, hi; size_t en; } Rango;
 typedef struct { Vale *v; size_t n, cap; Rango *r; size_t nr, capr; } Estado;
@@ -3518,6 +3559,7 @@ static void emitir_nodos(Emisor *e, const NVec *nodos) {
             break;
         }
         case N_LOOP: {
+            if (e->absoluto) emitir_tira(e, nd);
             fputs(g_prom && !da_vueltas(nd)
                   ? "    if (" : "    while (", f);
             acc(e, nd->u.loop.off);
@@ -3740,6 +3782,23 @@ int main(int argc, char **argv) {
     fputs("        bf_nent = 0;\n", f);
     fputs("    }\n", f);
     fputs("    return bf_ent[bf_nent++];\n", f);
+    fputs("}\n", f);
+    fputs("uint64_t bf_tira(uint64_t *q, uint64_t n) {\n", f);
+    fputs("    uint64_t k = 0;\n", f);
+    fputs("    while (k < n) {\n", f);
+    fputs("        size_t h = bf_hent - bf_nent;\n", f);
+    fputs("        if (!h) {\n", f);
+    fputs("            if (in_byte() == EOF) break;\n", f);
+    fputs("            bf_nent--;\n", f);
+    fputs("            continue;\n", f);
+    fputs("        }\n", f);
+    fputs("        if (h > n - k) h = (size_t)(n - k);\n", f);
+    fprintf(f, "        for (size_t j = 0; j < h; j++) q[k + j] = (uint64_t)bf_ent[bf_nent + j]%s;\n",
+            mas_uno ? " + 1" : "");
+    fputs("        bf_nent += h;\n", f);
+    fputs("        k += h;\n", f);
+    fputs("    }\n", f);
+    fputs("    return k;\n", f);
     fputs("}\n", f);
     fputs("int main(void) {\n", f);
     if (!absoluto) fputs("    uint64_t *p = tape;\n", f);

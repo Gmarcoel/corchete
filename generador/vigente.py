@@ -33,6 +33,7 @@ class Vigente:
             self._vuelca_zona()
             e.pon('VIG', 0)
         e.si(e.VIG, todo)
+        self._polvo_sopla()
 
     def _apunta_zona(self):
         """Lo vigente vale para el recorte activo"""
@@ -134,6 +135,7 @@ class Vigente:
     def _vigente(self):
         """COLOR pasa a ser el pendiente; lo que haya a medias, ahora"""
         e = self.e
+        e.si(e.PVN, self.vuelca)
         self._cambia()
         e.pon('COLOR', (e.CB * 256 + e.CG) * 256 + e.CR)
         self._apunta_zona()

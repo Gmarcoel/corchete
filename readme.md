@@ -39,7 +39,7 @@ No abre PDFs con contraseña, no pasa de 8192 px de lado, los colores de imprent
 
 ## Archivos
 
-- `lector.bf.d/`: el programa completo, 2 GiB, partido en 46 trozos de unos 49 MiB.
+- `lector.bf.d/`: el programa completo, 2,4 GiB, partido en 51 trozos de unos 49 MiB.
 - `generador/`: python para generar el bf.
 - `reproducir.sh`: regenera `lector.bf` y comprueba que sale igual.
 - `construir.sh`: monta y verifica `lector.bf`, lo traduce a C y compila todo.
